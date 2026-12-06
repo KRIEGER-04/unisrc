@@ -164,6 +164,7 @@ def ingest(core, root, paths, args, _, base):
         "source_url",
         "captured_at",
         "retrieval",
+        "retrieved_from",
         "reason",
         "capture_binding",
         "snapshot_scope",
@@ -202,7 +203,7 @@ def ingest(core, root, paths, args, _, base):
             raise ValueError("invalid web retrieval disposition")
         if not re.fullmatch(r"sha256:[a-f0-9]{64}", desc.get("capture_binding", "")):
             raise ValueError("web input binding required")
-    elif {"reason", "retrieval", "capture_binding", "snapshot_scope"} & desc.keys():
+    elif {"reason", "retrieval", "retrieved_from", "capture_binding", "snapshot_scope"} & desc.keys():
         raise ValueError("unexpected web disposition")
     names = [desc["source"], *desc.get("attachments", [])]
     if (
@@ -347,7 +348,7 @@ def ingest(core, root, paths, args, _, base):
         "coverage": coverage,
         "qualifiers": {
             k: desc[k]
-            for k in ("language", "caption_source", "source_url", "captured_at", "retrieval", "reason")
+            for k in ("language", "caption_source", "source_url", "captured_at", "retrieval", "retrieved_from","reason")
             if k in desc
         },
         "observed_at": datetime.now(UTC).isoformat(),
