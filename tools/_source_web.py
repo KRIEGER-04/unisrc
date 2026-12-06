@@ -127,7 +127,8 @@ def video_id(locator):
     return video
 
 
-def library_kind(core, locator, names):
+def library_kind(core, desc, names, body_source):
+    locator = desc.get("source_url")
     if not locator or "server.pdf" in names:
         return "document"
     try:
@@ -137,9 +138,14 @@ def library_kind(core, locator, names):
         pass
     try:
         video_id(locator)
-        return "youtube"
     except ValueError:
         return "website"
+    tracks = {"creator.vtt", "automatic.vtt"}
+    if desc["retrieval"] == "not_requested" and not tracks.intersection(names):
+        return "website"
+    if desc["retrieval"] != "complete" or not tracks.intersection(names):
+        raise ValueError("requested YouTube captions have not been retrieved")
+    return "youtube" if body_source in tracks else "website"
 
 
 def provider_plan(core, profile, locator, language):
@@ -242,10 +248,10 @@ def provider_text(core, name, data, locator):
         text = data.decode("utf-8-sig")
         if not text.startswith("WEBVTT"):
             raise ValueError("invalid caption track")
-        cues = core.parse_webvtt(text)
-        if not cues:
+        body = core.webvtt_to_prose(text)
+        if not body.strip():
             raise ValueError("no timed captions")
-        return core.clean_vtt_text(text), "caption_track"
+        return body, "caption_track"
     raise ValueError("unsupported provider")
 
 

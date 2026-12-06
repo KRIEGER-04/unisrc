@@ -177,7 +177,7 @@ def commit_browser_tweet(core, root, paths, fields, body, live_name, inputs):
             author = (node.get("author") or {}).get("name") or fields.get("author") or core.twitter_key_from_url(url)
             name = author if author and author != "i" else "Unknown"
             fields.update(author=name, tweet_url=url)
-            draft = (core.frontmatter(list(fields.items())) + "\n# Tweet by " + name + "\n\n"
+            draft = (core.frontmatter(list(fields.items())) + "\n"
                      + (body.strip() + "\n\n" if body.strip() else "") + "[View source](" + url + ")\n")
             filename = "Tweet " + sid + ".md"
             candidate = {"status_id": sid}
@@ -285,13 +285,14 @@ def ingest(core, root, paths, args, _, base):
     intent = folder / "intent"
     if intent.exists() and m.read_file(intent, 128).decode() != binding:
         raise m.MachineError("rejected", "request_conflict")
+    kind = {"article": "website"}.get(profile, profile)
+    if profile == "web":
+        from _source_web import library_kind, render
+        body, coverage, body_source = render(core, desc, inputs)
+        kind = library_kind(core, desc, names, body_source)
     if not intent.exists():
         m.write_file(intent, binding.encode())
         m.fsync_dir(folder)
-    kind = {"article": "website"}.get(profile, profile)
-    if profile == "web":
-        from _source_web import library_kind
-        kind = library_kind(core, desc.get("source_url"), names)
     directories = {
         "website": (paths["websites"], paths["websites"] / "assets"),
         "tweet": (paths["tweet_posts"], paths["tweet_raw"]),
@@ -361,10 +362,7 @@ def ingest(core, root, paths, args, _, base):
             m.fsync_dir(asset_root)
         source = work / names[0]
         m.write_file(source, inputs[0][1])
-        if profile == "web":
-            from _source_web import render
-            body, coverage, body_source = render(core, desc, inputs)
-        else:
+        if profile != "web":
             body, coverage = normalize(core, desc, source, inputs[1:])
             body_source = names[0]
         if profile != "document":

@@ -85,7 +85,8 @@ class NativeProviderTest(unittest.TestCase):
             meta, body = self.core.parse_frontmatter_rich(note)
             self.assertEqual(meta["tweet_url"], url)
             self.assertNotIn("source_url", meta)
-            self.assertIn("# Tweet by Example Author\n\n" + node["text"], body)
+            self.assertTrue(body.lstrip().startswith(node["text"]))
+            self.assertNotIn("# Tweet by ", body)
             self.assertIn("Quoted words.", body)
             self.assertTrue(body.rstrip().endswith("[View source](" + url + ")"))
             self.assertEqual(self.core.extract_main_tweet_text(note), node["text"])
@@ -131,7 +132,8 @@ class NativeProviderTest(unittest.TestCase):
             result = save("new")
             note = root/result["vault_relative_path"]
             self.assertIn(note, old_paths)
-            self.assertIn("# Tweet by ", note.read_text())
+            self.assertNotIn("# Tweet by ", note.read_text())
+            self.assertIn("New browser text.", note.read_text())
             self.assertNotIn("source_url:", note.read_text())
             note.write_text(note.read_text() + "\nPersonal vault annotation.\n")
             second = save("repeat")
@@ -139,6 +141,47 @@ class NativeProviderTest(unittest.TestCase):
             self.assertIn("Personal vault annotation.", note.read_text())
             self.assertNotIn("Personal vault annotation.", (root/second["snapshot_path"]).read_text())
             self.assertEqual(set(paths["tweet_posts"].glob("*.md")), old_paths)
+
+    def test_only_a_readable_caption_track_creates_a_transcript(self):
+        url = "https://youtu.be/abcdefghijk"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / ".obsidian").mkdir()
+            desc = {"profile": "web", "source_id": "test-video", "source_url": url,
+                    "capture_binding": "sha256:" + "a"*64}
+            def save(key, files, retrieval, **extra):
+                folder = root / key
+                folder.mkdir()
+                for name, content in files.items():
+                    (folder / name).write_text(content)
+                first, *others = files
+                path = folder / "descriptor.json"
+                path.write_text(json.dumps(dict(desc, source=first, attachments=others, retrieval=retrieval, **extra)))
+                return subprocess.run([str(TOOLS/"src"), "machine", "bundle", "--vault-id", "scratch",
+                                       "--policy-ref", "private", "--request-id", key, "--", str(path)],
+                                      cwd=root, capture_output=True)
+            for key, files, retrieval in (
+                ("failed", {"metadata.txt": '{"title":"A video"}'}, "failed"),
+                ("invalid", {"creator.vtt": "WEBVTT\n\nNOTE no cues"}, "complete"),
+                ("missing", {"metadata.txt": "Only metadata"}, "complete"),
+            ):
+                self.assertNotEqual(save(key, files, retrieval).returncode, 0)
+            self.assertFalse(list(root.glob("reference/transcripts/**/*.md")))
+            self.assertFalse(list(root.glob("reference/transcripts/raw/**/*.*")))
+            for key, files, retrieval, extra in (
+                ("bookmark", {"bookmark.txt": url}, "not_requested", {}),
+                ("selection", {"browser.txt": "Selected words"}, "not_requested", {"snapshot_scope": "selection"}),
+                ("paired", {"browser.txt": "Selected words", "creator.vtt":
+                             "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nSubtitle words."},
+                 "complete", {"snapshot_scope": "selection"}),
+            ):
+                result = save(key, files, retrieval, **extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                note = json.loads(result.stdout)["outputs"][-1]["vault_relative_path"]
+                self.assertTrue(note.startswith("reference/websites/"))
+                if key != "bookmark":
+                    self.assertTrue((root/note).read_text().rstrip().endswith("Selected words"))
+            self.assertFalse(list(root.glob("reference/transcripts/**/*.md")))
 
     def test_downloads_only_creator_or_automatic_subtitles(self):
         video = "abcdefghijk"

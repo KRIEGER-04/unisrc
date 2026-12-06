@@ -5296,7 +5296,7 @@ def render_screenshot_notes(
         ]
         fields = merge_preserved_note_fields(out, fields)
 
-        lines = [frontmatter(fields), f"# Tweet by {title_author}", ""]
+        lines = [frontmatter(fields), ""]
         lines += quote_lines(r["text"])
 
         try:
@@ -12754,7 +12754,7 @@ def ingest_youtube(
 
             if caption:
                 caption_kind, lang = caption
-                body = clean_vtt(download_caption(url, caption, td))
+                body = webvtt_to_prose(download_caption(url, caption, td).read_text(encoding="utf-8-sig"))
                 method = f"youtube-{caption_kind}-captions:{lang}"
             else:
                 require(
@@ -12796,6 +12796,9 @@ def ingest_youtube(
 
                 body = (td / "transcript.txt").read_text(errors="replace")
                 method = f"whisper:{WHISPER_MODEL}:context=independent"
+
+        if not body.strip():
+            raise ValueError("YouTube transcript contains no readable text")
 
         default_out = (
             d["transcript_youtube"]
@@ -14021,11 +14024,11 @@ def render_live_tweet(name, data, settings, tags, *, fields=None):
         combined += '\n\n> [!warning] Community Note:\n> '+str(data['community_note']).replace('\n','\n> ')
     if settings['mediaMode'] != 'none':
         combined += ''.join('\n\n![Embedded Media]('+u+')' for u in data.get('media_urls') or [] if isinstance(u,str))
-    parts = ['# Tweet by '+author, combined]
+    parts = [combined] if combined.strip() else []
     if settings['includeMetrics'] and isinstance(data.get('metrics'),dict):
         m=data['metrics']
         metrics = f"💬 {m.get('replies',0)} | 🔁 {m.get('reposts',0)} | ❤️ {m.get('likes',0)} | 👁️ {m.get('views',0)} | 🔖 {m.get('bookmarks',0)}"
-        parts.insert(1 if settings['metadataAtTop'] else len(parts), metrics)
+        parts.insert(0 if settings['metadataAtTop'] else len(parts), metrics)
     failed = sum(bool(m.get('error')) for m in capture.get('media',[]) if isinstance(m,dict))
     if failed:
         parts.append(f'> [!warning] Media archive incomplete\n> {failed} media download(s) failed; remote links may stop working.')

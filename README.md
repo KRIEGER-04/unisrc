@@ -52,6 +52,8 @@ The machine interface can archive a supplied web observation with its paired ser
 For online capture, `src machine provider-fetch` shares the CLI tweet fetcher and YouTube subtitle downloader. It returns a local observation for a subsequent bundle commit. Website notes live in `reference/websites`, tweets in `reference/tweets/posts` and YouTube transcripts in `reference/transcripts/youtube`. An explicit text selection stays the body of its note. Source URLs, retrieval outcomes and asset paths are in YAML frontmatter.
 
 
-Browser and CLI tweet saves share the same vault index. The status ID selects one note under `reference/tweets/posts`, including across X and Twitter URL variants. The default note contains the author heading, post or thread, media embeds, and a clickable **View source** footer. Both entry points use the vault's tweet plugin preferences. With the defaults, image and video files are archived in `reference/tweets/assets`. A failed download leaves the remote link and adds a warning to the note.
+Browser and CLI tweet saves share the same vault index. The status ID selects one note under `reference/tweets/posts`, including across X and Twitter URL variants. The default note contains the post or thread, media embeds, and a clickable **View source** footer. Both entry points use the vault's tweet plugin preferences. With the defaults, image and video files are archived in `reference/tweets/assets`. A failed download leaves the remote link and adds a warning to the note.
 
 Each capture keeps its exact provider observation. Saving an unchanged status reuses the canonical note. A later capture can fill in missing media. Existing user-edited notes keep their text, and existing duplicate paths remain available to preserve links.
+
+YouTube transcript notes require a retrieved caption track with readable, timed text. An explicitly saved video bookmark or browser excerpt belongs under `reference/websites/`.
