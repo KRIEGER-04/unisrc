@@ -255,6 +255,10 @@ def capture(ingestor: ModuleType, args, base: dict) -> dict:
     except (OSError, ValueError) as exc:
         raise MachineError("rejected", "invalid_text_input") from exc
 
+    return locked(ingestor,args,base,data,capture_locked)
+
+
+def locked(ingestor,args,base,data,operation):
     root = Path.cwd().resolve()
     if (root / ".obsidian").is_symlink() or not (root / ".obsidian").is_dir():
         raise MachineError("rejected", "invalid_vault_root")
@@ -274,7 +278,7 @@ def capture(ingestor: ModuleType, args, base: dict) -> dict:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise MachineError("retryable_error", "vault_busy") from exc
-        return capture_locked(ingestor, root, paths, args, data, base)
+        return operation(ingestor, root, paths, args, data, base)
     finally:
         os.close(fd)
 
@@ -289,6 +293,11 @@ def run(argv: list[str], ingestor: ModuleType) -> int:
     document.add_argument("--request-id", required=True)
     document.add_argument("--policy-ref", required=True)
     document.add_argument("source", type=Path)
+    bundle=commands.add_parser("bundle",help="Capture local authored media and attachments")
+    for arg in ("vault-id","request-id","policy-ref"):bundle.add_argument("--"+arg,required=True)
+    bundle.add_argument("source",type=Path)
+    receipt=commands.add_parser("receipt",help="Verify and replay a completed bundle from its vault")
+    for option in ("vault-id","request-id","policy-ref"):receipt.add_argument("--"+option,required=True)
     inventory = commands.add_parser("inventory", help="List permitted canonical notes")
     inventory.add_argument("--prefix", action="append", required=True)
     inventory.add_argument("--after", default="")
@@ -297,9 +306,10 @@ def run(argv: list[str], ingestor: ModuleType) -> int:
     observation.add_argument("path")
     args = parser.parse_args(argv)
     if args.kind == "capabilities":
+        from _source_profiles import capabilities
         print(json_bytes({
-            "type": "SourceCapabilities/v1", "receipt": "IngestResult/v1",
-            "commands": ["document", "inventory", "observe"],
+            "bundle":capabilities(), "type": "SourceCapabilities/v1", "receipt": "IngestResult/v1",
+            "commands": ["document", "inventory", "observe","bundle","receipt"],
             "document": {"suffixes": [".txt"], "encoding": "utf-8", "max_bytes": MAX_SOURCE_BYTES},
         }).decode(), end="")
         return 0
@@ -322,7 +332,12 @@ def run(argv: list[str], ingestor: ModuleType) -> int:
         "vault_id": args.vault_id, "request_id": args.request_id, "policy_ref": args.policy_ref,
     }
     try:
-        receipt = capture(ingestor, args, base)
+        if args.kind in {"bundle","receipt"}:
+            from _source_profiles import ingest,replay
+            base.update(type="IngestResult/v2",schema_version=2)
+            receipt=locked(ingestor,args,base,None,ingest if args.kind=="bundle" else replay)
+        else:
+            receipt = capture(ingestor, args, base)
     except MachineError as exc:
         receipt = {**base, "status": exc.status, "outputs": [], "error": {"code": exc.code}}
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, RuntimeError):

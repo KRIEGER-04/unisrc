@@ -21,3 +21,28 @@ Run the regression suite with python3 -m unittest discover -s tests -v. Shells c
 ## Provenance and changes
 
 Extracted from OpenZLC/etiograph commit db1041b2c986ea151f679b4cc1bb01f1dbb2e25d, paths tools/ and tests/test_sources.py, including the owner's original ingest-source and export-author. The new machine capabilities command is read-only. The upstream checkout carries no standalone redistribution license. Preserve authorship and verify rights before redistribution.
+
+### Capture supplied media with an exact receipt
+
+From the vault root run `/absolute/path/to/tools/src machine capabilities`.
+The original text command still emits IngestResult/v1. The offline bundle
+command emits IngestResult/v2. Keep the complete tools directory together.
+
+    src machine bundle --vault-id scratch --policy-ref private --request-id first -- /absolute/path/to/descriptor.json
+
+For a PDF with two attachments, place this descriptor beside all three files.
+
+    {"profile":"document","source_id":"paper-7","source":"paper.pdf","attachments":["figure.png","appendix.txt"]}
+
+Profiles include document (TXT, Markdown, PDF), tweet (authorized Markdown with
+a matching post ID), youtube (VTT plus language and caption_source), article
+(supplied text/Markdown plus canonical source_url and timezone-aware captured_at),
+image (PNG/JPEG with optional local Tesseract) and audio (WAV with optional supplied
+transcript). YouTube IDs are the original 11-character video ID. Caption sources
+are creator, automatic or transcription. The machine path performs no login,
+provider retrieval or paid transcription. A tweet archive and OCR text are partial.
+Use native manual commands for already-authorized captures. A retry with identical
+inputs and request ID returns the immutable receipt. A changed observation needs
+a new request ID and preserves the stable source_id. The bundle limit is 24 MiB
+of supplied bytes across up to seven files, with 16 MiB per file. The normalized
+note and original attachments remain separately addressable.
