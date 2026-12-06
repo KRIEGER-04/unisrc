@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""Export an indexed author's canonical corpus as a single Markdown document.
+
+Usage: export-author haremfinacer | pbcopy
+Run from the vault root, or pass --vault PATH. Uses only the Python stdlib.
+Tweet bodies are cleaned for text consumption by default; --raw preserves
+original formatting and note paths. Read-only: no sync, database migrations,
+inference, or source writes.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+import re
+import sqlite3
+import sys
+
+
+KINDS = ("document", "website", "tweet")
+LABELS = {"document": "Documents", "website": "Websites", "tweet": "Tweets"}
+
+
+def key(value: str | None) -> str:
+    # Exact identity; no spelling correction, punctuation folding or fuzzy matching.
+    return (value or "").strip().lstrip("@").casefold()
+
+
+def one_line(value: str | None) -> str:
+    return " ".join((value or "").split())
+
+
+def indexed_entries(root: Path, author: str) -> list[dict]:
+    db_path = root / "reference/.ingest/index.sqlite"
+    if not db_path.is_file():
+        raise ValueError(f"Missing ingestion database: {db_path}")
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")  # Consistent snapshot across both indexes.
+        rows = db.execute("""
+            SELECT note_path, source_kind, author_key, author_display,
+                   author_handle, title, source_url, source_date, mtime_ns, size_bytes
+              FROM author_source_index
+             WHERE source_kind IN ('document', 'website')
+        """)
+        entries = []
+        for r in rows:
+            if key(r["author_key"]) != author and key(r["author_handle"]) != author:
+                continue
+            entries.append(dict(kind=r["source_kind"], path=r["note_path"],
+                display=r["author_display"], title=r["title"], date=r["source_date"],
+                url=r["source_url"], sortkey=r["source_date"],
+                mtime_ns=r["mtime_ns"], size_bytes=r["size_bytes"]))
+
+        # Mirror unified ingestor's indexed_tweet_records + dedup_index_records:
+        # exclude historical aliases, then deduplicate exact status IDs globally
+        # in note-path order. Do not use fuzzy text or include generated views.
+        seen_status = set()
+        for r in db.execute("""
+            SELECT n.note_path, n.author_key, n.handle, n.author, n.status_id,
+                   n.display_date, n.sortkey, n.tweet_url, n.mtime_ns, n.size_bytes
+              FROM tweet_note_index n
+             WHERE n.source_kind IN ('screenshot', 'plugin')
+               AND NOT EXISTS (SELECT 1 FROM tweet_aliases a WHERE a.alias_path = n.note_path)
+             ORDER BY n.note_path
+        """):
+            status = r["status_id"]
+            if status:
+                if status in seen_status:
+                    continue
+                seen_status.add(status)
+            if (key(r["author_key"]) or key(r["handle"])) != author:
+                continue
+            entries.append(dict(kind="tweet", path=r["note_path"],
+                display=r["author"], title="", date=r["display_date"],
+                url=r["tweet_url"], sortkey=r["sortkey"],
+                mtime_ns=r["mtime_ns"], size_bytes=r["size_bytes"]))
+    # Canonical paths are unique. Use the same source grouping as author views.
+    return sorted(entries, key=lambda e: (KINDS.index(e["kind"]),
+        e["sortkey"] or "9999", (e["title"] or "").casefold(), e["path"]))
+
+
+def canonical_path(root: Path, entry: dict) -> Path:
+    rel = Path(entry["path"])
+    if rel.is_absolute() or ".." in rel.parts or rel.suffix != ".md":
+        raise ValueError(f"Unsafe indexed note path: {rel}")
+    parts = rel.parts
+    if entry["kind"] == "document":
+        allowed = len(parts) == 3 and parts[:2] == ("reference", "documents")
+    elif entry["kind"] == "website":
+        allowed = len(parts) >= 3 and parts[:2] == ("reference", "websites")
+    else:
+        allowed = len(parts) >= 4 and parts[:3] == ("reference", "tweets", "posts")
+    if not allowed:
+        raise ValueError(f"Unexpected indexed source path: {rel}")
+    p = root / rel
+    if not p.resolve().is_relative_to(root) or any(
+        (root.joinpath(*parts[:i])).is_symlink() for i in range(1, len(parts) + 1)
+    ):
+        raise ValueError(f"Unsafe/symlink source path: {rel}")
+    if not p.is_file():
+        raise ValueError(f"Indexed note missing: {rel}; run ingest-source sync and retry")
+    return p
+
+
+def markdown_body(text: str, path: Path) -> str:
+    # Remove only the leading YAML block, not any body-level horizontal rules.
+    text = text.removeprefix("\ufeff")
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].rstrip("\r\n \t") != "---":
+        return text.strip("\r\n")
+    for i, line in enumerate(lines[1:], 1):
+        if line.rstrip("\r\n \t") in ("---", "..."):
+            return "".join(lines[i + 1:]).strip("\r\n")
+    raise ValueError(f"Unclosed frontmatter: {path}")
+
+
+def read_entries(root: Path, entries: list[dict]) -> None:
+    # Read/validate all selected sources before writing any clipboard output.
+    stale = []
+    for e in entries:
+        p = canonical_path(root, e)
+        before = p.stat()
+        body = markdown_body(p.read_text(encoding="utf-8"), p)
+        after = p.stat()
+        if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+            raise ValueError(f"Note changed during export: {e['path']}; retry")
+        if (after.st_mtime_ns, after.st_size) != (e["mtime_ns"], e["size_bytes"]):
+            stale.append(e["path"])
+        e["body"] = body
+    if stale:
+        print(f"Warning: {len(stale)} selected note(s) differ from their index metadata. "
+              "Current bodies exported; run ingest-source sync for up-to-date authorship/dates.", file=sys.stderr)
+
+
+# Strip only known ingestion scaffolding. Do not infer tweet text from the
+# first blockquote: that would lose nested quotes, threads and user edits.
+QUOTE_PREFIX = re.compile(r"^ {0,3}>[ \t]?")
+CALLOUT = re.compile(r"^\[!([\w-]+)\][+-]?\s*(.*)$")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+MEDIA_EXT = re.compile(r"\.(?:png|jpe?g|gif|webp|avif|heic|heif|bmp|svg|tiff?|mp4|mov|webm|m4v|mp3|m4a|wav|ogg|opus)$", re.I)
+
+
+def dequote(line: str, limit: int | None = None) -> tuple[int, str]:
+    depth = 0
+    while limit is None or depth < limit:
+        match = QUOTE_PREFIX.match(line)
+        if not match:
+            break
+        depth += 1
+        line = line[match.end():]
+    return depth, line
+
+
+def is_tweet_media(line: str) -> bool:
+    # Standalone media embeds emitted by the plugin, including older files
+    # without extensions. Preserve ordinary text hyperlinks and note embeds.
+    match = re.fullmatch(r"!\[\[([^\]\n]+)\]\]", line)
+    if match:
+        path = match[1].split("|", 1)[0].strip()
+        return (path.startswith(("reference/tweets/assets/", "reference/tweets/raw/"))
+                or bool(MEDIA_EXT.search(path)))
+    return bool(re.fullmatch(r"!\[Embedded Media(?:\|\d+)?\]\([^\n]+\)", line, re.I))
+
+
+def clean_tweet_body(body: str) -> str:
+    parts: list[list[str]] = [[]]
+    skip_depth: int | None = None
+    fence: tuple[str, int, int] | None = None
+    at_start = True
+    for raw in body.splitlines():
+        out = parts[-1]
+        if fence is not None:
+            char, width, outer_depth = fence
+            _, line = dequote(raw, outer_depth)
+            out.append(line)
+            if re.fullmatch(r" {0,3}" + re.escape(char) + r"{" + str(width) + r",}[ \t]*", line):
+                fence = None
+            continue
+        depth, line = dequote(raw)
+        stripped = line.strip()
+        callout = CALLOUT.fullmatch(stripped) if depth else None
+        if skip_depth is not None:
+            if depth >= skip_depth and not (callout and depth == skip_depth):
+                continue
+            skip_depth = None
+        if callout:
+            kind, label = callout[1].lower(), callout[2].strip()
+            if ((kind == "info" and label.casefold() in ("attached media", "source screenshot"))
+                    or (kind == "warning" and label.casefold() == "media archive incomplete")):
+                skip_depth = depth
+                if out and out[-1].strip():
+                    out.append("")
+                continue
+            # Keep meaningful attribution and warnings, but not Obsidian syntax.
+            if out and out[-1].strip():
+                out.append("")
+            out.append(f"**{label or kind.title()}**")
+            at_start = False
+            continue
+        if depth == 0:
+            if stripped == "## Live tweet capture":
+                parts.append([])
+                at_start = True
+                continue
+            if stripped == "## Additional archived media":
+                continue
+            if at_start and line.startswith("# Tweet by "):
+                at_start = False
+                continue
+            if re.fullmatch(r"\[View original\]\(https?://(?:[\w-]+\.)?(?:x|twitter)\.com/[^\s]+\)", stripped, re.I):
+                continue
+            if stripped.startswith("💬 ") and " | 🔁 " in stripped and " | ❤️ " in stripped:
+                continue  # generated engagement metrics footer
+        if is_tweet_media(stripped):
+            continue
+        if depth >= 2 and stripped.startswith("**Media:** "):
+            continue  # generated description inside screenshot quoted tweet
+        if re.fullmatch(r"\*\*Source:\*\* \[\[reference/tweets/raw/[^\n]+\]\]", stripped):
+            continue
+        opening = FENCE.fullmatch(line)
+        if opening:
+            marks = opening[1]
+            fence = (marks[0], len(marks), depth)
+        if not stripped and (not out or not out[-1].strip()):
+            continue  # avoid leftover blank lines from removed blocks
+        out.append(line)
+        if stripped:
+            at_start = False
+
+    # A screenshot note may also contain a materialized live capture. Suppress
+    # only identical cleaned text; retain differing captures with attribution.
+    cleaned = []
+    seen = set()
+    for part in parts:
+        text = "\n".join(part).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        cleaned.append(text)
+    return "\n\n**Live tweet capture**\n\n".join(cleaned) or "*(No textual content.)*"
+
+
+def render(author: str, entries: list[dict], *, raw: bool = False) -> str:
+    names = Counter(one_line(e["display"]) for e in entries
+                    if one_line(e["display"]).casefold() not in ("", "unknown", "none"))
+    name = names.most_common(1)[0][0] if names else author
+    heading = name if key(name) == author else f"{name} ({author})"
+    if any(e["kind"] == "tweet" for e in entries) and key(name) == author:
+        heading = "@" + author
+    lines = [f"# {heading} — Author corpus", ""]
+    counts = Counter(e["kind"] for e in entries)
+    for kind in KINDS:
+        if not counts[kind]:
+            continue
+        lines += [f"## {LABELS[kind]} ({counts[kind]})", ""]
+        for e in entries:
+            if e["kind"] != kind:
+                continue
+            date = one_line(e["date"])
+            title = (date or "Unknown date") if kind == "tweet" else (
+                one_line(e["title"]) or one_line(Path(e["path"]).stem))
+            lines += [f"### {title}", ""]
+            if date and kind != "tweet":
+                lines += [f"**Date:** {date}", ""]
+            if e["url"]:
+                lines += [f"**Source:** {one_line(e['url'])}", ""]
+            if raw:
+                lines += [f"**Note:** {one_line(e['path'])}", ""]
+            body = clean_tweet_body(e["body"]) if kind == "tweet" and not raw else e["body"]
+            lines += [body, "", "---", ""]
+    # A final separator is unnecessary; all interior ones prevent adjacent quotes
+    # and lists from running together.
+    return "\n".join(lines[:-2]).rstrip() + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("author", help="Exact indexed author key or @handle (case-insensitive)")
+    parser.add_argument("--vault", type=Path, default=Path.cwd(), help="Vault root (default: current directory)")
+    parser.add_argument("--raw", action="store_true", help="Keep original note bodies and note paths (no tweet cleanup)")
+    args = parser.parse_args()
+    author = key(args.author)
+    root = args.vault.expanduser().resolve()
+    try:
+        if not author or not (root / ".obsidian").is_dir():
+            raise ValueError("Supply a nonempty author key and run from the vault root (or use --vault)")
+        entries = indexed_entries(root, author)
+        if not entries:
+            raise ValueError(f"No indexed sources for {args.author!r}; check the exact key and ingest-source sync")
+        read_entries(root, entries)
+        result = render(author, entries, raw=args.raw)
+        sys.stdout.write(result)
+        return 0
+    except (OSError, UnicodeError, sqlite3.Error, ValueError) as exc:
+        print(f"export-author: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
