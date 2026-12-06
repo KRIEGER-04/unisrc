@@ -14136,6 +14136,8 @@ def unchanged_web_tweet(path, marker):
 
 
 def commit_live_tweet(root, d, db, name, filename, draft):
+    # The legacy plugin supplies a filename. Recheck its bytes even for a known SQLite row.
+    load_live_capture(d, name)
     candidate = register_live_capture(db, root, d, name)
     if candidate is None:
         raise ValueError("missing live tweet capture")
