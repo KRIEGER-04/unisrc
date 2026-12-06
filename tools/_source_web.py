@@ -103,16 +103,49 @@ def extract(data):
     )
 
 
-def inert(text):
-    # Preserve the exact original separately. Indent every line of the Markdown
-    # preview so embeds, raw HTML and vault plugin directives remain literal.
-    return "\n".join("    " + line for line in text.splitlines())
+def video_id(locator):
+    url = urlsplit(locator)
+    if url.hostname not in {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "youtu.be",
+        "music.youtube.com",
+        "www.youtube-nocookie.com",
+    }:
+        raise ValueError("invalid video locator")
+    if url.hostname == "youtu.be":
+        video = url.path.removeprefix("/")
+    elif url.path == "/watch":
+        video = parse_qs(url.query).get("v", [""])[0]
+    elif url.path.startswith(("/embed/", "/shorts/", "/live/")):
+        video = url.path.split("/")[-1]
+    else:
+        raise ValueError("invalid video locator")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video):
+        raise ValueError("invalid video locator")
+    return video
+
+
+def library_kind(core, locator, names):
+    if not locator or "server.pdf" in names:
+        return "document"
+    try:
+        core.live_status_id(locator)
+        return "tweet"
+    except ValueError:
+        pass
+    try:
+        video_id(locator)
+        return "youtube"
+    except ValueError:
+        return "website"
 
 
 def provider_plan(core, profile, locator, language):
     """Anonymous read-only requests. No fallback to a media download or transcription."""
     url = urlsplit(locator)
-    if url.scheme != "https" or url.username is not None or url.port not in (None, 443):
+    if url.scheme not in {"https", "http"} or url.username is not None or url.port not in (None, 443 if url.scheme == "https" else 80):
         raise ValueError("invalid provider locator")
     if profile == "public_focal_post":
         status = core.live_status_id(locator)
@@ -123,25 +156,9 @@ def provider_plan(core, profile, locator, language):
                 "media": "application/json",
             }
         ]
-    if url.hostname not in {
-        "youtube.com",
-        "www.youtube.com",
-        "m.youtube.com",
-        "youtu.be",
-    }:
-        raise ValueError("invalid video locator")
-    if url.hostname == "youtu.be":
-        video = url.path.removeprefix("/")
-    elif url.path == "/watch":
-        video = parse_qs(url.query).get("v", [""])[0]
-    elif url.path.startswith(("/embed/", "/shorts/")):
-        video = url.path.split("/")[-1]
-    else:
-        raise ValueError("invalid video locator")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video) or not re.fullmatch(
-        r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?", language
-    ):
-        raise ValueError("invalid caption request")
+    video = video_id(locator)
+    if not re.fullmatch(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?", language):
+        raise ValueError("invalid caption language")
     params = {"v": video, "lang": language, "fmt": "vtt"}
     return [
         {
@@ -153,9 +170,63 @@ def provider_plan(core, profile, locator, language):
     ]
 
 
+class NoCaptionTrack(ValueError):
+    pass
+
+
+def acquire(core, profile, locator, language, directory):
+    """Use the standalone CLI's provider implementations without opening a second vault writer."""
+    from _source_machine import read_file, write_file
+
+    if profile == "public_focal_post":
+        expected = core.live_status_id(locator)
+        settings = core.live_tweet_settings(Path.cwd())
+        settings["downloadMediaLocally"] = False
+        fetched = core.LiveTweetFetcher(Path.cwd(), settings).fetch(locator)
+        if core.live_status_id(fetched["url"]) != expected:
+            raise ValueError("unexpected tweet")
+        _, raw = core.live_capture_bytes(fetched)
+        capture = fetched["capture"]
+        records = capture["responses"]
+        name = "post.json"
+        origin = next(record["url"] for record in records if
+                      ("publish.twitter.com" if capture["provider"] == "oembed" else "api.fxtwitter.com")
+                      == urlsplit(record["url"]).hostname)
+    else:
+        # Resolve a canonical video URL before giving a locator to an external downloader.
+        video = video_id(locator)
+        if not re.fullmatch(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?", language):
+            raise ValueError("invalid caption language")
+        origin = "https://www.youtube.com/watch?v=" + video
+        metadata = core.youtube_metadata(origin)
+        if metadata.get("id") != video:
+            raise ValueError("unexpected video")
+        track = core.choose_caption(metadata, language)
+        if not track:
+            raise NoCaptionTrack("no matching subtitles")
+        name = "creator.vtt" if track[0] == "manual" else "automatic.vtt"
+        language = track[1]
+        with tempfile.TemporaryDirectory() as scratch:
+            raw = read_file(core.download_caption(origin, track, Path(scratch)), 1048576)
+    if len(raw) > 1048576:
+        raise ValueError("provider observation exceeds budget")
+    provider_text(core, name, raw, locator)
+    write_file(directory / name, raw)
+    return {"name": name, "origin": origin, "language": language}
+
+
 def provider_text(core, name, data, locator):
     if name == "post.json":
         reply = json.loads(data)
+        if isinstance(reply, dict) and "normalized" in reply:
+            expected = core.live_status_id(locator)
+            normalized = reply["normalized"]
+            if reply["status_id"] != expected or core.live_status_id(normalized["url"]) != expected:
+                raise ValueError("wrong focal post")
+            text = normalized.get("tweet_text") or "\n\n".join(normalized["thread_texts"])
+            if not text.strip():
+                raise ValueError("empty focal post")
+            return text, "focal_post"
         node = reply.get("tweet") if isinstance(reply, dict) else None
         if not isinstance(node, dict) or core.live_node_id(node) != core.live_status_id(
             locator
@@ -172,9 +243,7 @@ def provider_text(core, name, data, locator):
         cues = core.parse_webvtt(text)
         if not cues:
             raise ValueError("no timed captions")
-        return "\n".join(
-            f"{c['start']:.3f}–{c['end']:.3f} {c['text']}" for c in cues
-        ), "caption_track"
+        return core.clean_vtt_text(text), "caption_track"
     raise ValueError("unsupported provider")
 
 
@@ -219,54 +288,41 @@ def pdf_text(core, data):
 
 
 def render(core, desc, inputs):
-    sections = []
-    if desc.get("source_url"):
-        sections.append("Source URL: " + desc["source_url"])
+    browser = None
+    server = ""
     coverage = "browser_snapshot"
     for name, data in inputs:
         if len(data) > 1048576:
             raise ValueError("web observation exceeds byte limit")
         if name in {"browser.txt", "browser.md"}:
-            sections.append(
-                "Browser observation ("
-                + desc.get("snapshot_scope", "supplied_text")
-                + ")\n\n"
-                + inert(data.decode())
-            )
+            browser = data.decode()
+        elif name == "bookmark.txt":
+            coverage = "link_only"
         elif name == "metadata.txt":
             coverage = "metadata_only"
-            sections.append("Supplied page metadata\n\n" + inert(data.decode()))
         elif name in {"post.json", "creator.vtt", "automatic.vtt"}:
-            text, coverage = provider_text(core, name, data, desc["source_url"])
-            sections.append("Server observation (" + coverage + ")\n\n" + inert(text))
+            server, coverage = provider_text(core, name, data, desc["source_url"])
         elif name == "server.pdf":
-            text, coverage = pdf_text(core, data)
-            sections.append(
-                "Server PDF (up to 40 pages of available text)\n\n" + inert(text)
-            )
+            server, coverage = pdf_text(core, data)
         elif name in {"server.html", "server.txt"}:
-            try:
-                text = (
-                    extract(data)
-                    if name.endswith(".html")
-                    else data.decode("utf-8-sig")
-                )
-            except ValueError:
-                text = ""
-            if name.endswith(".txt") and text.lstrip().lower().startswith(
+            if name.endswith(".html"):
+                try:
+                    server = extract(data)
+                except ValueError:
+                    server = ""
+            else:
+                server = data.decode("utf-8-sig")
+            if name.endswith(".txt") and server.lstrip().lower().startswith(
                 ("<html", "<!doctype", "<?xml", "<rss", "<feed")
             ):
                 raise ValueError("server text media mismatch")
-            if "\x00" in text:
+            if "\x00" in server:
                 raise ValueError("invalid server text")
-            coverage = (
-                ("server_page_text" if name.endswith(".html") else "retrieved_text")
-                if text.strip()
-                else "response_only"
-            )
-            sections.append("Server observation (" + coverage + ")\n\n" + inert(text))
+            coverage = ("server_page_text" if name.endswith(".html") else "retrieved_text") if server.strip() else "response_only"
         else:
             raise ValueError("invalid web observation name")
-    if desc.get("reason"):
-        sections.append("Additional retrieval: " + desc["reason"])
-    return "\n\n".join(sections), coverage
+    prefer_provider = (coverage in {"focal_post", "caption_track"}
+                       and desc.get("snapshot_scope") not in {"selection", "content_only", "supplied_text"})
+    if browser is not None and not prefer_provider:
+        return browser, coverage, inputs[0][0]
+    return server, coverage, inputs[-1][0]

@@ -12200,7 +12200,11 @@ def views_command(argv, root, d, db):
 # ---------------------------------------------------------------------------
 
 def clean_vtt(path: Path) -> str:
-    raw = re.sub(r"<[^>]+>", "", path.read_text(errors="replace"))
+    return clean_vtt_text(path.read_text(errors="replace"))
+
+
+def clean_vtt_text(text: str) -> str:
+    raw = re.sub(r"<[^>]+>", "", text)
     out, prev = [], None
     for line in raw.splitlines():
         line = html.unescape(line).strip()
@@ -12218,21 +12222,33 @@ def clean_vtt(path: Path) -> str:
     return "\n".join(out).strip()
 
 
-def choose_caption(meta):
-    def english(d):
-        if not d:
-            return None
-        for k in ("en", "en-US", "en-GB", "en-orig"):
-            if k in d:
-                return k
-        return next((k for k in d if k.lower().startswith("en")), None)
+def choose_caption(meta, language="en"):
+    for kind, field in (("manual", "subtitles"), ("auto", "automatic_captions")):
+        tracks = meta.get(field) or {}
+        preferred = (language, language + "-orig")
+        if language == "en":
+            preferred = ("en", "en-US", "en-GB", "en-orig")
+        for key in (*preferred, *tracks):
+            if key in tracks and (key == language or key.startswith(language + "-")):
+                return kind, key
+    return None
 
-    manual = english(meta.get("subtitles") or {})
-    if manual:
-        return "manual", manual
 
-    auto = english(meta.get("automatic_captions") or {})
-    return ("auto", auto) if auto else None
+def youtube_metadata(url):
+    return json.loads(run(["yt-dlp", "--ignore-config", "--no-playlist", "--dump-single-json",
+                           "--skip-download", "--no-warnings", "--", url], capture=True).stdout)
+
+
+def download_caption(url, caption, directory):
+    kind, language = caption
+    flag = "--write-subs" if kind == "manual" else "--write-auto-subs"
+    run(["yt-dlp", "--ignore-config", "--no-playlist", "--skip-download", flag,
+         "--sub-langs", language, "--sub-format", "vtt", "--output",
+         str(directory / "%(id)s.%(ext)s"), "--", url], capture=True)
+    tracks = list(directory.glob("*.vtt"))
+    if len(tracks) != 1:
+        raise ValueError("no unique subtitle track downloaded")
+    return tracks[0]
 
 
 def obsidian_source_link(vault_relative_path: str, label: str | None = None) -> str:
@@ -12722,18 +12738,7 @@ def ingest_youtube(
 ) -> bool:
     require("yt-dlp", "Install with `brew install yt-dlp`.")
 
-    meta = json.loads(
-        run(
-            [
-                "yt-dlp",
-                "--dump-single-json",
-                "--skip-download",
-                "--no-warnings",
-                url,
-            ],
-            capture=True,
-        ).stdout
-    )
+    meta = youtube_metadata(url)
 
     title = meta.get("title") or meta.get("id") or "youtube"
     vid = meta.get("id", "")
@@ -12751,24 +12756,7 @@ def ingest_youtube(
 
             if caption:
                 caption_kind, lang = caption
-                flag = (
-                    "--write-subs"
-                    if caption_kind == "manual"
-                    else "--write-auto-subs"
-                )
-                run([
-                    "yt-dlp",
-                    "--skip-download",
-                    flag,
-                    "--sub-langs",
-                    lang,
-                    "--sub-format",
-                    "vtt",
-                    "--output",
-                    str(td / "%(id)s.%(ext)s"),
-                    url,
-                ])
-                body = clean_vtt(next(td.glob("*.vtt")))
+                body = clean_vtt(download_caption(url, caption, td))
                 method = f"youtube-{caption_kind}-captions:{lang}"
             else:
                 require(
@@ -13977,7 +13965,7 @@ class LiveTweetFetcher:
         return result
 
 
-def live_capture_draft(root, data, settings, tags):
+def live_capture_bytes(data):
     sid = live_status_id(data.get('url'))
     capture = data.get('capture')
     if not isinstance(capture, dict) or capture.get('schema_version') != 1 or live_status_id(capture.get('requested_url')) != sid:
@@ -13990,6 +13978,12 @@ def live_capture_draft(root, data, settings, tags):
     if len(raw) > LIVE_JSON_LIMIT:
         raise ValueError('tweet capture exceeds archive size limit')
     name = 'live-'+sid+'-'+hashlib.sha256(raw).hexdigest()+'.json'
+    return name, raw
+
+
+def live_capture_draft(root, data, settings, tags):
+    name, raw = live_capture_bytes(data)
+    sid, capture = live_status_id(data['url']), data['capture']
     folder = live_safe_folder(root, 'reference/tweets/raw')
     live_archive_bytes(folder/name, raw)
     author = str(data.get('author_name') or 'Unknown')

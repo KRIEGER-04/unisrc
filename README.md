@@ -39,8 +39,7 @@ a matching post ID), youtube (VTT plus language and caption_source), article
 (supplied text/Markdown plus canonical source_url and timezone-aware captured_at),
 image (PNG/JPEG with optional local Tesseract) and audio (WAV with optional supplied
 transcript). YouTube IDs are the original 11-character video ID. Caption sources
-are creator, automatic or transcription. The machine path performs no login,
-provider retrieval or paid transcription. A tweet archive and OCR text are partial.
+are creator, automatic or transcription. The offline bundle command consumes supplied files. A tweet archive and OCR text are partial.
 Use native manual commands for already-authorized captures. A retry with identical
 inputs and request ID returns the immutable receipt. A changed observation needs
 a new request ID and preserves the stable source_id. The bundle limit is 24 MiB
@@ -49,3 +48,5 @@ note and original attachments remain separately addressable.
 
 
 The machine interface can archive a supplied web observation with its paired server response and reports exact artifact hashes. Browser text, raw HTML, PDF, focal post responses and WebVTT use separate artifacts. `src machine receipt` reopens a rich receipt and `src machine document-receipt` checks a legacy document receipt. Both bind the vault, request and policy IDs. The read-only `provider-plan` and `web-check` subcommands resolve and check supported public-provider inputs for an authorized caller. Manual commands continue to work in an independent clone.
+
+For online capture, `src machine provider-fetch` shares the CLI tweet fetcher and YouTube subtitle downloader. It returns a local observation for a subsequent bundle commit. Website notes live in `reference/websites`, tweets in `reference/tweets/posts` and YouTube transcripts in `reference/transcripts/youtube`. An explicit text selection stays the body of its note. Source URLs, retrieval outcomes and asset paths are in YAML frontmatter.

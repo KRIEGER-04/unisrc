@@ -332,12 +332,19 @@ def run(argv: list[str], ingestor: ModuleType) -> int:
     )
     plan.add_argument("--language", default="")
     plan.add_argument("--locator", required=True)
+    acquire = commands.add_parser("provider-fetch", help="Fetch tweet text or YouTube captions using src")
+    acquire.add_argument("--profile", required=True, choices=("public_focal_post", "public_caption_track"))
+    acquire.add_argument("--locator", required=True)
+    acquire.add_argument("--language", default="en")
+    acquire.add_argument("directory", type=Path)
     web_check = commands.add_parser(
         "web-check",
         help="Validate a supplied focal post or caption before native archival",
     )
     web_check.add_argument("--locator", required=True)
     web_check.add_argument("source",type=Path)
+    shots = commands.add_parser("screenshot-notes", help="Resolve canonical notes for a src tweets input directory")
+    shots.add_argument("directory", type=Path)
     inventory = commands.add_parser("inventory", help="List permitted canonical notes")
     inventory.add_argument("--prefix", action="append", required=True)
     inventory.add_argument("--after", default="")
@@ -349,9 +356,26 @@ def run(argv: list[str], ingestor: ModuleType) -> int:
         from _source_profiles import capabilities
         print(json_bytes({
             "bundle":capabilities(), "type": "SourceCapabilities/v1", "receipt": "IngestResult/v1",
-            "commands": ["document", "inventory", "observe","bundle","receipt","document-receipt","web-check","provider-plan"],
+            "commands": ["document", "inventory", "observe","bundle","receipt","document-receipt","web-check","provider-plan","provider-fetch","screenshot-notes"],
             "document": {"suffixes": [".txt"], "encoding": "utf-8", "max_bytes": MAX_SOURCE_BYTES},
         }).decode(), end="")
+        return 0
+    if args.kind == "provider-fetch":
+        from _source_web import acquire, NoCaptionTrack
+        import subprocess
+        try:
+            result = acquire(ingestor, args.profile, args.locator, args.language, args.directory)
+        except NoCaptionTrack:
+            print('{"error":{"code":"caption_track_unavailable"}}')
+            return 2
+        except FileNotFoundError as error:
+            reason = "yt_dlp_missing" if error.filename == "yt-dlp" else "provider_unavailable"
+            print(json_bytes({"error": {"code": reason}}).decode(), end="")
+            return 2
+        except (ValueError, OSError, KeyError, TypeError, StopIteration, subprocess.SubprocessError):
+            print('{"error":{"code":"provider_unavailable"}}')
+            return 2
+        print(json_bytes(result).decode(), end="")
         return 0
     if args.kind == "provider-plan":
         from _source_web import provider_plan
@@ -379,6 +403,31 @@ def run(argv: list[str], ingestor: ModuleType) -> int:
             print('{"error":{"code":"provider_observation_invalid"}}')
             return 2
         print(json_bytes({"coverage": coverage}).decode(), end="")
+        return 0
+    if args.kind == "screenshot-notes":
+        from contextlib import closing
+        try:
+            root = ingestor.sx_root(Path.cwd())
+            if not args.directory.is_dir():
+                raise ValueError("screenshot directory required")
+            images = ingestor.discover_images([args.directory])
+            paths = set()
+            unresolved = []
+            if images:
+                with closing(ingestor.sx_db(root)) as db:
+                    for image in images:
+                        rows = db.execute(
+                            "SELECT note_path FROM tweet_evidence WHERE source_kind='screenshot' AND source_id=?",
+                            (ingestor.sha256_file(image),),
+                        ).fetchall()
+                        if not rows:
+                            unresolved.append(image.relative_to(args.directory).as_posix())
+                        paths.update(row["note_path"] for row in rows)
+            result = {"paths": sorted(paths), "unresolved_images": unresolved}
+        except (OSError, ValueError, sqlite3.Error):
+            print('{"error":{"code":"screenshot_index_unavailable"}}')
+            return 1
+        print(json_bytes(result).decode(), end="")
         return 0
     if args.kind in {"inventory", "observe"}:
         try:
@@ -430,6 +479,7 @@ def inventory_page(args, ingestor: ModuleType, root: Path) -> dict:
     paths = sorted(
         rel for rel in ingestor.sx_inventory(root)
         if rel > args.after and any(Path(rel).is_relative_to(path) for path in permit)
+        and not (root / "reference/.ingest/machine/web-projections" / hashlib.sha256(rel.encode()).hexdigest()).exists()
     )
     selected = paths[:args.limit]
     return {"paths": selected, "next_after": selected[-1] if len(paths) > args.limit else None}

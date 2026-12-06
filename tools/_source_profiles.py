@@ -168,6 +168,8 @@ def ingest(core, root, paths, args, _, base):
         "reason",
         "capture_binding",
         "snapshot_scope",
+        "note_layout",
+        "page_metadata",
     }:
         raise ValueError("unknown descriptor field")
     profile = desc["profile"]
@@ -251,9 +253,25 @@ def ingest(core, root, paths, args, _, base):
     if not intent.exists():
         m.write_file(intent, binding.encode())
         m.fsync_dir(folder)
-    assets = paths["documents"] / "assets"
-    m.make_directory(assets)
-    bundle_dir = assets / "captures"
+    kind = {"article": "website"}.get(profile, profile)
+    if profile == "web":
+        from _source_web import library_kind
+        kind = library_kind(core, desc.get("source_url"), names)
+    directories = {
+        "website": (paths["websites"], paths["websites"] / "assets"),
+        "tweet": (paths["tweet_posts"], paths["tweet_raw"]),
+        "youtube": (paths["transcript_youtube"], paths["transcript_raw"]),
+        "audio": (paths["transcript_audio"], paths["transcript_raw"]),
+        "image": (paths["images"], paths["image_raw"]),
+        "document": (paths["documents"], paths["doc_raw"]),
+    }
+    note_dir, asset_root = directories[kind]
+    for directory in (note_dir, asset_root):
+        current = root
+        for part in directory.relative_to(root).parts:
+            current = current / part
+            m.make_directory(current)
+    bundle_dir = asset_root / "captures"
     m.make_directory(bundle_dir)
     outputs = []
 
@@ -281,9 +299,17 @@ def ingest(core, root, paths, args, _, base):
 
     with tempfile.TemporaryDirectory(dir=folder) as work:
         work = Path(work)
+        live_name = None
         for i, (name, data) in enumerate(inputs):
             ext = Path(name).suffix.lower()
             target = bundle_dir / (hashlib.sha256(data).hexdigest() + ext)
+            if kind == "tweet" and name == "post.json" and profile == "web":
+                from json import loads
+                if "normalized" in loads(data):
+                    sid = core.live_status_id(desc["source_url"])
+                    live_name = f"live-{sid}-{hashlib.sha256(data).hexdigest()}.json"
+                    core.decode_live_capture(data, live_name)
+                    target = asset_root / live_name
             if not target.exists():
                 m.write_file(target, data)
             if m.digest(m.read_file(target, m.MAX_SOURCE_BYTES)) != m.digest(data):
@@ -296,49 +322,98 @@ def ingest(core, root, paths, args, _, base):
                 "supplied",
             )
         m.fsync_dir(bundle_dir)
+        if live_name:
+            m.fsync_dir(asset_root)
         source = work / names[0]
         m.write_file(source, inputs[0][1])
         if profile == "web":
             from _source_web import render
-
-            body, coverage = render(core, desc, inputs)
+            body, coverage, body_source = render(core, desc, inputs)
         else:
             body, coverage = normalize(core, desc, source, inputs[1:])
-        text = work / "Captured reference.txt"
-        rendered = f"{profile} {key}\n\n{body}\n\n" + "\n".join(
-            "[[" + e["vault_relative_path"] + "]]" for e in outputs
-        )
-        encoded = rendered.encode()
-        if len(encoded) > 4 * 1024 * 1024:
-            raise m.MachineError("unsupported", "normalized_text_too_large")
-        # Native ledger and layout remain the single authoritative Markdown writer.
-        inner = SimpleNamespace(request_id="normalized-" + binding[7:], source=text)
-        if profile == "web":
-            index = paths["state"] / "machine" / "web-projections"
+            body_source = names[0]
+        if profile != "document":
+            metadata = desc.get("page_metadata") or {}
+            page = metadata.get("metadata") or {}
+            fields = {
+                "type": "transcript" if kind in {"youtube", "audio"} else kind,
+                "source_type": kind,
+                "title": page.get("title"),
+                "source_url": desc.get("source_url"),
+                "source_id": key,
+                "body_source": body_source,
+                "coverage": coverage,
+                "assets": [entry["vault_relative_path"] for entry in outputs],
+                **{key: desc[key] for key in ("retrieval", "retrieved_from", "captured_at", "snapshot_scope",
+                                              "language", "caption_source", "reason") if key in desc},
+                **{key: metadata[key] for key in ("observed_at", "extractor", "extractor_version",
+                                                   "truncated", "warnings") if key in metadata},
+                **{key: page[key] for key in ("author", "language", "canonical_url", "published_at")
+                   if key in page and key not in desc},
+            }
+            if live_name:
+                fields.update(raw_root="vault", raw_relpath=live_name, tweet_captures=[live_name])
+            if kind == "tweet":
+                fields["tweet_url"] = desc.get("source_url") or f"https://x.com/i/status/{key}"
+
+            # Observation times belong to each receipt. The visible note retains its
+            # first timestamps, so an identical capture reuses its note and version.
+            times = {k: fields.pop(k) for k in ("observed_at", "captured_at") if k in fields}
+            def note_bytes(properties):
+                return (core.frontmatter(list(properties.items())) + "\n" + body).encode()
+            slug = core.clean_filename(page.get("title") or urlsplit(desc.get("source_url", "")).hostname or "Capture")
+            slug = re.sub(r"[\x00-\x1f\x7f]", "", slug).encode()[:180].decode("utf-8", "ignore").strip(" .") or "Capture"
+            suffix = hashlib.sha256(note_bytes(fields)).hexdigest()[:20]
+            note = note_dir / (slug + "-" + suffix + ".md")
+            relative = note.relative_to(root).as_posix()
+            index = spool / "web-projections"
             m.make_directory(index)
-            marker = index / hashlib.sha256(encoded).hexdigest()
-            if not marker.exists():
-                m.write_file(marker, b"web")
+            marker = index / hashlib.sha256(relative.encode()).hexdigest()
+            if marker.exists():
+                times = m.read_json(marker)
+            else:
+                staged_times = work / ".timestamps"
+                m.write_file(staged_times, m.json_bytes(times))
+                os.link(staged_times, marker)
                 m.fsync_dir(index)
-        native = m.capture_locked(
-            core,
-            root,
-            paths,
-            inner,
-            encoded,
-            {
-                "type": "IngestResult/v1",
-                "schema_version": 1,
-                "request_id": inner.request_id,
-                "vault_id": args.vault_id,
-                "policy_ref": args.policy_ref,
-            },
-        )
-        note = next(a for a in native["outputs"] if a["role"] == "normalized_note")
-        exact = m.read_file(root / note["snapshot_path"], m.MAX_NOTE_BYTES)
-        save(
-            "normalized_note", "note.md", exact, note["vault_relative_path"], "derived"
-        )
+            exact = note_bytes(fields | {k: times[k] for k in ("observed_at", "captured_at") if k in times})
+            if not note.exists():
+                staged_note = work / "note-output"
+                m.write_file(staged_note, exact)
+                os.link(staged_note, note)
+                m.fsync_dir(note_dir)
+            if m.read_file(note, m.MAX_NOTE_BYTES) != exact:
+                raise ValueError("canonical note changed")
+            save("normalized_note", "note.md", exact, relative, "derived")
+        else:
+            text = work / "Captured reference.txt"
+            rendered = f"{profile} {key}\n\n{body}\n\n" + "\n".join(
+                "[[" + e["vault_relative_path"] + "]]" for e in outputs
+            )
+            encoded = rendered.encode()
+            if len(encoded) > 4 * 1024 * 1024:
+                raise m.MachineError("unsupported", "normalized_text_too_large")
+            # Native ledger and layout remain the single authoritative Markdown writer.
+            inner = SimpleNamespace(request_id="normalized-" + binding[7:], source=text)
+            native = m.capture_locked(
+                core,
+                root,
+                paths,
+                inner,
+                encoded,
+                {
+                    "type": "IngestResult/v1",
+                    "schema_version": 1,
+                    "request_id": inner.request_id,
+                    "vault_id": args.vault_id,
+                    "policy_ref": args.policy_ref,
+                },
+            )
+            note = next(a for a in native["outputs"] if a["role"] == "normalized_note")
+            exact = m.read_file(root / note["snapshot_path"], m.MAX_NOTE_BYTES)
+            save(
+                "normalized_note", "note.md", exact, note["vault_relative_path"], "derived"
+            )
     result = base | {
         "binding": binding,
         **({"capture_binding":desc["capture_binding"]} if profile=="web" else {}),
@@ -348,7 +423,7 @@ def ingest(core, root, paths, args, _, base):
         "coverage": coverage,
         "qualifiers": {
             k: desc[k]
-            for k in ("language", "caption_source", "source_url", "captured_at", "retrieval", "retrieved_from","reason")
+            for k in ("language", "caption_source", "source_url", "captured_at", "retrieval", "retrieved_from","reason","note_layout")
             if k in desc
         },
         "observed_at": datetime.now(UTC).isoformat(),
