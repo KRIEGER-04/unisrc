@@ -1,8 +1,8 @@
 # src
 
-Standalone command-line tool for ingesting, browsing and exporting an Obsidian reference library. Install Python 3.12 and put this checkout's tools directory on PATH. Keep the executable, its companion module and aliases together.
+Standalone command-line tool for ingesting, browsing and exporting an Obsidian reference library. Install Python 3.12 and put this checkout's tools directory on PATH. Keep the executable, its companion modules and aliases together.
 
-    git clone https://github.com/OpenZLC/src.git
+    git clone https://github.com/KRIEGER-04/unisrc.git src
     export PATH="$PWD/src/tools:$PATH"
     src machine capabilities
 
@@ -46,3 +46,6 @@ inputs and request ID returns the immutable receipt. A changed observation needs
 a new request ID and preserves the stable source_id. The bundle limit is 24 MiB
 of supplied bytes across up to seven files, with 16 MiB per file. The normalized
 note and original attachments remain separately addressable.
+
+
+The machine interface can archive a supplied web observation with its paired server response and reports exact artifact hashes. Browser text, raw HTML, PDF, focal post responses and WebVTT use separate artifacts. `src machine receipt` reopens a rich receipt and `src machine document-receipt` checks a legacy document receipt. Both bind the vault, request and policy IDs. The read-only `provider-plan` and `web-check` subcommands resolve and check supported public-provider inputs for an authorized caller. Manual commands continue to work in an independent clone.

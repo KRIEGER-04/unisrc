@@ -17,6 +17,7 @@ MIME = {
     ".txt": "text/plain",
     ".md": "text/markdown",
     ".vtt": "text/vtt",
+    ".json": "application/json",
     ".pdf": "application/pdf",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
@@ -25,6 +26,7 @@ MIME = {
     ".html": "text/html",
 }
 SUFFIX = {
+    "web": {".md", ".txt", ".html", ".vtt", ".pdf", ".json"},
     "document": {".md", ".txt", ".pdf"},
     "tweet": {".md"},
     "youtube": {".vtt"},
@@ -136,6 +138,8 @@ def replay(core, root, paths, args, unused, base):
     )
     if folder.parent.is_symlink() or folder.is_symlink():
         raise ValueError("invalid receipt location")
+    if not folder.exists():
+        raise m.MachineError("rejected", "no_native_attempt")
     value = m.read_json(folder / "receipt.json")
     if any(value.get(k) != v for k, v in base.items()):
         raise ValueError("receipt belongs to another assignment")
@@ -159,6 +163,10 @@ def ingest(core, root, paths, args, _, base):
         "caption_source",
         "source_url",
         "captured_at",
+        "retrieval",
+        "reason",
+        "capture_binding",
+        "snapshot_scope",
     }:
         raise ValueError("unknown descriptor field")
     profile = desc["profile"]
@@ -174,7 +182,7 @@ def ingest(core, root, paths, args, _, base):
             or url.password
             or url.fragment
             or len(desc["source_url"]) > 2048
-            or url.query
+            or (url.query and profile != "web")
         ):
             raise ValueError("supply a canonical source URL without private parameters")
     if (
@@ -184,6 +192,18 @@ def ingest(core, root, paths, args, _, base):
         raise ValueError("capture time needs a timezone")
     if profile == "article" and not {"source_url", "captured_at"} <= desc.keys():
         raise ValueError("article capture requires original locator and capture time")
+    if profile == "web":
+        if desc.get("retrieval") not in {
+            "complete",
+            "failed",
+            "blocked",
+            "not_requested",
+        }:
+            raise ValueError("invalid web retrieval disposition")
+        if not re.fullmatch(r"sha256:[a-f0-9]{64}", desc.get("capture_binding", "")):
+            raise ValueError("web input binding required")
+    elif {"reason", "retrieval", "capture_binding", "snapshot_scope"} & desc.keys():
+        raise ValueError("unexpected web disposition")
     names = [desc["source"], *desc.get("attachments", [])]
     if (
         len(names) > 7
@@ -277,7 +297,12 @@ def ingest(core, root, paths, args, _, base):
         m.fsync_dir(bundle_dir)
         source = work / names[0]
         m.write_file(source, inputs[0][1])
-        body, coverage = normalize(core, desc, source, inputs[1:])
+        if profile == "web":
+            from _source_web import render
+
+            body, coverage = render(core, desc, inputs)
+        else:
+            body, coverage = normalize(core, desc, source, inputs[1:])
         text = work / "Captured reference.txt"
         rendered = f"{profile} {key}\n\n{body}\n\n" + "\n".join(
             "[[" + e["vault_relative_path"] + "]]" for e in outputs
@@ -287,6 +312,13 @@ def ingest(core, root, paths, args, _, base):
             raise m.MachineError("unsupported", "normalized_text_too_large")
         # Native ledger and layout remain the single authoritative Markdown writer.
         inner = SimpleNamespace(request_id="normalized-" + binding[7:], source=text)
+        if profile == "web":
+            index = paths["state"] / "machine" / "web-projections"
+            m.make_directory(index)
+            marker = index / hashlib.sha256(encoded).hexdigest()
+            if not marker.exists():
+                m.write_file(marker, b"web")
+                m.fsync_dir(index)
         native = m.capture_locked(
             core,
             root,
@@ -308,13 +340,14 @@ def ingest(core, root, paths, args, _, base):
         )
     result = base | {
         "binding": binding,
+        **({"capture_binding":desc["capture_binding"]} if profile=="web" else {}),
         "status": "created",
         "profile": profile,
         "external_id": key,
         "coverage": coverage,
         "qualifiers": {
             k: desc[k]
-            for k in ("language", "caption_source", "source_url", "captured_at")
+            for k in ("language", "caption_source", "source_url", "captured_at", "retrieval", "reason")
             if k in desc
         },
         "observed_at": datetime.now(UTC).isoformat(),

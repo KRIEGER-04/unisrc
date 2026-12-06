@@ -173,6 +173,24 @@ def replay_result(result_dir: Path, binding_digest: str, root: Path) -> dict:
     return receipt
 
 
+def document_receipt(ingestor, root, paths, args, data, base):
+    folder = (
+        paths["state"]
+        / "machine"
+        / hashlib.sha256(args.request_id.encode()).hexdigest()
+    )
+    if folder.parent.is_symlink() or folder.is_symlink():
+        raise ValueError("invalid receipt location")
+    if not folder.exists():
+        raise MachineError("rejected", "no_native_attempt")
+    result = replay_result(
+        folder / "result", read_json(folder / "intent.json")["request_digest"], root
+    )
+    if any(result.get(k) != v for k, v in base.items()):
+        raise ValueError("receipt assignment mismatch")
+    return result
+
+
 def capture_locked(ingestor: ModuleType, root: Path, paths: dict, args, data: bytes, base: dict) -> dict:
     spool = paths["state"] / "machine"
     make_directory(spool)
@@ -298,6 +316,28 @@ def run(argv: list[str], ingestor: ModuleType) -> int:
     bundle.add_argument("source",type=Path)
     receipt=commands.add_parser("receipt",help="Verify and replay a completed bundle from its vault")
     for option in ("vault-id","request-id","policy-ref"):receipt.add_argument("--"+option,required=True)
+    doc_receipt = commands.add_parser(
+        "document-receipt", help="Verify an existing document receipt without writing"
+    )
+    for option in ("vault-id", "request-id", "policy-ref"):
+        doc_receipt.add_argument("--" + option, required=True)
+    plan = commands.add_parser(
+        "provider-plan",
+        help="Resolve bounded anonymous provider requests for an authorized caller",
+    )
+    plan.add_argument(
+        "--profile",
+        choices=("public_focal_post", "public_caption_track"),
+        required=True,
+    )
+    plan.add_argument("--language", default="")
+    plan.add_argument("--locator", required=True)
+    web_check = commands.add_parser(
+        "web-check",
+        help="Validate a supplied focal post or caption before native archival",
+    )
+    web_check.add_argument("--locator", required=True)
+    web_check.add_argument("source",type=Path)
     inventory = commands.add_parser("inventory", help="List permitted canonical notes")
     inventory.add_argument("--prefix", action="append", required=True)
     inventory.add_argument("--after", default="")
@@ -309,9 +349,36 @@ def run(argv: list[str], ingestor: ModuleType) -> int:
         from _source_profiles import capabilities
         print(json_bytes({
             "bundle":capabilities(), "type": "SourceCapabilities/v1", "receipt": "IngestResult/v1",
-            "commands": ["document", "inventory", "observe","bundle","receipt"],
+            "commands": ["document", "inventory", "observe","bundle","receipt","document-receipt","web-check","provider-plan"],
             "document": {"suffixes": [".txt"], "encoding": "utf-8", "max_bytes": MAX_SOURCE_BYTES},
         }).decode(), end="")
+        return 0
+    if args.kind == "provider-plan":
+        from _source_web import provider_plan
+
+        try:
+            requests = provider_plan(
+                ingestor, args.profile, args.locator, args.language
+            )
+        except ValueError:
+            print('{"error":{"code":"provider_locator_invalid"}}')
+            return 2
+        print(json_bytes({"requests": requests}).decode(), end="")
+        return 0
+    if args.kind == "web-check":
+        from _source_web import provider_text
+
+        try:
+            _, coverage = provider_text(
+                ingestor,
+                args.source.name,
+                read_file(args.source, 1048576),
+                args.locator,
+            )
+        except (ValueError, OSError, TypeError, KeyError, RecursionError):
+            print('{"error":{"code":"provider_observation_invalid"}}')
+            return 2
+        print(json_bytes({"coverage": coverage}).decode(), end="")
         return 0
     if args.kind in {"inventory", "observe"}:
         try:
@@ -336,6 +403,8 @@ def run(argv: list[str], ingestor: ModuleType) -> int:
             from _source_profiles import ingest,replay
             base.update(type="IngestResult/v2",schema_version=2)
             receipt=locked(ingestor,args,base,None,ingest if args.kind=="bundle" else replay)
+        elif args.kind == "document-receipt":
+            receipt = locked(ingestor,args,base,None,document_receipt)
         else:
             receipt = capture(ingestor, args, base)
     except MachineError as exc:
