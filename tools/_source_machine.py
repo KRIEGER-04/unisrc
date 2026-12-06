@@ -332,7 +332,7 @@ def run(argv: list[str], ingestor: ModuleType) -> int:
     )
     plan.add_argument("--language", default="")
     plan.add_argument("--locator", required=True)
-    acquire = commands.add_parser("provider-fetch", help="Fetch tweet text or YouTube captions using src")
+    acquire = commands.add_parser("provider-fetch", help="Archive a tweet and its media or fetch YouTube captions using src")
     acquire.add_argument("--profile", required=True, choices=("public_focal_post", "public_caption_track"))
     acquire.add_argument("--locator", required=True)
     acquire.add_argument("--language", default="en")

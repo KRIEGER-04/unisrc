@@ -6526,20 +6526,18 @@ def extract_main_tweet_text(path: Path) -> str:
             text = text[end + 4:]
 
     out = []
-    for line in text.splitlines():
-        if line == "## Live tweet capture":
+    lines = text.strip().splitlines()
+    if lines and lines[0].startswith("# Tweet by "):
+        lines = lines[1:]
+    for line in lines:
+        if line in {"## Live tweet capture", "## Additional archived media"} or line.startswith(("> [!", "> > [!")):
             break
         if line.startswith("> >"):
             continue
-        if line.startswith("> [!"):
-            break
-        if line.startswith("> "):
-            part = line[2:]
-            if part.startswith(("![[", "![", "[View original]")):
-                continue
-            out.append(part)
-        elif line == ">":
-            out.append("")
+        part = line.removeprefix("> ") if line != ">" else ""
+        if part.startswith(("![[", "![", "[View original](", "[View source](", "💬 ")):
+            continue
+        out.append(part)
     return "\n".join(out).strip()
 
 
@@ -13349,7 +13347,12 @@ def active_tweet_rows(db):
 
 
 def match_live_record(db, candidate):
-    return unique_tweet_match(candidate, active_tweet_rows(db))
+    rows = active_tweet_rows(db)
+    # Use the same canonical preference as index reconciliation for old duplicate pairs.
+    exact = [row for row in rows if candidate.get("status_id") and row["status_id"] == candidate["status_id"]]
+    if exact:
+        return min(exact, key=lambda row: (row["source_kind"] != "screenshot", row["note_path"])), 2.0
+    return unique_tweet_match(candidate, rows)
 
 
 def capture_names(meta):
@@ -13415,8 +13418,17 @@ def enrich_tweet_note(path, incoming_meta, incoming_body=None, *, live_name=None
             if rel not in existing:
                 extra.append('![['+link+']]'); existing.add(rel)
         if extra:
-            atomic_write(path,text.rstrip()+'\n\n## Additional archived media\n\n'+'\n'.join(extra)+'\n')
+            footer = re.search(r'\n(\[View (?:source|original)\]\(https?://[^\n]+\))\s*$', text)
+            tail = ('\n\n' + footer[1]) if footer else ''
+            before = text[:footer.start()] if footer else text
+            atomic_write(path, before.rstrip()+'\n\n## Additional archived media\n\n'+'\n'.join(extra)+tail+'\n')
             changed=True
+    if live_name and incoming_body:
+        url = tweet_note_url(incoming_meta)
+        current = path.read_text(encoding="utf-8")
+        if url and not re.search(r"^\[View (?:original|source)\]\(https?://", current, re.M):
+            atomic_write(path, current.rstrip() + "\n\n[View source](" + url + ")\n")
+            changed = True
     return changed
 
 
@@ -13983,15 +13995,22 @@ def live_capture_bytes(data):
 
 def live_capture_draft(root, data, settings, tags):
     name, raw = live_capture_bytes(data)
-    sid, capture = live_status_id(data['url']), data['capture']
     folder = live_safe_folder(root, 'reference/tweets/raw')
     live_archive_bytes(folder/name, raw)
+    filename, draft = render_live_tweet(name, data, settings, tags)
+    return name, filename, draft
+
+
+def render_live_tweet(name, data, settings, tags, *, fields=None):
+    sid, capture = live_status_id(data['url']), data['capture']
     author = str(data.get('author_name') or 'Unknown')
     key = normalize_twitter_author_key(data.get('author_screen_name')) or twitter_key_from_url(data.get('author_url')) or twitter_key_from_url(data['url'])
     meta = dict(author=author, author_key=key or None, author_url=data.get('author_url') or ('https://x.com/'+key if key else None),
                 tweet_url=data['url'], saved_at=capture.get('fetched_at') or now_iso(), tweet_date=data.get('tweet_date'),
-                tweet_date_iso=data.get('tweet_date_iso'), source_type='plugin', raw_root='vault', raw_relpath=name,
+                tweet_date_iso=data.get('tweet_date_iso'), source_type=(fields or {}).get('source_type','plugin'),
+                raw_root='vault', raw_relpath=name,
                 tweet_captures=[name], tags=tags)
+    meta = (fields or {}) | meta
     if settings['includeAuthorBio'] and isinstance(data.get('author_bio'), dict):
         for k in ('description','location','followers'):
             meta['author_'+k] = data['author_bio'].get(k)
@@ -14002,21 +14021,25 @@ def live_capture_draft(root, data, settings, tags):
         combined += '\n\n> [!warning] Community Note:\n> '+str(data['community_note']).replace('\n','\n> ')
     if settings['mediaMode'] != 'none':
         combined += ''.join('\n\n![Embedded Media]('+u+')' for u in data.get('media_urls') or [] if isinstance(u,str))
-    footer = '[View original]('+data['url']+')'
+    parts = ['# Tweet by '+author, combined]
     if settings['includeMetrics'] and isinstance(data.get('metrics'),dict):
-        m=data['metrics']; footer += f"\n💬 {m.get('replies',0)} | 🔁 {m.get('reposts',0)} | ❤️ {m.get('likes',0)} | 👁️ {m.get('views',0)} | 🔖 {m.get('bookmarks',0)}"
-    body = '\n'.join(['# Tweet by '+author, '', *([footer,''] if settings['metadataAtTop'] else []),
-                      '> '+combined.replace('\n','\n> '), *([] if settings['metadataAtTop'] else ['',footer]), ''])
+        m=data['metrics']
+        metrics = f"💬 {m.get('replies',0)} | 🔁 {m.get('reposts',0)} | ❤️ {m.get('likes',0)} | 👁️ {m.get('views',0)} | 🔖 {m.get('bookmarks',0)}"
+        parts.insert(1 if settings['metadataAtTop'] else len(parts), metrics)
     failed = sum(bool(m.get('error')) for m in capture.get('media',[]) if isinstance(m,dict))
-    if failed: body += f'\n> [!warning] Media archive incomplete\n> {failed} media download(s) failed; remote links may stop working.\n'
-    if capture.get('media_inventory') == 'unavailable': body += '\n> [!warning] Partial capture\n> oEmbed fallback may omit media or truncate text.\n'
+    if failed:
+        parts.append(f'> [!warning] Media archive incomplete\n> {failed} media download(s) failed; remote links may stop working.')
+    if capture.get('media_inventory') == 'unavailable':
+        parts.append('> [!warning] Partial capture\n> oEmbed fallback may omit media or truncate text.')
+    parts.append('[View source]('+data['url']+')')
+    body = '\n\n'.join(parts)+'\n'
     filename = re.sub(r'[\\/:*?"<>|#^\[\]\x00-\x1f\x7f]', '', author+' - '+str(data.get('tweet_text') or '')[:50]).strip(' .')
     # Bound bytes, not Unicode characters, for APFS filename limits.
     filename = filename.encode('utf-8')[:200].decode('utf-8','ignore').strip(' .') or 'Tweet '+sid
     draft = frontmatter(list(meta.items()))+'\n'+body
     if len(draft) > 8*1024*1024:
         raise ValueError(f'tweet draft too large; capture retained: {name}')
-    return name, filename+'.md', draft
+    return filename+'.md', draft
 
 
 def live_save_data(root, data, settings, tags=None):
@@ -14095,36 +14118,75 @@ def tweet_live_command(argv, root, d, db):
     print("TWEET_PATH_JSON="+json.dumps(path,ensure_ascii=False))
 
 
+def web_tweet_marker(root, paths, path):
+    relative = path.relative_to(root).as_posix()
+    return paths["state"] / "machine" / "web-projections" / hashlib.sha256(relative.encode()).hexdigest()
+
+
+def unchanged_web_tweet(path, marker):
+    if not marker.is_file() or marker.is_symlink():
+        return False
+    stored = json.loads(marker.read_text())
+    if "sha256" in stored:
+        return sha256_file(path) == stored["sha256"]
+    head, separator, body = path.read_bytes().partition(b"\n---\n")
+    original = re.sub(rb"^(?:observed_at|captured_at): [^\n]*\n?", b"", head, flags=re.M)
+    digest = hashlib.sha256(original.rstrip(b"\n") + separator + body).hexdigest()
+    return path.stem.endswith("-" + digest[:20])
+
+
 def commit_live_tweet(root, d, db, name, filename, draft):
+    candidate = register_live_capture(db, root, d, name)
+    if candidate is None:
+        raise ValueError("missing live tweet capture")
+    return commit_tweet_draft(root, d, db, candidate, name, filename, draft)
+
+
+def commit_tweet_draft(root, d, db, candidate, name, filename, draft, *, web=False):
     """Common canonical write under the caller's existing writer lock."""
     import contextlib
     if Path(filename).name != filename or not filename.endswith('.md') or filename in ('.md','..md'):
         die('invalid tweet filename')
     if len(draft)>8*1024*1024 or not draft.startswith('---\n'):
         die('invalid tweet Markdown draft')
-    payload=load_live_capture(d,name)
     with contextlib.redirect_stdout(sys.stderr):
         sync_tweet_note_index(db,root,d,quiet=True)
-        capture=register_live_capture(db,root,d,name)
         # Parse draft with the same frontmatter parser without writing to posts.
         with tempfile.TemporaryDirectory() as td:
             temp=Path(td)/'draft.md'; temp.write_text(draft,encoding='utf-8')
             meta,body=parse_frontmatter_rich(temp)
-        if tweet_note_status_id(meta) != capture['status_id']:
+        if tweet_note_status_id(meta) != candidate['status_id']:
             die('draft status differs from archive')
-        candidate=dict(capture)
-        match, score=match_live_record(db,candidate)
+        match, _ = match_live_record(db,candidate)
         if match:
             path=safe_tweet_note(root,d,match['note_path'])
             if not path or not path.is_file():
                 die('matched tweet note disappeared; retry')
-            enrich_tweet_note(path,meta,body,live_name=name)
+            log(f"Already saved: {match['note_path']}")
+            old_meta, old_body = parse_frontmatter_rich(path)
+            marker = web_tweet_marker(root, d, path)
+            # Only replace unedited machine output. Older bridge filenames encoded
+            # the hash of the note before its two receipt timestamps were inserted.
+            owned = web and unchanged_web_tweet(path, marker)
+            if owned:
+                rank = {"link_only": 0, "metadata_only": 1, "browser_snapshot": 2, "focal_post": 3}
+                def quality(fields):
+                    return rank.get(fields.get("coverage"), 0), fields.get("body_source") == "post.json"
+                if quality(meta) >= quality(old_meta) and (body != old_body or quality(meta) != quality(old_meta)):
+                    atomic_write(path, draft)
+                    atomic_write(marker, json.dumps({"sha256": sha256_file(path)}))
+            elif not web or name:
+                enrich_tweet_note(path,meta,body,live_name=name)
         else:
             path=d['tweet_posts']/filename
             count=1
             while path.exists():
                 path=d['tweet_posts']/(Path(filename).stem+f' ({count}).md'); count+=1
             # Exclusive creation avoids overwriting an existing post.
+            if web:
+                marker = web_tweet_marker(root, d, path)
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write(marker, json.dumps({"sha256": hashlib.sha256(draft.encode()).hexdigest()}))
             with path.open('x',encoding='utf-8') as f: f.write(draft)
         upsert_tweet_note_index(db,root,path)
         sync_note_tags_for_path(db,root,path)
@@ -14301,7 +14363,7 @@ def clean_tweet_body(body: str) -> str:
             if at_start and line.startswith("# Tweet by "):
                 at_start = False
                 continue
-            if re.fullmatch(r"\[View original\]\(https?://(?:[\w-]+\.)?(?:x|twitter)\.com/[^\s]+\)", stripped, re.I):
+            if re.fullmatch(r"\[View (?:original|source)\]\(https?://(?:[\w-]+\.)?(?:x|twitter)\.com/[^\s]+\)", stripped, re.I):
                 continue
             if stripped.startswith("💬 ") and " | 🔁 " in stripped and " | ❤️ " in stripped:
                 continue  # generated engagement metrics footer

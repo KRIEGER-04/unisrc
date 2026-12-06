@@ -1,9 +1,11 @@
 """Offline, consented source files and native extractions. No provider or network calls."""
 
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -150,6 +152,39 @@ def replay(core, root, paths, args, unused, base):
         ] != m.digest(m.read_file(path, m.MAX_NOTE_BYTES)):
             raise ValueError("immutable receipt damaged")
     return value
+
+
+def commit_browser_tweet(core, root, paths, fields, body, live_name, inputs):
+    url = fields.pop("source_url")
+    sid = core.live_status_id(url)
+    fields.pop("title", None)  # Browser titles often repeat the entire post.
+    if fields.get("canonical_url") and core.tweet_note_status_id({"tweet_url": fields["canonical_url"]}) == sid:
+        del fields["canonical_url"]
+    with closing(core.db_open(paths["state"] / "index.sqlite")) as db:
+        if live_name:
+            payload = core.load_live_capture(paths, live_name)
+            data = dict(payload["normalized"], capture=payload["capture"])
+            if fields["body_source"] != "post.json":
+                # An explicit selection is independently archived beside the complete provider response.
+                data.update(thread_texts=[body], media_urls=[], community_note=None)
+            filename, draft = core.render_live_tweet(
+                live_name, data, core.live_tweet_settings(root), [], fields=fields
+            )
+            candidate = core.register_live_capture(db, root, paths, live_name)
+        else:
+            provider = dict(inputs).get("post.json")
+            node = json.loads(provider)["tweet"] if provider else {}
+            author = (node.get("author") or {}).get("name") or fields.get("author") or core.twitter_key_from_url(url)
+            name = author if author and author != "i" else "Unknown"
+            fields.update(author=name, tweet_url=url)
+            draft = (core.frontmatter(list(fields.items())) + "\n# Tweet by " + name + "\n\n"
+                     + (body.strip() + "\n\n" if body.strip() else "") + "[View source](" + url + ")\n")
+            filename = "Tweet " + sid + ".md"
+            candidate = {"status_id": sid}
+        relative = core.commit_tweet_draft(root, paths, db, candidate, live_name, filename, draft, web=True)
+        # Capture receipts describe this observation, even when a shared canonical
+        # note already includes another observation or the owner's personal edits.
+        return relative, draft.encode()
 
 
 def ingest(core, root, paths, args, _, base):
@@ -351,39 +386,41 @@ def ingest(core, root, paths, args, _, base):
                 **{key: page[key] for key in ("author", "language", "canonical_url", "published_at")
                    if key in page and key not in desc},
             }
-            if live_name:
-                fields.update(raw_root="vault", raw_relpath=live_name, tweet_captures=[live_name])
-            if kind == "tweet":
-                fields["tweet_url"] = desc.get("source_url") or f"https://x.com/i/status/{key}"
-
-            # Observation times belong to each receipt. The visible note retains its
-            # first timestamps, so an identical capture reuses its note and version.
-            times = {k: fields.pop(k) for k in ("observed_at", "captured_at") if k in fields}
-            def note_bytes(properties):
-                return (core.frontmatter(list(properties.items())) + "\n" + body).encode()
-            slug = core.clean_filename(page.get("title") or urlsplit(desc.get("source_url", "")).hostname or "Capture")
-            slug = re.sub(r"[\x00-\x1f\x7f]", "", slug).encode()[:180].decode("utf-8", "ignore").strip(" .") or "Capture"
-            suffix = hashlib.sha256(note_bytes(fields)).hexdigest()[:20]
-            note = note_dir / (slug + "-" + suffix + ".md")
-            relative = note.relative_to(root).as_posix()
-            index = spool / "web-projections"
-            m.make_directory(index)
-            marker = index / hashlib.sha256(relative.encode()).hexdigest()
-            if marker.exists():
-                times = m.read_json(marker)
+            if kind == "tweet" and profile == "web":
+                m.make_directory(spool / "web-projections")
+                relative, exact = commit_browser_tweet(core, root, paths, fields, body, live_name, inputs)
             else:
-                staged_times = work / ".timestamps"
-                m.write_file(staged_times, m.json_bytes(times))
-                os.link(staged_times, marker)
-                m.fsync_dir(index)
-            exact = note_bytes(fields | {k: times[k] for k in ("observed_at", "captured_at") if k in times})
-            if not note.exists():
-                staged_note = work / "note-output"
-                m.write_file(staged_note, exact)
-                os.link(staged_note, note)
-                m.fsync_dir(note_dir)
-            if m.read_file(note, m.MAX_NOTE_BYTES) != exact:
-                raise ValueError("canonical note changed")
+                if kind == "tweet":
+                    fields["tweet_url"] = fields.pop("source_url") or f"https://x.com/i/status/{key}"
+
+                # Observation times belong to each receipt. The visible note retains its
+                # first timestamps, so an identical capture reuses its note and version.
+                times = {k: fields.pop(k) for k in ("observed_at", "captured_at") if k in fields}
+                def note_bytes(properties):
+                    return (core.frontmatter(list(properties.items())) + "\n" + body).encode()
+                slug = core.clean_filename(page.get("title") or urlsplit(desc.get("source_url", "")).hostname or "Capture")
+                slug = re.sub(r"[\x00-\x1f\x7f]", "", slug).encode()[:180].decode("utf-8", "ignore").strip(" .") or "Capture"
+                suffix = hashlib.sha256(note_bytes(fields)).hexdigest()[:20]
+                note = note_dir / (slug + "-" + suffix + ".md")
+                relative = note.relative_to(root).as_posix()
+                index = spool / "web-projections"
+                m.make_directory(index)
+                marker = index / hashlib.sha256(relative.encode()).hexdigest()
+                if marker.exists():
+                    times = m.read_json(marker)
+                else:
+                    staged_times = work / ".timestamps"
+                    m.write_file(staged_times, m.json_bytes(times))
+                    os.link(staged_times, marker)
+                    m.fsync_dir(index)
+                exact = note_bytes(fields | {k: times[k] for k in ("observed_at", "captured_at") if k in times})
+                if not note.exists():
+                    staged_note = work / "note-output"
+                    m.write_file(staged_note, exact)
+                    os.link(staged_note, note)
+                    m.fsync_dir(note_dir)
+                if m.read_file(note, m.MAX_NOTE_BYTES) != exact:
+                    raise ValueError("canonical note changed")
             save("normalized_note", "note.md", exact, relative, "derived")
         else:
             text = work / "Captured reference.txt"

@@ -210,7 +210,7 @@ def clean_tweet_body(body: str) -> str:
             if at_start and line.startswith("# Tweet by "):
                 at_start = False
                 continue
-            if re.fullmatch(r"\[View original\]\(https?://(?:[\w-]+\.)?(?:x|twitter)\.com/[^\s]+\)", stripped, re.I):
+            if re.fullmatch(r"\[View (?:original|source)\]\(https?://(?:[\w-]+\.)?(?:x|twitter)\.com/[^\s]+\)", stripped, re.I):
                 continue
             if stripped.startswith("💬 ") and " | 🔁 " in stripped and " | ❤️ " in stripped:
                 continue  # generated engagement metrics footer
