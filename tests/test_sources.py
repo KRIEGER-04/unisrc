@@ -48,7 +48,7 @@ class SourcesTest(unittest.TestCase):
         }
 
     def invoke(
-        self, *args: str, executable: str = "src", input_text: str | None = None,
+        self, *args: str, executable: str = "docget", input_text: str | None = None,
         cwd: Path | None = None, env: dict | None = None,
     ) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -183,10 +183,29 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         result, receipt = self.capture()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(receipt["status"], "duplicate")
-        export = self.invoke("export", "--kind", "document")
+        export = self.invoke("--kind", "document", executable="docexport")
         self.assertEqual(export.returncode, 0, export.stderr)
         self.assertIn("Synthetic reference", export.stdout)
         self.assertEqual(len(list((self.vault / "reference/documents").glob("*.md"))), 1)
+
+    def test_separate_cli_help_and_export_boundary(self):
+        outside = self.workspace
+        for executable in ("docget", "docexport"):
+            help_result = self.invoke("--help", executable=executable, cwd=outside)
+            self.assertEqual(help_result.returncode, 0, help_result.stderr)
+            self.assertIn(executable, help_result.stdout)
+        self.assertFalse((outside / "reference").exists())
+        self.assertNotEqual(self.invoke("export", "--kind", "document").returncode, 0)
+        self.assertNotEqual(self.invoke("machine", "document", executable="docexport").returncode, 0)
+        self.assertFalse((self.vault / "reference").exists())
+        self.assertEqual(self.capture()[0].returncode, 0)
+        old = self.invoke("export", "--kind", "document", executable="src")
+        new = self.invoke("--kind", "document", executable="docexport")
+        self.assertEqual(old.returncode, 0, old.stderr)
+        self.assertEqual(new.returncode, 0, new.stderr)
+        self.assertEqual(new.stdout, old.stdout)
+        caps = self.invoke("machine", "capabilities")
+        self.assertEqual(json.loads(caps.stdout)["type"], "SourceCapabilities/v1")
 
     def test_legacy_tweet_live_wire_and_read_only_author_export(self):
         initial = self.invoke("init", executable="ingest-source")
@@ -220,6 +239,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         export = self.invoke("fixture_author", "--vault", str(self.vault), executable="export-author")
         self.assertEqual(export.returncode, 0, export.stderr)
         self.assertIn("Synthetic capture body.", export.stdout)
+        canonical = self.invoke("author", "fixture_author", executable="docexport")
+        self.assertEqual(canonical.returncode, 0, canonical.stderr)
+        self.assertIn("Synthetic capture body.", canonical.stdout)
         observed = self.invoke("machine", "observe", "reference/tweets/posts/Example.md", executable="sources")
         self.assertEqual(observed.returncode, 0, observed.stderr)
         snapshot = json.loads(observed.stdout)

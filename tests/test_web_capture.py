@@ -18,7 +18,7 @@ import _source_web as web
 class NativeProviderTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        loader = importlib.machinery.SourceFileLoader("standalone_src", str(TOOLS / "src"))
+        loader = importlib.machinery.SourceFileLoader("standalone_src", str(TOOLS / "_docsrc.py"))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         cls.core = importlib.util.module_from_spec(spec)
         sys.modules[loader.name] = cls.core
@@ -68,7 +68,7 @@ class NativeProviderTest(unittest.TestCase):
                     "retrieval": "complete", "capture_binding": "sha256:" + "1"*64,
                     "page_metadata": {"metadata": {"title": f"({i}) Volatile browser title"}},
                 }))
-                cmd = [str(TOOLS/"src"), "machine", "bundle", "--vault-id", "scratch",
+                cmd = [str(TOOLS/"docget"), "machine", "bundle", "--vault-id", "scratch",
                        "--policy-ref", "private", "--request-id", str(i), "--", str(folder/"descriptor.json")]
                 receipt = json.loads(subprocess.check_output(cmd))
                 paths.append(receipt["outputs"][-1]["vault_relative_path"])
@@ -126,7 +126,7 @@ class NativeProviderTest(unittest.TestCase):
             descriptor = folder/"descriptor.json"
             descriptor.write_text(json.dumps(desc))
             def save(request):
-                cmd = [str(TOOLS/"src"), "machine", "bundle", "--vault-id", "scratch", "--policy-ref", "private",
+                cmd = [str(TOOLS/"docget"), "machine", "bundle", "--vault-id", "scratch", "--policy-ref", "private",
                        "--request-id", request, "--", str(descriptor)]
                 return json.loads(subprocess.check_output(cmd, cwd=root))["outputs"][-1]
             result = save("new")
@@ -157,7 +157,7 @@ class NativeProviderTest(unittest.TestCase):
                 first, *others = files
                 path = folder / "descriptor.json"
                 path.write_text(json.dumps(dict(desc, source=first, attachments=others, retrieval=retrieval, **extra)))
-                return subprocess.run([str(TOOLS/"src"), "machine", "bundle", "--vault-id", "scratch",
+                return subprocess.run([str(TOOLS/"docget"), "machine", "bundle", "--vault-id", "scratch",
                                        "--policy-ref", "private", "--request-id", key, "--", str(path)],
                                       cwd=root, capture_output=True)
             for key, files, retrieval in (

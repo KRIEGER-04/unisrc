@@ -7,7 +7,7 @@ import tempfile
 import unittest
 import wave
 
-TOOLS = Path(__file__).resolve().parents[1] / "tools/src"
+TOOLS = Path(__file__).resolve().parents[1] / "tools/docget"
 
 
 class BundleTest(unittest.TestCase):

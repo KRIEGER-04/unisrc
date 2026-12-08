@@ -302,7 +302,9 @@ def locked(ingestor,args,base,data,operation):
 
 
 def run(argv: list[str], ingestor: ModuleType) -> int:
-    command = "src" if Path(sys.argv[0]).name == "src" else "source"
+    command = Path(sys.argv[0]).name
+    if command not in {"docget", "docexport", "src", "source", "sources", "ingest-source"}:
+        command = "docget"
     parser = argparse.ArgumentParser(prog=f"{command} machine")
     commands = parser.add_subparsers(dest="kind", required=True)
     commands.add_parser("capabilities", help="List qualified local machine operations")
@@ -332,7 +334,7 @@ def run(argv: list[str], ingestor: ModuleType) -> int:
     )
     plan.add_argument("--language", default="")
     plan.add_argument("--locator", required=True)
-    acquire = commands.add_parser("provider-fetch", help="Archive a tweet and its media or fetch YouTube captions using src")
+    acquire = commands.add_parser("provider-fetch", help="Archive a tweet and its media or fetch YouTube captions using docget")
     acquire.add_argument("--profile", required=True, choices=("public_focal_post", "public_caption_track"))
     acquire.add_argument("--locator", required=True)
     acquire.add_argument("--language", default="en")
@@ -343,7 +345,7 @@ def run(argv: list[str], ingestor: ModuleType) -> int:
     )
     web_check.add_argument("--locator", required=True)
     web_check.add_argument("source",type=Path)
-    shots = commands.add_parser("screenshot-notes", help="Resolve canonical notes for a src tweets input directory")
+    shots = commands.add_parser("screenshot-notes", help="Resolve canonical notes for a docget tweets input directory")
     shots.add_argument("directory", type=Path)
     inventory = commands.add_parser("inventory", help="List permitted canonical notes")
     inventory.add_argument("--prefix", action="append", required=True)

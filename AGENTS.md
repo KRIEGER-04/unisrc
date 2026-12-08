@@ -1,1 +1,1 @@
-Keep native layout, stdout, compatibility aliases and the single writer lock. Exercise the native suite from this checkout. Machine data belongs in a disposable vault. Keep real captures, credentials and SQLite out of this repository.
+Keep the docget acquisition and docexport export interfaces distinct, with shared implementation. Keep native layout, stdout, compatibility aliases and the single writer lock. Exercise the native suite from this checkout. Machine data belongs in a disposable vault. Keep real captures, credentials and SQLite out of this repository.
