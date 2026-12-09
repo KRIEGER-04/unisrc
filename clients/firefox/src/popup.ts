@@ -50,20 +50,36 @@ function renderReceipts(s: ViewState) {
 function show(s: ViewState, showReceipt = false) {
     state = s;
     receiptOnly = showReceipt;
-    text('connection', s.connected ? `Connected · ${s.capabilities?.version === 1 ? 'legacy v1 (limited)' : 'Unisink v2'}` : 'Disconnected');
+    const profiles=s.profiles??[], selected=profiles.find(p=>p.id===s.activeProfile);
+    text('connection',s.connected?'Connected · '+(selected?.label??s.options?.destination??'Docsrc'):'Disconnected');
+    hide('profilePicker',profiles.length<=1);
+    setOptions('profileSelect',profiles.map(p=>({value:p.id,label:p.label+' · '+p.destination+' · '+p.base})),s.activeProfile);
+    select('profileSelect').disabled=!!s.pending||busy;
+    text('activeDestination',s.options?.base?(s.options.destination+' · '+s.options.base):'');
+    hide('activeDestination',!s.options?.base);
     hide('offlinePanel', s.connected);
     hide('pendingPanel', !s.pending);
     hide('capturePanel', !s.connected || !!s.pending || showReceipt);
     hide('dashboard', !s.dashboard);
     if (s.pending) {
-        text('pendingText', `Capture ${s.pending.id}\nDestination: ${s.pending.destination}\nAttempt ${s.pending.attempts}/5\n${s.pending.message}${s.pending.nextAt > Date.now() ? '\nRetry after ' + new Date(s.pending.nextAt).toLocaleTimeString() : ''}`);
+        text('pendingText', `Capture ${s.pending.id}\nDestination: ${s.pending.destination}${s.pending.base?' · '+s.pending.base:''}\nAttempt ${s.pending.attempts}/5\n${s.pending.message}${s.pending.nextAt > Date.now() ? '\nRetry after ' + new Date(s.pending.nextAt).toLocaleTimeString() : ''}`);
         $<HTMLButtonElement>('retry').disabled = s.pending.blocked || !s.connected;
     }
     renderReceipts(s);
-    const dest = val('destination') || s.options?.destination;
+    const dest = s.options?.destination || val('destination');
     setOptions('destination', (s.capabilities?.destinations || []).map(d => ({ label: d.label, value: d.id })), dest);
+    hide('collectionPicker',(s.capabilities?.destinations.length??0)<=1);
     updateConstraints();
 }
+select('profileSelect').addEventListener('change',async()=>{
+    if(busy||state.pending) return;
+    try {
+        const s=await call<ViewState>('switchProfile',{id:val('profileSelect')});
+        clientKey=crypto.randomUUID();
+        show(s,false);
+        notice(s.connected?'Destination selected.':'Reconnect this destination in Settings.');
+    } catch(e) { show(state,receiptOnly); notice((e as Error).message,true); }
+});
 function updateConstraints() {
     const mode = val('mode') as Mode;
     const cap = state.capabilities?.destinations.find(d => d.id === val('destination'));
@@ -83,6 +99,7 @@ action('submit', async () => {
     if (!state.capabilities || !state.connected) throw Error('Open Settings to connect.');
     busy = true;
     $('capturePanel').inert = true;
+    select('profileSelect').disabled=true;
     text('submit', 'Capturing…');
     notice('Capturing…');
     try {
@@ -110,13 +127,14 @@ action('submit', async () => {
             confidence: val('confidence') as Confidence, rationale: val('rationale'), handling: val('handling') as Handling,
             observation: obs, confirmed: true,
         };
-        const result = await call<ViewState>('submit', { draft: { ...draft, clientKey } });
+        const result = await call<ViewState>('submit', { draft: { ...draft, clientKey },profileId:state.activeProfile,viewBinding:state.viewBinding });
         show(result, true);
         notice(result.pending ? result.pending.message : 'Capture submitted.');
     } finally {
         $('capturePanel').inert = false;
         text('submit', 'Capture');
         busy = false;
+        select('profileSelect').disabled=!!state.pending;
     }
 });
 for (const id of ['settings', 'openSettings'])
