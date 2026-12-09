@@ -363,6 +363,7 @@ CREATE TABLE IF NOT EXISTS delivery_events (
     origin_installation TEXT NOT NULL,
     source_id TEXT NOT NULL,
     version_id TEXT NOT NULL,
+    prior_version_id TEXT,
     kind TEXT NOT NULL CHECK (kind IN ('accepted','withdraw','delete')),
     accepted_event_id TEXT,
     manifest_digest TEXT NOT NULL,
