@@ -5,8 +5,8 @@ to elevate an HTTP or consumer credential; those require explicit grants.
 """
 from __future__ import annotations
 
-from dataclasses from pathlib import Path
-import replace
+from dataclasses import replace
+from pathlib import Path
 import re
 import sqlite3
 
