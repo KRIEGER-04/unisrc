@@ -59,7 +59,8 @@ def url_profile(locator: str) -> str:
     if host in {"youtu.be", "youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"} or host.endswith(".youtube.com"):
         return "youtube"
     if host in {"x.com", "twitter.com"} or host.endswith((".x.com", ".twitter.com")):
-        return "tweet"
+        from .tweet_timeline import is_author_url
+        return "tweet-author" if is_author_url(locator) else "tweet"
     if host in {"reddit.com", "redd.it"} or host.endswith(".reddit.com"):
         return "reddit"
     if host in {"doi.org", "pubmed.ncbi.nlm.nih.gov", "dx.doi.org"}:
@@ -105,6 +106,8 @@ def validate_request(request: AcquisitionRequest) -> str:
            for group in ((*request.evidence, *((request.file,) if request.file else ())), request.observation_assets)):
         raise ValueError("duplicate acquisition evidence role/name")
     profile = resolve_profile(request)
+    if profile=="tweet-author":
+        raise UnsupportedProfile("author timelines are discovery batches; use docsrc save with an author profile URL on the server")
     if profile not in IMPLEMENTED:
         raise UnsupportedProfile(f"{profile} acquisition is not implemented yet")
     records=[a for a in request.evidence if a.role=="tweet_record"]
