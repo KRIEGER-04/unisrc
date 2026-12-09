@@ -1,7 +1,7 @@
 """Manual author acquisition using the same per-status Save/Stage intake."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import sqlite3
 import time
@@ -22,7 +22,7 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
                  since: str | None=None,until: str | None=None,page_size: int=20,max_pages: int=1,
                  cursor: str | None=None,include_replies: bool=False,include_thread: bool=True,media: str="images",
                  image_max_bytes: int=8*1024**2,video_max_bytes: int=25*1024**2,
-                 admission: AdmissionPolicy=AdmissionPolicy.AUTO_SAVE) -> dict:
+                 admission: AdmissionPolicy=AdmissionPolicy.AUTO_SAVE,reprocess: bool=False) -> dict:
     if not 1<=len(authors)<=MAX_AUTHORS:
         raise ValueError("select 1–16 author profile URLs")
     urls=tuple(dict.fromkeys(canonical_author(url) for url in authors))
@@ -30,6 +30,8 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
         raise ValueError("page size must be 1–100 and max pages 1–20")
     if type(include_thread) is not bool or type(include_replies) is not bool:
         raise ValueError("invalid author timeline options")
+    if type(reprocess) is not bool:
+        raise ValueError("invalid refresh option")
     if media not in {"none","images","videos","all"} or any(type(n) is not int or not 1<=n<=25*1024**2
           for n in (image_max_bytes,video_max_bytes)):
         raise ValueError("invalid media download policy or byte limit")
@@ -82,7 +84,8 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
                     break
                 request_id="author-"+fingerprint([run_id,collection,url,item.identity.external_id,item.revision])
                 try:
-                    receipt=acquire(library,actor,IntakeRequest(request_id,collection,admission,item.request))
+                    receipt=acquire(library,actor,IntakeRequest(request_id,collection,admission,
+                        replace(item.request,reprocess=reprocess)))
                     report["items"].append({"status_id":item.identity.external_id,"url":item.metadata.source_url,**asdict(receipt)})
                 except (IntegrityError,OSError,sqlite3.Error):
                     report["items"].append({"status_id":item.identity.external_id,"request_id":request_id,"status":"uncertain"})
