@@ -184,6 +184,10 @@ def initialize(state: Path, library: Path | None = None, *, collection: str | No
                 except FileExistsError:
                     pass
             installation.verify_binding()
+            # Create the initial empty managed subtree as well as its registry
+            # row, so cwd inference works even before the first accepted note.
+            for initial in db.execute("SELECT id FROM collections"):
+                checked_dir(installation.library / initial[0], create=True)
             with db:
                 db.execute("UPDATE installation SET bound=1 WHERE singleton=1")
             return installation
