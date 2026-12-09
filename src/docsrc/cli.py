@@ -76,6 +76,7 @@ def parser() -> argparse.ArgumentParser:
     issue = auth_actions.add_parser("create")
     issue.add_argument("--role",choices=("owner","capture"),required=True)
     issue.add_argument("--label",required=True)
+    issue.add_argument("--rebind-principal",help="explicitly reissue a historical capture principal after collection activation")
     auth_actions.add_parser("list")
     revoke = auth_actions.add_parser("revoke")
     revoke.add_argument("credential_id")
@@ -470,7 +471,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         if args.auth_action=="create":
             emit(credentials.create(args.role,args.label,collection=(
                 select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
-                if args.role=="capture" else None)))
+                if args.role=="capture" else None),rebind_principal=args.rebind_principal))
         elif args.auth_action=="list":
             emit(credentials.list())
         elif args.auth_action=="revoke":
