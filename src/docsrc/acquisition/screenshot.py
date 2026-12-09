@@ -545,3 +545,33 @@ def render_screenshot_body(t: dict, *, escape: Callable[[str], str] = lambda tex
                 lines += [">", f"> > [!quote] Quoting {escape(qlabel)}"]
                 lines += quote_lines(escape(cq.get("text") or ""), "> > ")
     return lines
+
+
+def context_score(items):
+    return (
+        len(items),
+        sum(
+            len(norm_text(x.get("text")))
+            for x in items
+            if isinstance(x, dict)
+        ),
+    )
+
+
+def merge_screenshot_observations(old: dict, new: dict) -> dict:
+    """The original longer-text/richer-context rule, detached from SQL."""
+    use_new_text = len(norm_text(new.get("text"))) > len(norm_text(old.get("text")))
+    merged = dict(old)
+    for key in ("author", "author_key", "handle", "timestamp", "timestamp_raw",
+                "relation", "context_note", "media", "quoted_tweet"):
+        if new.get(key):
+            merged[key] = new[key]
+    if use_new_text:
+        merged["text"] = new["text"]
+        merged["is_partial"] = bool(new.get("is_partial"))
+    old_context = old.get("conversation_context") or []
+    new_context = new.get("conversation_context") or []
+    merged["conversation_context"] = (
+        new_context if context_score(new_context) > context_score(old_context) else old_context
+    )
+    return merged

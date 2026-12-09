@@ -12,7 +12,7 @@ from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Prove
 from .network import clean_url
 from .render import markdown_text
 from .tweet_fetch import LIVE_TWEET_SETTINGS, LiveTweetFetcher, live_check_http_url, live_http
-from .tweet_identity import live_status_id, normalize_twitter_author_key, canonical_tweet_identity
+from .tweet_identity import live_status_id, normalize_twitter_author_key, canonical_tweet_identity, live_match_evidence
 
 MAX_REQUESTS = 48
 MEDIA_TYPES = {
@@ -116,6 +116,9 @@ def tweet(locator: str) -> DocumentPacket:
     assets.append(Artifact("provenance", "observation.json", "application/json",
                            json.dumps(record, ensure_ascii=False, sort_keys=True,
                                       separators=(",", ":")).encode()))
+    match = live_match_evidence({"normalized": data, "capture": capture, "status_id": status_id, "tweet_url": data["url"]})
+    assets.append(Artifact("tweet_identity", "identity.json", "application/json",
+                           json.dumps(match, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()))
     assets.extend(media.values())
     if len(assets) > 64:
         raise CoreError("tweet artifact count exceeds budget")

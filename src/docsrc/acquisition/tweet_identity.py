@@ -155,6 +155,10 @@ def validated_screenshot_timestamp(
 
     if not raw or year not in raw:
         return None
+    try:
+        dt.datetime.fromisoformat(ts)
+    except ValueError:
+        return None
 
     return ts
 
@@ -289,3 +293,103 @@ def live_date_fields(value, include_time):
         return date, local.isoformat(timespec='seconds')
     except (ValueError, TypeError, OverflowError):
         return None, None
+
+
+MONTHS = {
+    m: i
+    for i, m in enumerate(
+        [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ],
+        1,
+    )
+}
+
+
+def tweet_note_url(meta: dict[str, str]) -> str:
+    for key in ("tweet_url","url","source_url"):
+        value=meta.get(key)
+        if isinstance(value,str) and value.strip(): return value.strip()
+    return ""
+
+
+def tweet_note_status_id(meta: dict[str, str]) -> str | None:
+    m = re.match(r"^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/[^/]+/(?:web/)?status/(\d+)(?:[/?#]|$)", tweet_note_url(meta), re.I)
+    return m.group(1) if m else None
+
+
+def tweet_note_match_timestamp(
+    meta: dict[str, str],
+) -> tuple[str | None, str | None]:
+    """
+    Return (minute, date) keys used only for conservative duplicate lookup.
+
+    The inline tweet plugin stores display dates such as:
+      Aug 15, 2026 ° 10:52 PM
+    Screenshot extraction stores validated ISO values. Both normalize to the
+    same local wall-clock minute when the time is available.
+    """
+    iso = (meta.get("tweet_date_iso") or "").strip()
+
+    m = re.match(
+        r"^(\d{4}-\d{2}-\d{2})"
+        r"(?:[T ](\d{2}):(\d{2})(?::\d{2})?)?",
+        iso,
+    )
+    if m:
+        date = m.group(1)
+        minute = (
+            f"{date}T{m.group(2)}:{m.group(3)}"
+            if m.group(2) is not None
+            else None
+        )
+        return minute, date
+
+    raw = (meta.get("tweet_date") or meta.get("date") or "").strip()
+    m = re.search(
+        r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
+        r"(\d{1,2}),\s+(\d{4})"
+        r"(?:\s*[°·\-]?\s*(\d{1,2}):(\d{2})\s*(AM|PM))?",
+        raw,
+        re.I,
+    )
+    if not m:
+        return None, None
+
+    mon = MONTHS[m.group(1).title()]
+    day = int(m.group(2))
+    year = int(m.group(3))
+    date = f"{year:04d}-{mon:02d}-{day:02d}"
+
+    if not m.group(4):
+        return None, date
+
+    hh = int(m.group(4))
+    mm = int(m.group(5))
+    ap = m.group(6).upper()
+
+    if ap == "PM" and hh != 12:
+        hh += 12
+    if ap == "AM" and hh == 12:
+        hh = 0
+
+    return f"{date}T{hh:02d}:{mm:02d}", date
+
+
+def live_match_evidence(payload: dict) -> dict:
+    n = payload['normalized']
+    focal_text=n.get('tweet_text') or ''
+    capture=payload.get('capture') or {}
+    if isinstance(capture,dict):
+        for response in capture.get('responses') or []:
+            raw=response.get('response') if isinstance(response,dict) else None
+            if not isinstance(raw,dict): continue
+            for node in (raw.get('tweet'),raw.get('status'),*(raw.get('thread') if isinstance(raw.get('thread'),list) else [])):
+                if isinstance(node,dict) and str(node.get('id') or tweet_note_status_id({'tweet_url':node.get('url') or ''}))==str(payload['status_id']) and isinstance(node.get('text'),str) and node['text']:
+                    focal_text=node['text']; break
+    minute, date = tweet_note_match_timestamp({'tweet_date_iso': n.get('tweet_date_iso') or '', 'tweet_date': n.get('tweet_date') or ''})
+    row = dict(status_id=str(payload['status_id']),
+               author_key=normalize_twitter_author_key(n.get('author_screen_name')) or twitter_key_from_url(n.get('author_url')) or (twitter_key_from_url(payload['tweet_url']) if '/i/status/' not in payload['tweet_url'] else '') or '',
+               timestamp_minute=minute, timestamp_date=date, text=focal_text)
+    return row

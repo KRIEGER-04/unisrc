@@ -152,11 +152,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "status":
                 pending = db.execute("SELECT count(*) FROM save_intents").fetchone()[0]
                 cleanup = db.execute("SELECT count(*) FROM requests WHERE status='saved' AND operation_id IS NOT NULL").fetchone()[0]
+                groups = db.execute("SELECT count(*) FROM acquisition_groups WHERE completed_at IS NULL").fetchone()[0]
                 emit({"installation_id": installation.id, "library": str(installation.library),
                       "sources": db.execute("SELECT count(*) FROM sources").fetchone()[0],
                       "versions": db.execute("SELECT count(*) FROM versions").fetchone()[0],
-                      "pending_saves": pending, "pending_save_cleanup": cleanup,
-                      "recovery_required": pending + cleanup > 0})
+                      "pending_saves": pending, "pending_save_cleanup": cleanup, "pending_acquisition_groups": groups,
+                      "recovery_required": pending + cleanup + groups > 0})
                 return 0
             library.recover()
             if args.command == "save":

@@ -42,6 +42,15 @@ CREATE TABLE IF NOT EXISTS artifacts (
 );
 CREATE INDEX IF NOT EXISTS artifacts_by_path ON artifacts(path);
 CREATE UNIQUE INDEX IF NOT EXISTS markdown_paths ON artifacts(path) WHERE role='markdown';
+CREATE TABLE IF NOT EXISTS tweet_match_index (
+    source_id TEXT PRIMARY KEY REFERENCES sources(id),
+    status_id TEXT,
+    author_key TEXT NOT NULL,
+    timestamp_minute TEXT,
+    timestamp_date TEXT,
+    text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tweet_match_lookup ON tweet_match_index(author_key,timestamp_date);
 CREATE TABLE IF NOT EXISTS aliases (
     collection TEXT NOT NULL,
     namespace TEXT NOT NULL,

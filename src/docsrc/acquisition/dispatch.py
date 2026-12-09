@@ -14,7 +14,7 @@ from .supplied import bookmark
 from .web import website
 from .tweet import tweet
 from .tweet_identity import live_status_id
-from .images import IMAGE_MEDIA, image, screenshot
+from .images import IMAGE_MEDIA, image, screenshot, validate_image
 
 
 class UnsupportedProfile(CoreError):
@@ -114,6 +114,8 @@ def validate_request(request: AcquisitionRequest) -> str:
             raise UnsupportedProfile(f"{suffix} extraction is not implemented yet")
         if request.file.media_type != FILE_MEDIA[suffix]:
             raise ValueError("supplied media type does not match supported format")
+        if profile == "image" or profile in MULTI_PROFILES:
+            validate_image(request.file)
     return profile
 
 

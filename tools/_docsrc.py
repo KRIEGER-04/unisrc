@@ -27,6 +27,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse, unquote
 
+from docsrc.acquisition.tweet_identity import MONTHS, tweet_note_url, tweet_note_status_id, tweet_note_match_timestamp, live_match_evidence
+from docsrc.acquisition.screenshot import merge_screenshot_observations
+
 from docsrc.acquisition.vision import (
     VisionJSONError,
     VisionRequestError,
@@ -4145,22 +4148,19 @@ def add_tweet(
         except Exception:
             old_conversation = []
 
-        def context_score(items):
-            return (
-                len(items),
-                sum(
-                    len(norm_text(x.get("text")))
-                    for x in items
-                    if isinstance(x, dict)
-                ),
-            )
+        def previous_json(key, default):
+            try:
+                return json.loads(old[key] or json.dumps(default))
+            except Exception:
+                return default
 
-        use_new_text = len(norm_text(text)) > len(norm_text(old["text"]))
-        best_conversation = (
-            conversation
-            if context_score(conversation) > context_score(old_conversation)
-            else old_conversation
-        )
+        merged = merge_screenshot_observations({
+            "author": old["author"], "author_key": old["author_key"], "handle": old["handle"],
+            "timestamp": old["timestamp_iso"], "timestamp_raw": old["timestamp_raw"],
+            "text": old["text"], "relation": old["relation"], "context_note": old["context_note"],
+            "media": previous_json("media_json", []), "quoted_tweet": previous_json("quoted_tweet_json", None),
+            "conversation_context": old_conversation, "is_partial": bool(old["is_partial"]),
+        }, t)
 
         db.execute(
             """UPDATE tweets SET
@@ -4169,22 +4169,13 @@ def add_tweet(
                conversation_json=?,is_partial=?,updated_at=?
                WHERE fingerprint=?""",
             (
-                t.get("author") or old["author"],
-                t.get("author_key") or old["author_key"],
-                t.get("handle") or old["handle"],
-                t.get("timestamp") or old["timestamp_iso"],
-                t.get("timestamp_raw") or old["timestamp_raw"],
-                text if use_new_text else old["text"],
-                t.get("relation") or old["relation"],
-                t.get("context_note") or old["context_note"],
-                json.dumps(media, ensure_ascii=False) if media else old["media_json"],
-                (
-                    json.dumps(quoted, ensure_ascii=False)
-                    if quoted
-                    else old["quoted_tweet_json"]
-                ),
-                json.dumps(best_conversation, ensure_ascii=False),
-                int(bool(t.get("is_partial"))) if use_new_text else old["is_partial"],
+                merged.get("author"), merged.get("author_key"), merged.get("handle"),
+                merged.get("timestamp"), merged.get("timestamp_raw"), merged.get("text"),
+                merged.get("relation"), merged.get("context_note"),
+                json.dumps(merged.get("media") or [], ensure_ascii=False),
+                json.dumps(merged["quoted_tweet"], ensure_ascii=False) if merged.get("quoted_tweet") else None,
+                json.dumps(merged.get("conversation_context") or [], ensure_ascii=False),
+                int(bool(merged.get("is_partial"))),
                 now_iso(),
                 fp,
             ),
@@ -5533,18 +5524,6 @@ def derive_handle(meta: dict[str, str]) -> str:
     return f"@{key}" if key else ""
 
 
-MONTHS = {
-    m: i
-    for i, m in enumerate(
-        [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ],
-        1,
-    )
-}
-
-
 def date_info(meta: dict[str, str]) -> tuple[str, str]:
     iso = meta.get("tweet_date_iso", "")
     if re.match(r"^\d{4}-\d{2}-\d{2}", iso):
@@ -5578,76 +5557,6 @@ def date_info(meta: dict[str, str]) -> tuple[str, str]:
     # either have a validated ISO date or a recognizable full visible date.
     return ("unknown", "9999")
 
-
-
-def tweet_note_url(meta: dict[str, str]) -> str:
-    for key in ("tweet_url","url","source_url"):
-        value=meta.get(key)
-        if isinstance(value,str) and value.strip(): return value.strip()
-    return ""
-
-
-def tweet_note_status_id(meta: dict[str, str]) -> str | None:
-    m = re.match(r"^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/[^/]+/(?:web/)?status/(\d+)(?:[/?#]|$)", tweet_note_url(meta), re.I)
-    return m.group(1) if m else None
-
-
-def tweet_note_match_timestamp(
-    meta: dict[str, str],
-) -> tuple[str | None, str | None]:
-    """
-    Return (minute, date) keys used only for conservative duplicate lookup.
-
-    The inline tweet plugin stores display dates such as:
-      Aug 15, 2026 ° 10:52 PM
-    Screenshot extraction stores validated ISO values. Both normalize to the
-    same local wall-clock minute when the time is available.
-    """
-    iso = (meta.get("tweet_date_iso") or "").strip()
-
-    m = re.match(
-        r"^(\d{4}-\d{2}-\d{2})"
-        r"(?:[T ](\d{2}):(\d{2})(?::\d{2})?)?",
-        iso,
-    )
-    if m:
-        date = m.group(1)
-        minute = (
-            f"{date}T{m.group(2)}:{m.group(3)}"
-            if m.group(2) is not None
-            else None
-        )
-        return minute, date
-
-    raw = (meta.get("tweet_date") or meta.get("date") or "").strip()
-    m = re.search(
-        r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
-        r"(\d{1,2}),\s+(\d{4})"
-        r"(?:\s*[°·\-]?\s*(\d{1,2}):(\d{2})\s*(AM|PM))?",
-        raw,
-        re.I,
-    )
-    if not m:
-        return None, None
-
-    mon = MONTHS[m.group(1).title()]
-    day = int(m.group(2))
-    year = int(m.group(3))
-    date = f"{year:04d}-{mon:02d}-{day:02d}"
-
-    if not m.group(4):
-        return None, date
-
-    hh = int(m.group(4))
-    mm = int(m.group(5))
-    ap = m.group(6).upper()
-
-    if ap == "PM" and hh != 12:
-        hh += 12
-    if ap == "AM" and hh == 12:
-        hh = 0
-
-    return f"{date}T{hh:02d}:{mm:02d}", date
 
 
 def tweet_record_from_note(
@@ -9970,20 +9879,7 @@ def register_live_capture(db, root, d, name):
     if old:
         return dict(old)
     payload = load_live_capture(d, name)
-    n = payload['normalized']
-    focal_text=n.get('tweet_text') or ''
-    capture=payload.get('capture') or {}
-    if isinstance(capture,dict):
-        for response in capture.get('responses') or []:
-            raw=response.get('response') if isinstance(response,dict) else None
-            if not isinstance(raw,dict): continue
-            for node in (raw.get('tweet'),raw.get('status'),*(raw.get('thread') if isinstance(raw.get('thread'),list) else [])):
-                if isinstance(node,dict) and str(node.get('id') or tweet_note_status_id({'tweet_url':node.get('url') or ''}))==str(payload['status_id']) and isinstance(node.get('text'),str) and node['text']:
-                    focal_text=node['text']; break
-    minute, date = tweet_note_match_timestamp({'tweet_date_iso': n.get('tweet_date_iso') or '', 'tweet_date': n.get('tweet_date') or ''})
-    row = dict(sha256=digest, source_path=vault_rel(p, root), status_id=str(payload['status_id']),
-               author_key=normalize_twitter_author_key(n.get('author_screen_name')) or twitter_key_from_url(n.get('author_url')) or (twitter_key_from_url(payload['tweet_url']) if '/i/status/' not in payload['tweet_url'] else '') or '',
-               timestamp_minute=minute, timestamp_date=date, text=focal_text)
+    row = dict(sha256=digest, source_path=vault_rel(p, root), **live_match_evidence(payload))
     db.execute('INSERT INTO tweet_live_captures(sha256,source_path,status_id,author_key,timestamp_minute,timestamp_date,text) VALUES(:sha256,:source_path,:status_id,:author_key,:timestamp_minute,:timestamp_date,:text)', row)
     return row
 

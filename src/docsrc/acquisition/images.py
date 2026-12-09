@@ -17,7 +17,7 @@ from .native_io import conversion_budget
 from .render import markdown_text
 from .screenshot import mixed_vision_prompt, tweet_vision_prompt, normalize_conversation_structure, normalize_screenshot_post, render_screenshot_body
 from .tweet_fetch import live_media_extension
-from .tweet_identity import tweet_fingerprint
+from .tweet_identity import tweet_fingerprint, screenshot_match_keys, tweet_match_score
 from .vision import MAX_RESPONSE_BYTES, VisionJSONError, VisionRequestError, request_vision_json
 
 IMAGE_MEDIA = {
@@ -153,8 +153,9 @@ def _normalized_posts(result: dict) -> list[dict]:
         raise CoreError("no usable screenshot posts or too many posts")
     tweets = [_post(value) for value in values]
     if result.get("scene") == "timeline" and all(t["relation"] == "primary" for t in tweets):
-        # Explicit independent posts use the same focal normalization individually.
-        normalized = [normalize_conversation_structure({"tweets": [t]})["tweets"][0] for t in tweets]
+        # In an explicit timeline each primary is already selected; do not
+        # promote a nested reply with an absolute date over its independent card.
+        normalized = tweets
     else:
         normalized = normalize_conversation_structure({"tweets": tweets})["tweets"]
     return [normalize_screenshot_post(t) for t in normalized]
@@ -169,8 +170,37 @@ def _source_image(original: Artifact) -> str:
     return f"![Source image](docsrc-asset:{original.digest})"
 
 
+def screenshot_match(t: dict) -> dict:
+    handle, minute, date = screenshot_match_keys(t)
+    return {"status_id": None, "author_key": handle, "timestamp_minute": minute,
+            "timestamp_date": date, "text": t.get("text") or ""}
+
+
+def screenshot_text(t: dict) -> str:
+    lines = render_screenshot_body(t, escape=markdown_text)
+    if t.get("timestamp_raw"):
+        lines += ["", "Visible date/time: " + markdown_text(t["timestamp_raw"])]
+    if t.get("is_partial"):
+        lines += ["", "> Visible text is partial or cropped."]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+SCREENSHOT_MARKER = "\n\n<!-- docsrc:screenshot-evidence -->\n"
+
+
+def with_screenshot_links(body: str, assets: tuple[Artifact, ...]) -> str:
+    body = body.split(SCREENSHOT_MARKER, 1)[0].rstrip()
+    images = {a.digest: a for a in assets if a.role == "original" and a.media_type.startswith("image/")}
+    if not images:
+        return body + "\n"
+    return body + SCREENSHOT_MARKER + "\n## Screenshot evidence\n\n" + "\n\n".join(
+        _source_image(images[digest]) for digest in sorted(images)
+    ) + "\n"
+
+
 def _tweet_packets(original: Artifact, parsed: dict, raw: Artifact, model: str) -> tuple[DocumentPacket, ...]:
     posts = _normalized_posts(parsed)
+    candidates = [screenshot_match(t) for t in posts]
     packets = []
     for ordinal, t in enumerate(posts, 1):
         if not any((t["text"], t["media"], t["quoted_tweet"], t["conversation_context"])):
@@ -184,18 +214,19 @@ def _tweet_packets(original: Artifact, parsed: dict, raw: Artifact, model: str) 
         author = t.get("author") or ("@" + t["author_key"] if t.get("author_key") else "Unknown author")
         label = (author + f" (@{t['author_key']})" if t.get("author") and t.get("author_key") else author)
         label = label.encode()[:512].decode("utf-8", "ignore")
-        lines = render_screenshot_body(t, escape=markdown_text)
-        if t.get("timestamp_raw"):
-            lines += ["", "Visible date/time: " + markdown_text(t["timestamp_raw"])]
-        if t.get("is_partial"):
-            lines += ["", "> Visible text is partial or cropped."]
-        lines += ["", _source_image(original)]
-        evidence = _json_asset("screenshot_extraction", "post.json", t)
+        # Two independent cards that could match each other must not be
+        # silently collapsed onto one existing source.
+        t["ambiguous_identity"] = any(
+            tweet_match_score(candidates[ordinal - 1], other) > 0
+            for i, other in enumerate(candidates, 1) if i != ordinal
+        )
+        evidence = _json_asset("screenshot_extraction", "post-" + fingerprint(t) + ".json", t)
+        projection = _json_asset("screenshot_projection", "primary.json", t)
+        assets = (original, raw, evidence, projection)
         packets.append(DocumentPacket(
             identity, DocumentMetadata("Tweet by " + label, authors=(label,), published_at=t.get("timestamp")),
-            ("\n".join(lines).rstrip() + "\n").encode(),
-            (original, raw, evidence), "partial",
-            Provenance("native-tweet-screenshot", datetime.now(timezone.utc), model),
+            with_screenshot_links(screenshot_text(t), assets).encode(),
+            assets, "partial", Provenance("native-tweet-screenshot", datetime.now(timezone.utc), model),
         ))
     if not packets:
         raise CoreError("no canonical post extracted")
@@ -209,7 +240,7 @@ def screenshot(request: AcquisitionRequest, profile: str) -> tuple[DocumentPacke
     if not request.vision_model:
         raise CoreError("semantic screenshot processing requires explicit --vision-model provider/model")
     parsed, response = extract_vision(original, profile, request.vision_model)
-    raw = Artifact("vision_response", "response.json", "application/json", response)
+    raw = Artifact("vision_response", "vision-" + fingerprint(response.hex()) + ".json", "application/json", response)
     if profile == "tweet-screenshot":
         return _tweet_packets(original, parsed, raw, request.vision_model)
     kind = parsed.get("kind")
