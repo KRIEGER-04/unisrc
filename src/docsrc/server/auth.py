@@ -16,6 +16,8 @@ from docsrc.core.collections import local_installation_actor, select_collection,
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 SESSION_SECONDS = 900
 MAX_SESSIONS = 128
+TRUSTED_OWNER = "trusted-owner"
+TRUSTED_CAPTURE = "trusted-capture"
 
 
 class AuthenticationError(CoreError):
@@ -92,6 +94,16 @@ class Credentials:
             "capture-"+row["id"],frozenset({row["collection"]}),can_save=True,can_stage=True)
         return Principal(row["id"],row["role"],actor)
 
+    def trusted_owner(self) -> Principal:
+        return Principal(TRUSTED_OWNER,"owner",local_installation_actor(self.db))
+
+    def trusted_capture(self) -> Principal:
+        # Intentionally shared by all trusted peers. Scope is still enforced
+        # by the collection carried in the URL or capture envelope.
+        collections=local_installation_actor(self.db).collections
+        return Principal(TRUSTED_CAPTURE,"capture",Actor(
+            TRUSTED_CAPTURE,collections,can_save=True,can_stage=True))
+
     def authenticate(self, token: str) -> Principal:
         if not isinstance(token,str) or not TOKEN.fullmatch(token):
             raise AuthenticationError("credential required")
@@ -117,8 +129,9 @@ class Session:
 
 
 class Sessions:
-    def __init__(self, credentials: Credentials):
+    def __init__(self, credentials: Credentials, *, trusted: bool=False):
         self.credentials = credentials
+        self.trusted = trusted
         self.sessions: dict[str,Session] = {}
 
     def start(self, principal: Principal) -> tuple[str,Session]:
@@ -141,6 +154,10 @@ class Sessions:
         if session is None or session.expires<=time.monotonic():
             self.sessions.pop(key,None)
             raise AuthenticationError("session expired")
+        if session.credential_id == TRUSTED_OWNER:
+            if not self.trusted:
+                raise AuthenticationError("trusted access disabled")
+            return self.credentials.trusted_owner(),session
         return self.credentials.active(session.credential_id),session
 
     def logout(self, token: str) -> None:
