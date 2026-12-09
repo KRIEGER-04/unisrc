@@ -28,6 +28,8 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
     urls=tuple(dict.fromkeys(canonical_author(url) for url in authors))
     if type(page_size) is not int or not 1<=page_size<=100 or type(max_pages) is not int or not 1<=max_pages<=MAX_PAGES:
         raise ValueError("page size must be 1–100 and max pages 1–20")
+    if type(include_thread) is not bool or type(include_replies) is not bool:
+        raise ValueError("invalid author timeline options")
     if media not in {"none","images","videos","all"} or any(type(n) is not int or not 1<=n<=25*1024**2
           for n in (image_max_bytes,video_max_bytes)):
         raise ValueError("invalid media download policy or byte limit")
@@ -40,11 +42,13 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
     if begin>=end:
         raise ValueError("since must precede until (exclusive)")
     actor.require(collection,save=admission==AdmissionPolicy.AUTO_SAVE)
-    if admission!=AdmissionPolicy.AUTO_SAVE and not actor.can_stage:
+    if admission!=AdmissionPolicy.AUTO_SAVE and not (actor.can_stage or actor.can_save):
         raise CoreError("staging is not authorized")
     library.recover()
     library.require_promotion_fence(collection)
     deadline=time.monotonic()+MAX_RUN_SECONDS
+    # A manual rerun may see changed provider observations; normal native
+    # status identity and acquisition cache prevent duplicate library sources.
     run_id=uuid4().hex
     reports=[]
     for url in urls:
@@ -100,4 +104,6 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
         report["coverage"]="continuation" if report["next_cursor"] is not None or report["error"] else "provider_window"
         reports.append(report)
     return {"collection":collection,"since":begin.isoformat(),"until":end.isoformat(),
-            "admission":admission.value,"authors":reports}
+            "page_size":page_size,"max_pages":max_pages,"include_thread":include_thread,
+            "include_replies":include_replies,"media":media,"image_max_bytes":image_max_bytes,
+            "video_max_bytes":video_max_bytes,"admission":admission.value,"authors":reports}
