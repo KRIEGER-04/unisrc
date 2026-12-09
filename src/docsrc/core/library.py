@@ -21,6 +21,7 @@ from .filesystem import (
 from .installation import Installation
 from .models import AdmissionPolicy, Artifact, DocumentPacket, SourceIdentity, artifact_storage_name, fingerprint, sha256
 from .tweet_reconciliation import choose_source, combine
+from .catalog import classify_packet, make_projection, write_projection
 
 MARKDOWN_ROLE = "markdown"
 
@@ -356,11 +357,15 @@ class Library:
                 raise Conflict("refusing to adopt an untracked note")
             if content is not None:
                 write_new(work / str(index), content)
+        kind = classify_packet(packet, canonical.namespace)
+        if packet.provenance.producer == "metadata-reconcile" and source:
+            kind = self.db.execute("SELECT kind FROM versions WHERE id=?",
+                                   (source["current_version_id"],)).fetchone()["kind"]
         plan = {
             "actor": actor.id, "collection": request.collection, "request_id": request.request_id,
             "source_id": source_id, "version_id": version_id, "identity": asdict(canonical),
             "observed_identity": observed_identity, "previous": previous,
-            "fingerprint": content_key, "metadata": asdict(packet.metadata), "coverage": packet.coverage,
+            "fingerprint": content_key, "metadata": asdict(packet.metadata), "coverage": packet.coverage, "kind": kind,
             "provenance": provenance, "accepted_at": datetime.now(timezone.utc).isoformat(),
             "manifest": manifest, "observation_manifest": observation_manifest, "duplicate": duplicate,
             "tweet_match": tweet_match, "promote_from": promote_from,
@@ -399,6 +404,7 @@ class Library:
         work = self.installation.work / op
         checked_dir(work)
         previous = plan["previous"]
+        accepted_markdown = None
         for index, entry in enumerate([*plan["manifest"], *plan["observation_manifest"]]):
             target = self._path(entry["path"], create=True)
             if entry["role"] == MARKDOWN_ROLE and previous:
@@ -411,8 +417,21 @@ class Library:
                     write_new(target, prepared)
                 except FileExistsError:
                     pass
-            verify(target, entry["sha256"], entry["size"])
+            verified = verify(target, entry["sha256"], entry["size"])
+            if entry["role"] == MARKDOWN_ROLE:
+                accepted_markdown = verified
             fsync_dir(target.parent)
+        projection = None
+        if not plan["duplicate"]:
+            if accepted_markdown is None:
+                raise IntegrityError("new version has no verified canonical Markdown")
+            tweet = plan["tweet_match"]
+            if tweet is None:
+                tweet = self.db.execute("SELECT author_key FROM tweet_match_index WHERE source_id=?",
+                                        (plan["source_id"],)).fetchone()
+            projection = make_projection(plan["source_id"], plan["version_id"], plan["kind"],
+                                         plan["metadata"], accepted_markdown,
+                                         tweet_handle=tweet["author_key"] if tweet else None)
         args = (plan["actor"], plan["collection"], plan["request_id"])
         with self.db:
             if not plan["duplicate"]:
@@ -464,9 +483,9 @@ class Library:
                         (plan["source_id"], match.get("status_id"), match.get("author_key") or "",
                          match.get("timestamp_minute"), match.get("timestamp_date"), match.get("text") or ""),
                     )
-                self.db.execute("INSERT INTO versions VALUES (?, ?, ?, ?, ?, ?)",
+                self.db.execute("INSERT INTO versions(id,source_id,fingerprint,metadata,coverage,accepted_at,kind) VALUES (?, ?, ?, ?, ?, ?, ?)",
                                 (plan["version_id"], plan["source_id"], plan["fingerprint"],
-                                 _json(plan["metadata"]), plan["coverage"], plan["accepted_at"]))
+                                 _json(plan["metadata"]), plan["coverage"], plan["accepted_at"], plan["kind"]))
                 for entry in plan["manifest"]:
                     self.db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?)",
                                     (plan["version_id"], entry["role"], entry["name"], entry["media_type"],
@@ -477,6 +496,7 @@ class Library:
                 ).rowcount
                 if changed != 1:
                     raise IntegrityError("source no longer matches save intent")
+                write_projection(self.db, projection)
             changed = self.db.execute(
                 """UPDATE requests SET status=?,version_id=?
                    WHERE actor=? AND collection=? AND id=? AND status='pending' AND operation_id=?""",

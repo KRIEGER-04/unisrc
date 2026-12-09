@@ -18,6 +18,7 @@ from docsrc.acquisition.screenshot import merge_screenshot_observations
 from docsrc.acquisition.tweet_identity import unique_tweet_match
 from .commands import Conflict, IntegrityError
 from .filesystem import verify
+from .representation import read_packet
 from .models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
 
 if TYPE_CHECKING:
@@ -65,31 +66,9 @@ def choose_source(library: Library, collection: str, packet: DocumentPacket, sou
 
 
 def _current(library: Library, source) -> tuple[DocumentPacket, dict | None]:
-    version = source["current_version_id"]
-    library._verify_version(version)
-    row = library.db.execute("SELECT * FROM versions WHERE id=?", (version,)).fetchone()
-    artifacts = library._artifacts(version)
-    note = next(a for a in artifacts if a["role"] == "markdown")
-    content = verify(library._path(note["path"]), note["sha256"], note["size"]).decode("utf-8")
-    if not content.startswith("---\n") or "\n---\n\n" not in content:
-        raise IntegrityError("managed tweet lacks its canonical metadata header")
-    body = content.split("\n---\n\n", 1)[1]
-    base = str(PurePosixPath(note["path"]).parent)
-    paths = {posixpath.relpath(a["path"], base): a["sha256"] for a in artifacts if a["role"] != "markdown"}
-    # Restore logical references for the canonical serializer. Other text is
-    # unchanged; this is not an HTML/Markdown re-extraction.
-    body = re.sub(r"(?<=\]\()([^)\n]+)(?=\))",
-                  lambda m: "docsrc-asset:" + paths[m[1]] if m[1] in paths else m[1], body)
-    assets = tuple(Artifact(a["role"], a["name"], a["media_type"],
-                            verify(library._path(a["path"]), a["sha256"], a["size"]))
-                   for a in artifacts if a["role"] != "markdown")
-    metadata = json.loads(row["metadata"])
+    packet = read_packet(library, source["id"], source["current_version_id"])
     match = library.db.execute("SELECT * FROM tweet_match_index WHERE source_id=?", (source["id"],)).fetchone()
-    return DocumentPacket(
-        SourceIdentity(source["namespace"], source["external_id"]),
-        DocumentMetadata(**{**metadata, "authors": tuple(metadata["authors"]), "tags": tuple(metadata["tags"])}),
-        body.encode(), assets, row["coverage"], Provenance("registered-tweet", datetime.now(timezone.utc)),
-    ), dict(match) if match else None
+    return packet, dict(match) if match else None
 
 
 def _screenshots(assets: tuple[Artifact, ...]) -> tuple[Artifact, ...]:

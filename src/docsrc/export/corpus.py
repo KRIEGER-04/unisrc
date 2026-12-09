@@ -42,7 +42,7 @@ def is_tweet_media(line: str) -> bool:
         path = match[1].split("|", 1)[0].strip()
         return (path.startswith(("reference/tweets/assets/", "reference/tweets/raw/"))
                 or bool(MEDIA_EXT.search(path)))
-    return bool(re.fullmatch(r"!\[Embedded Media(?:\|\d+)?\]\([^\n]+\)", line, re.I))
+    return bool(re.fullmatch(r"!\[(?:Embedded Media(?:\|\d+)?|Source image|Archived media)\]\([^\n]+\)", line, re.I))
 
 
 def clean_tweet_body(body: str) -> str:
@@ -85,7 +85,7 @@ def clean_tweet_body(body: str) -> str:
                 parts.append([])
                 at_start = True
                 continue
-            if stripped == "## Additional archived media":
+            if stripped in {"## Additional archived media", "## Screenshot evidence", "<!-- docsrc:screenshot-evidence -->"}:
                 continue
             if at_start and line.startswith("# Tweet by "):
                 at_start = False
@@ -123,9 +123,10 @@ def clean_tweet_body(body: str) -> str:
     return "\n\n**Live tweet capture**\n\n".join(cleaned) or "*(No textual content.)*"
 
 
-SX_KINDS = ('tweet', 'website', 'document', 'book', 'clipping', 'image', 'transcript')
+SX_KINDS = ('tweet', 'website', 'document', 'book', 'clipping', 'image', 'transcript', 'publication', 'feed', 'bookmark', 'other')
 SX_LABELS = {'tweet':'Tweets', 'website':'Websites', 'document':'Documents',
-             'book':'Books', 'clipping':'Clippings', 'image':'Images', 'transcript':'Transcripts'}
+             'book':'Books', 'clipping':'Clippings', 'image':'Images', 'transcript':'Transcripts',
+             'publication':'Publications', 'feed':'Feed items', 'bookmark':'Bookmarks', 'other':'Other sources'}
 
 
 def sx_key(value):

@@ -1,0 +1,285 @@
+"""Rebuildable current-version catalog and bounded lexical search."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+import calendar
+from email.utils import parsedate_to_datetime
+import json
+import re
+import sqlite3
+from typing import TYPE_CHECKING, Any
+
+from docsrc.export.corpus import SX_KINDS, clean_tweet_body, strip_markdown_frontmatter, sx_date, sx_key, sx_meta_authors, sx_terms
+from .commands import Actor, CoreError, IntegrityError
+from .metadata import normalize_user_tag, build_path_tag_trie, tags_from_relpath
+from .models import DocumentPacket
+
+if TYPE_CHECKING:
+    from pathlib import Path
+    from .library import Library
+
+KINDS = SX_KINDS
+
+
+def classify_packet(packet: DocumentPacket, namespace: str) -> str:
+    if namespace in {"tweet_status", "tweet_screenshot"}:
+        return "tweet"
+    if namespace in {"web", "reddit_post"}:
+        return "website"
+    if namespace in {"pubmed", "doi"}:
+        return "publication"
+    if namespace == "feed_item":
+        return "transcript" if packet.coverage == "transcript" else "feed"
+    if packet.coverage == "bookmark":
+        return "bookmark"
+    if packet.coverage == "transcript":
+        return "transcript"
+    if packet.provenance.producer in {"native-pdf-book", "native-epub", "native-calibre-ebook"}:
+        return "book"
+    if packet.provenance.producer == "native-clipping":
+        return "clipping"
+    if packet.provenance.producer == "native-local-ocr" or packet.coverage == "image":
+        return "image"
+    if namespace == "file":
+        return "document"
+    return "other"
+
+
+def date_bounds(value: str | None) -> tuple[str, str | None, str | None]:
+    """Preserve known precision; unknown dates never become acquisition dates."""
+    if not isinstance(value, str):
+        return "", None, None
+    value = value.strip()
+    try:
+        if re.fullmatch(r"\d{4}", value) and value != "9999":
+            year = int(value)
+            return value, date(year,1,1).isoformat(), date(year,12,31).isoformat()
+        if re.fullmatch(r"\d{4}-\d{2}", value) and not value.startswith("9999-"):
+            year, month = map(int,value.split("-"))
+            return value, date(year,month,1).isoformat(), date(year,month,calendar.monthrange(year,month)[1]).isoformat()
+    except ValueError:
+        return "", None, None
+    key = sx_date(value)
+    if not key:
+        try:
+            parsed = parsedate_to_datetime(value)
+            key = parsed.date().isoformat()
+        except (ValueError, TypeError, OverflowError):
+            return "", None, None
+    return key, key[:10], key[:10]
+
+
+@dataclass(frozen=True)
+class Selection:
+    author: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    kind: tuple[str, ...] = ()
+    since: str | None = None
+    until: str | None = None
+
+    def __post_init__(self) -> None:
+        if any(k not in KINDS for k in self.kind):
+            raise ValueError("unknown library kind")
+        for values in (self.author, self.tags):
+            if len(values) > 32 or any(not isinstance(v,str) or not v.strip() or len(v.encode()) > 512
+                                       or any(ord(c) < 32 for c in v) for v in values):
+                raise ValueError("invalid library filter")
+        object.__setattr__(self,"author",tuple(sorted(set(sx_key(v) for v in self.author if sx_key(v)))))
+        object.__setattr__(self,"tags",tuple(sorted(set(normalize_user_tag(v) for v in self.tags if normalize_user_tag(v)))))
+        object.__setattr__(self,"kind",tuple(sorted(set(self.kind))))
+        for name in ("since","until"):
+            value = getattr(self,name)
+            if value is not None:
+                if not re.fullmatch(r"\d{4}(?:-\d{2}(?:-\d{2})?)?",value):
+                    raise ValueError("date filter must be YYYY, YYYY-MM or YYYY-MM-DD")
+                _, start, end = date_bounds(value)
+                if start is None:
+                    raise ValueError("invalid date filter")
+                object.__setattr__(self,name,start if name=="since" else end)
+        if self.since and self.until and self.since > self.until:
+            raise ValueError("since must not be after until")
+
+
+@dataclass(frozen=True)
+class Projection:
+    source_id: str
+    version_id: str
+    kind: str
+    date_key: str
+    date_start: str | None
+    date_end: str | None
+    title: str
+    authors: tuple[tuple[str,str], ...]
+    tags: tuple[str, ...]
+    body: str
+
+
+def make_projection(source_id: str, version_id: str, kind: str, metadata: dict,
+                    markdown: bytes, *, tweet_handle: str | None = None) -> Projection:
+    key,start,end = date_bounds(metadata.get("published_at"))
+    authors: dict[str,str] = {}
+    for label in metadata.get("authors") or []:
+        for author in sx_meta_authors({"authors":[label]}):
+            authors[author] = label
+    if tweet_handle:
+        authors[sx_key(tweet_handle)] = "@" + tweet_handle.lstrip("@")
+        for label in metadata.get("authors") or []:
+            suffix = " (@" + tweet_handle.lstrip("@") + ")"
+            if label.casefold().endswith(suffix.casefold()):
+                display = label[:-len(suffix)].strip()
+                if display:
+                    authors[sx_key(display)] = display
+    tags = tuple(sorted(set(normalize_user_tag(t) for t in metadata.get("tags",[]) if normalize_user_tag(t))))
+    body = strip_markdown_frontmatter(markdown.decode("utf-8"))
+    if kind == "tweet":
+        body = clean_tweet_body(body)
+    return Projection(source_id,version_id,kind,key,start,end,metadata["title"],tuple(sorted(authors.items())),tags,body)
+
+
+def clear_projection(db: sqlite3.Connection, source_id: str) -> None:
+    db.execute("DELETE FROM library_keywords WHERE source_id=?", (source_id,))
+    db.execute("DELETE FROM library_catalog WHERE source_id=?", (source_id,))
+
+
+def write_projection(db: sqlite3.Connection, p: Projection) -> None:
+    """Caller owns the transaction. Replace only a rebuildable projection."""
+    clear_projection(db,p.source_id)
+    db.execute("INSERT INTO library_catalog VALUES (?,?,?,?,?,?,?)",
+               (p.source_id,p.version_id,p.kind,p.date_key,p.date_start,p.date_end,p.date_key[:4] or "unknown"))
+    db.executemany("INSERT INTO library_authors VALUES (?,?,?)",
+                   ((p.source_id,key,label) for key,label in p.authors))
+    db.executemany("INSERT INTO library_tags VALUES (?,?)",((p.source_id,t) for t in p.tags))
+    db.execute("INSERT INTO library_keywords VALUES (?,?,?,?,?)",
+               (p.source_id,p.title," ".join(label for _,label in p.authors)," ".join(p.tags),p.body))
+
+
+class Catalog:
+    def __init__(self, library: Library):
+        self.library=library
+        self.db=library.db
+
+    def missing_count(self, actor: Actor, collection: str) -> int:
+        actor.require(collection)
+        return self.db.execute("""SELECT count(*) FROM sources s LEFT JOIN library_catalog c
+            ON c.source_id=s.id AND c.version_id=s.current_version_id
+            WHERE s.collection=? AND s.current_version_id IS NOT NULL AND c.source_id IS NULL""",
+            (collection,)).fetchone()[0]
+
+    def rows(self, actor: Actor, selection: Selection, collection: str = "reference",
+             *, query: str | None = None, limit: int = 100, offset: int = 0) -> list[dict]:
+        actor.require(collection)
+        if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
+            raise ValueError("invalid library page")
+        conditions=["s.collection=?"]
+        args: list[Any]=[collection]
+        if selection.author:
+            conditions.append("EXISTS (SELECT 1 FROM library_authors u WHERE u.source_id=s.id AND u.author_key IN ("+
+                              ",".join("?" for _ in selection.author)+"))")
+            args.extend(selection.author)
+        for tag in selection.tags:
+            conditions.append("""EXISTS (SELECT 1 FROM library_tags t WHERE t.source_id=s.id AND
+                                (t.tag=? OR substr(t.tag,1,?)=?))""")
+            args.extend((tag,len(tag)+1,tag+"/"))
+        if selection.kind:
+            conditions.append("c.kind IN ("+",".join("?" for _ in selection.kind)+")")
+            args.extend(selection.kind)
+        if selection.since:
+            conditions.append("c.date_end>=?")
+            args.append(selection.since)
+        if selection.until:
+            conditions.append("c.date_start<=?")
+            args.append(selection.until)
+        join=""
+        order="v.accepted_at DESC,s.id"
+        score="NULL AS score"
+        if query is not None:
+            if not isinstance(query,str) or len(query.encode())>4096:
+                raise ValueError("invalid search query")
+            terms=tuple(sx_terms(query))
+            if not 1<=len(terms)<=32:
+                raise ValueError("query needs 1–32 searchable terms")
+            join=" JOIN library_keywords ON library_keywords.source_id=s.id"
+            conditions.append("library_keywords MATCH ?")
+            args.append(" OR ".join('"'+t+'"' for t in terms))
+            score="bm25(library_keywords,0,4,2,2,1) AS score"
+            order="score,s.id"
+        sql="""SELECT s.id AS source_id,s.namespace,s.external_id,v.id AS version_id,
+                  v.coverage,v.metadata,v.accepted_at,c.kind,c.date_key,c.year,a.path AS markdown_path,
+                  a.sha256 AS markdown_sha256,"""+score+"""
+               FROM sources s JOIN versions v ON v.id=s.current_version_id
+               JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
+               JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'"""+join+"""
+               WHERE """+" AND ".join(conditions)+" ORDER BY "+order+" LIMIT ? OFFSET ?"
+        return [{**dict(r),"metadata":json.loads(r["metadata"])}
+                for r in self.db.execute(sql,(*args,limit,offset))]
+
+    def search(self, actor: Actor, selection: Selection = Selection(), collection: str = "reference",
+               *, query: str | None = None, limit: int = 50, offset: int = 0) -> dict:
+        if not 1<=limit<=100:
+            raise ValueError("search limit must be 1–100")
+        rows=self.rows(actor,selection,collection,query=query,limit=limit+1,offset=offset)
+        for row in rows[:limit]:
+            self.library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
+        return {"items":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None,
+                "unindexed":self.missing_count(actor,collection)}
+
+    def rebuild(self, actor: Actor, collection: str = "reference") -> dict:
+        actor.require(collection,save=True)
+        self.library.recover()
+        result={"indexed":0,"issues":[]}
+        rows=self.db.execute("""SELECT s.id AS source_id,v.id AS version_id,v.kind,v.metadata,
+                              t.author_key FROM sources s JOIN versions v ON v.id=s.current_version_id
+                              LEFT JOIN tweet_match_index t ON t.source_id=s.id
+                              WHERE s.collection=? ORDER BY s.id""",(collection,)).fetchall()
+        for row in rows:
+            try:
+                data=self.library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
+                projection=make_projection(row["source_id"],row["version_id"],row["kind"],json.loads(row["metadata"]),
+                                           data,tweet_handle=row["author_key"])
+            except (IntegrityError,CoreError,ValueError) as exc:
+                with self.db:
+                    clear_projection(self.db,row["source_id"])
+                result["issues"].append({"source_id":row["source_id"],"version_id":row["version_id"],"error":str(exc)})
+                continue
+            with self.db:
+                write_projection(self.db,projection)
+            result["indexed"]+=1
+        return result
+
+    def authors(self, actor: Actor, collection: str = "reference") -> dict:
+        actor.require(collection)
+        rows=self.db.execute("""SELECT u.author_key,min(u.display) AS display,c.year,count(*) AS sources
+                                FROM library_authors u JOIN library_catalog c ON c.source_id=u.source_id
+                                JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
+                                WHERE s.collection=? GROUP BY u.author_key,c.year ORDER BY u.author_key,c.year""",
+                             (collection,))
+        return {"items":[dict(row) for row in rows],"unindexed":self.missing_count(actor,collection)}
+
+    def tags(self, actor: Actor, collection: str = "reference") -> dict:
+        actor.require(collection)
+        rows=self.db.execute("""SELECT t.tag,count(*) AS sources FROM library_tags t JOIN library_catalog c ON c.source_id=t.source_id
+                                JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
+                                WHERE s.collection=? GROUP BY t.tag ORDER BY t.tag""",(collection,))
+        return {"items":[dict(row) for row in rows],"unindexed":self.missing_count(actor,collection)}
+
+    def vocabulary(self, actor: Actor, collection: str = "reference") -> tuple[str, ...]:
+        actor.require(collection)
+        return tuple(row[0] for row in self.db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection=? ORDER BY tag",(collection,)))
+
+    def configure_vocabulary(self, actor: Actor, tags: tuple[str,...], *, remove: bool = False,
+                             collection: str = "reference") -> tuple[str,...]:
+        actor.require(collection,save=True)
+        if not actor.can_manage_identity:
+            raise CoreError("metadata management is not authorized")
+        normalized=Selection(tags=tags).tags
+        with self.db:
+            if remove:
+                self.db.executemany("DELETE FROM path_tag_vocabulary WHERE collection=? AND tag=?",((collection,t) for t in normalized))
+            else:
+                self.db.executemany("INSERT OR IGNORE INTO path_tag_vocabulary VALUES (?,?)",((collection,t) for t in normalized))
+        return self.vocabulary(actor,collection)
+
+    def path_tags(self, actor: Actor, relative: Path | None, collection: str = "reference") -> list[str]:
+        trie, depth, _=build_path_tag_trie(self.vocabulary(actor,collection))
+        return tags_from_relpath(relative,trie,depth,known_only=True)
