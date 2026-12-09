@@ -152,21 +152,39 @@ class LiveTweetFetcher:
         items = photos if mode == 'images' else (photos + videos or media.get('all') or [])
         return list(dict.fromkeys(m['url'] for m in items if isinstance(m, dict) and isinstance(m.get('url'), str) and m['url']))
 
-    def download(self, url: str) -> str:
+    def download(self, url: str, kind: str | None = None, limit: int | None = None) -> str:
         if url in self.downloads:
             return self.downloads[url]
         if url in self.failed_downloads:
             raise ValueError('media request already failed in this capture')
         try:
             live_check_http_url(url, True)
-            data = self.transport(url, media=True)
-            self.downloads[url] = self.archive_media(data, live_media_extension(data))
+            data = self.transport(url, media=True, **({"limit": limit} if limit is not None else {}))
+            extension = live_media_extension(data)
+            if kind is not None and ((extension in {"mp4","mov","webm"}) != (kind == "video")):
+                raise ValueError("media bytes do not match configured type")
+            self.downloads[url] = self.archive_media(data, extension)
         except Exception:
             self.failed_downloads.add(url)
             raise
         return self.downloads[url]
 
-    def media_embed(self, url):
+    def media_kind(self, node, url: str) -> str | None:
+        media = node.get("media") or {}
+        if not isinstance(media, dict):
+            return None
+        for key, kind in (("photos","image"),("videos","video")):
+            if any(isinstance(m,dict) and m.get("url")==url for m in (media.get(key) or [])):
+                return kind
+        for m in media.get("all") or []:
+            if isinstance(m,dict) and m.get("url")==url:
+                if m.get("type") in {"photo","image"}:
+                    return "image"
+                if m.get("type") in {"video","gif","animated_gif"}:
+                    return "video"
+        return None
+
+    def media_embed(self, url, kind: str | None = None):
         from urllib.parse import parse_qsl, urlencode, urlunparse
         sized = url
         p = urlparse(url)
@@ -177,15 +195,22 @@ class LiveTweetFetcher:
         suffix = f'|{width}' if width else ''
         record = {'url': url, 'requested_url': sized}
         self.media.append(record)
-        if self.settings['downloadMediaLocally']:
+        kinds = self.settings.get("downloadMediaKinds")
+        selected = self.settings['downloadMediaLocally'] and (kinds is None or kind in kinds
+            or kind is None and set(kinds)=={"image","video"})
+        limit = (min(self.settings["imageMaxBytes"],self.settings["videoMaxBytes"]) if kind is None
+            else self.settings["imageMaxBytes" if kind=="image" else "videoMaxBytes"]) if kinds is not None else None
+        if selected:
             for attempt in dict.fromkeys((sized, url)):
                 try:
-                    local = self.download(attempt)
+                    local = self.download(attempt, kind if kinds is not None else None, limit)
                     record.update(requested_url=attempt, local_path=local)
                     record.pop('error', None)
                     return self.embed_local(local, suffix)
                 except Exception as exc:
                     record['error'] = str(exc)
+        if not selected:
+            record["skipped"] = "media_policy"
         if self.remote_embed is not None:
             return self.remote_embed(sized, suffix)
         return f'![Embedded Media{suffix}]({sized})'
@@ -193,7 +218,7 @@ class LiveTweetFetcher:
     def render(self, node, depth=0):
         result = self.escape_text(self.text(node))
         for url in self.media_urls(node):
-            result += '\n\n' + self.media_embed(url)
+            result += '\n\n' + self.media_embed(url, self.media_kind(node,url))
         quote = node.get('quote')
         if isinstance(quote, dict) and depth < 12:
             author = quote.get('author') or {}
@@ -248,6 +273,9 @@ class LiveTweetFetcher:
                 time.sleep(.5)
         for t in thread:
             self.translate(t)
+        return self._fx_result(url,sid,focal,author,thread)
+
+    def _fx_result(self,url,sid,focal,author,thread):
         rendered_focal = next((t for t in thread if live_node_id(t) == sid), focal)
         handle = str(author.get('screen_name') or '')
         if not normalize_twitter_author_key(handle):
@@ -302,6 +330,18 @@ class LiveTweetFetcher:
         return dict(url=actual, author_name=obj.get('author_name') or 'Unknown', author_url=author_url,
                     author_screen_name=twitter_key_from_url(author_url), tweet_text=text, thread_texts=[text],
                     tweet_date=date, tweet_date_iso=iso)
+
+    def from_timeline(self, url, focal: dict):
+        sid=live_status_id(url)
+        if live_node_id(focal)!=sid:
+            raise ValueError("timeline record does not match requested status")
+        author=focal.get("author") or {}
+        result=self._fx_result(url,sid,focal,author,[focal])
+        if not result.get("tweet_text") and not self.media and not any(result.get("thread_texts") or []):
+            raise ValueError("timeline record has neither tweet text nor media")
+        result["capture"]=dict(schema_version=1,fetched_at=self.clock(),requested_url=url,
+            provider="fxtwitter-timeline",responses=self.responses,media=self.media,media_inventory="available")
+        return result
 
     def fetch(self, url):
         sid = live_status_id(url)

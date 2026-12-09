@@ -166,6 +166,10 @@ class AcquisitionRequest:
     podcast_transcript: bool = False
     observation_assets: tuple[Artifact, ...] = ()
     relative_path: str | None = None
+    tweet_thread: bool = True
+    tweet_media: str = "all"
+    tweet_image_max_bytes: int = 25 * 1024 * 1024
+    tweet_video_max_bytes: int = 25 * 1024 * 1024
 
     def __post_init__(self) -> None:
         if (self.locator is None) == (self.file is None):
@@ -196,5 +200,9 @@ class AcquisitionRequest:
             raise ValueError("invalid episode identifier")
         if self.transcription_model is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.transcription_model):
             raise ValueError("transcription model must be a configured local model name")
-        if not all(isinstance(flag, bool) for flag in (self.reprocess, self.preserve_layout, self.page_markers, self.sections, self.continuous_context, self.podcast_transcript)):
+        if (self.tweet_media not in {"none","images","videos","all"}
+                or any(type(n) is not int or not 1 <= n <= 25*1024*1024
+                       for n in (self.tweet_image_max_bytes,self.tweet_video_max_bytes))):
+            raise ValueError("invalid tweet media policy or per-file byte limit")
+        if not all(isinstance(flag, bool) for flag in (self.reprocess, self.preserve_layout, self.page_markers, self.sections, self.continuous_context, self.podcast_transcript,self.tweet_thread)):
             raise ValueError("invalid acquisition option")

@@ -217,13 +217,16 @@ def _submit_body(args: argparse.Namespace, profile: dict) -> tuple[str, str, byt
                    "page_markers", "sections", "vision_model", "language", "transcription_model",
                    "continuous_context", "caption_file", "caption_kind", "record_file",
                    "transcript_file", "episode", "podcast_transcript")
-    if any(getattr(args, option, None) for option in unsupported):
+    from .acquisition.tweet_timeline import is_author_url, timeline_options_requested
+    if any(getattr(args, option, None) for option in unsupported) or timeline_options_requested(args):
         raise CoreError("unsupported remote acquisition option; use the local CLI on the server")
     if len(args.inputs) != 1 or args.profile not in ("auto", "image"):
         raise CoreError("remote capture accepts one URL or one explicit JPEG/PNG image")
     key = _uuid(args.request_id)
     handling = "stage" if args.command == "stage" else "retain"
     value = args.inputs[0]
+    if args.profile=="auto" and not args.bookmark and is_author_url(value):
+        raise CoreError("remote author timeline acquisition is not supported; run docsrc save on the server")
     if args.profile == "image":
         if args.tag:
             raise CoreError("image capture does not support tags in the current contract")

@@ -59,7 +59,8 @@ def url_profile(locator: str) -> str:
     if host in {"youtu.be", "youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"} or host.endswith(".youtube.com"):
         return "youtube"
     if host in {"x.com", "twitter.com"} or host.endswith((".x.com", ".twitter.com")):
-        return "tweet"
+        from .tweet_timeline import is_author_url
+        return "tweet-author" if is_author_url(locator) else "tweet"
     if host in {"reddit.com", "redd.it"} or host.endswith(".reddit.com"):
         return "reddit"
     if host in {"doi.org", "pubmed.ncbi.nlm.nih.gov", "dx.doi.org"}:
@@ -105,10 +106,25 @@ def validate_request(request: AcquisitionRequest) -> str:
            for group in ((*request.evidence, *((request.file,) if request.file else ())), request.observation_assets)):
         raise ValueError("duplicate acquisition evidence role/name")
     profile = resolve_profile(request)
+    if profile=="tweet-author":
+        raise UnsupportedProfile("author timelines are discovery batches; use docsrc save with an author profile URL on the server")
     if profile not in IMPLEMENTED:
         raise UnsupportedProfile(f"{profile} acquisition is not implemented yet")
+    records=[a for a in request.evidence if a.role=="tweet_record"]
     if profile == "tweet":
-        live_status_id(request.locator)
+        sid=live_status_id(request.locator)
+        if len(records)>1:
+            raise ValueError("one supplied tweet record expected")
+        if records:
+            from .tweet_timeline import validate_status
+            import json
+            record=records[0]
+            if record.media_type!="application/json" or len(record.data)>1024*1024:
+                raise ValueError("invalid supplied tweet record")
+            validate_status(json.loads(record.data),expected_id=sid)
+    elif records or (request.tweet_thread,request.tweet_media,request.tweet_image_max_bytes,request.tweet_video_max_bytes)!=(
+            True,"all",MAX_ARTIFACT_BYTES,MAX_ARTIFACT_BYTES):
+        raise ValueError("tweet record/media options require the tweet profile")
     if profile == "publication":
         publication_locator(request.locator)
     if profile == "reddit":
@@ -172,6 +188,8 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
         "language": request.language, "transcription_model": request.transcription_model,
         "continuous_context": request.continuous_context,
         "episode": request.episode, "podcast_transcript": request.podcast_transcript,
+        "tweet_thread":request.tweet_thread,"tweet_media":request.tweet_media,"tweet_image_max_bytes":request.tweet_image_max_bytes,
+        "tweet_video_max_bytes":request.tweet_video_max_bytes,
     })
 
 
@@ -222,7 +240,9 @@ def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacke
         packet = website(request)
     elif profile == "tweet":
         assert request.locator is not None
-        packet = tweet(request.locator)
+        record=next((a for a in request.evidence if a.role=="tweet_record"),None)
+        packet = tweet(request.locator,record=record,include_thread=request.tweet_thread,media_mode=request.tweet_media,
+                       image_max_bytes=request.tweet_image_max_bytes,video_max_bytes=request.tweet_video_max_bytes)
     elif profile == "youtube":
         packet = youtube(request)
     elif profile == "publication":
@@ -243,8 +263,9 @@ def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacke
         else:
             packet = document(request.file, preserve_layout=request.preserve_layout,
                               page_markers=request.page_markers, sections=request.sections)
-    consumed = {"youtube": {"caption"}, "publication": {"provider_record"}, "reddit": {"provider_record"}}.get(profile, set())
+    consumed = {"youtube": {"caption"}, "publication": {"provider_record"}, "reddit": {"provider_record"}, "tweet": {"tweet_record"}}.get(profile, set())
     evidence = tuple(a for a in request.evidence if a.role not in consumed)
     return replace(packet, metadata=replace(packet.metadata, tags=request.tags),
                    assets=(*packet.assets, *evidence),
-                   observation_assets=(*packet.observation_assets, *request.observation_assets))
+                   observation_assets=(*packet.observation_assets, *request.observation_assets,
+                       *(a for a in request.evidence if profile=="tweet" and a.role=="tweet_record")))

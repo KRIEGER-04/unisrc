@@ -118,10 +118,43 @@ These are possible adapters, not promises of unrestricted provider access. Start
 | Substack/newsletters | Authorized publication/feed or subscriber capture | Feed preview, article, supplied authorized content | Reuse RSS |
 | YouTube channel/playlist | Channel, feed, video ID | Caption retrieval, language/coverage/provenance; no empty transcript claims | First feed extension |
 | Podcast | RSS/video feed, episode/enclosure ID | Published transcript or captions; optional bounded audio/transcription under explicit policy | Feed first; audio later |
-| X/Twitter | Authorized account/list/query with author policy | Focal post, permitted thread and media; preserve native status identity | Later, authorized |
+| X/Twitter | Public author profile URLs, per-account policies, paginated FxTwitter timeline | Available author thread or focal-only, permitted media and native identity | Implemented author connector; live commissioning pending |
 | Reddit | Account/subreddit/query and per-item policy | Focal post and separately identified comment/thread context | Later, authorized |
 | Paper/preprint | arXiv, journal feeds, Crossref/OpenAlex | Metadata/abstract, verified DOI/PMID, permitted PDF | Use-driven |
 | Official releases/filings | Agency/issuer/release feed | Published report, filing, transcript | Use-driven; not financial price data |
 | Other document producers | Authorized newsletter email, read-later export, watched folder, repository release feed, webhook | Supplied document/locator, bounded acquisition | Later; passive intake can use API/CLI |
 
 A new provider may share extraction utilities with other adapters. It must not add a second scheduler, database or lifecycle. Expensive transcription, paid/private scraping, a general-purpose rule engine and LLM assessment are not dependencies of this contract or MVP.
+
+
+## Twitter author connector
+
+One instance owns one collection. The same author can appear in multiple collections. Configure the existing scheduler, for example with a TOML definition:
+
+~~~toml
+id = "biology-authors"
+kind = "twitter"
+collection = "biology"
+interval_seconds = 3600
+initial_mode = "backfill"
+backfill_days = 7
+admission_default = "stage"
+[settings]
+page_size = 20
+max_pages_per_account = 3
+[[settings.accounts]]
+author_url = "https://x.com/example_author"
+admission = "auto_save"
+include_thread = true
+include_replies = false
+media = "images"
+image_max_bytes = 8388608
+video_max_bytes = 26214400
+[[settings.accounts]]
+author_url = "https://x.com/another_author"
+admission = "classify"
+include_thread = false
+media = "none"
+~~~
+
+Each page becomes an ordinary frozen connector batch. Persist the account position, page cursor, initial cutoff and fixed scheduler window only after every discovery settles. End each bounded account scan at the configured page cap or end cursor; coverage is provider_window, not complete history. Repeated pages use native status ID and stable content revision evidence; volatile engagement counters and media/admission policy do not manufacture revisions. The existing reserved classify policy stages. Account selection/reply discovery scope changes require a new instance; media, thread retrieval and admission choices apply prospectively. Default include_thread fetches the available self-reply chain through the shared tweet fetcher; include_replies controls replies written by the watched author. Independent third-party replies via the conversation API are a later explicit option, with pagination and separate source identities. Do not promise exhaustive threads or replies, or silently fetch content beyond configured budgets. No additional service or credential is required for currently public FxTwitter routes. Live endpoint availability/coverage still requires operator commissioning.

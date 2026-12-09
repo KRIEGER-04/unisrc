@@ -1,0 +1,268 @@
+"""Synthetic FxTwitter timelines through manual and recurring shared intake."""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime,timedelta,timezone
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
+from urllib.parse import parse_qs,urlsplit
+
+from docsrc.acquisition.dispatch import produce, url_profile
+from docsrc.acquisition.tweet_timeline import author_handle,fetch_page
+from docsrc.cli import parser,execute
+from docsrc.connectors.base import ScheduleDefinition
+from docsrc.connectors.scheduler import Scheduler
+from docsrc.core.author import save_authors
+from docsrc.core.collections import create_collection,local_collection_actor,local_installation_actor
+from docsrc.core.commands import Actor,CoreError,IntakeRequest,LOCAL_OWNER
+from docsrc.core.installation import initialize,open_installation
+from docsrc.core.intake import acquire
+from docsrc.core.library import Library
+from docsrc.core.models import AdmissionPolicy
+from docsrc.core.staging import Staging
+
+NOW=datetime(2026,1,10,12,tzinfo=timezone.utc)
+BEGIN=NOW-timedelta(days=2)
+PHOTO="https://pbs.twimg.com/media/fixture.jpg"
+VIDEO="https://video.twimg.com/ext_tw_video/fixture.mp4"
+IMAGE=b"\xff\xd8\xffsynthetic"
+MOVIE=b"\x00\x00\x00\x18ftypmp42synthetic"
+
+
+def node(sid,author="fixture",date=NOW-timedelta(hours=1),**extra):
+    return {"id":str(sid),"url":f"https://x.com/{author}/status/{sid}","text":f"Synthetic post {sid}",
+            "lang":"en","created_at":date.isoformat(),"author":{"id":"100","name":"Fixture Writer","screen_name":author},**extra}
+
+
+def page(*nodes,bottom=None):
+    return json.dumps({"code":200,"results":list(nodes),"cursor":{"top":None,"bottom":bottom}}).encode()
+
+
+class TimelineTest(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        self.state=self.root/"state"
+        self.notes=self.root/"notes"
+        initialize(self.state,self.notes)
+
+    def test_discovery_dates_authors_and_opaque_cursor(self):
+        calls=[]
+        def get(url,size,host):
+            calls.append((url,size,host))
+            return page(node(11,date=BEGIN),node(12,date=NOW),node(13,author="someone_else"),
+                        node(14,date=BEGIN-timedelta(seconds=1)),node(15),bottom="opaque+/=?")
+        result=fetch_page("https://twitter.com/Fixture/",begin=BEGIN,end=NOW,count=5,
+                          cursor="start+/=",include_replies=True,media="none",get=get)
+        self.assertEqual([item.identity.external_id for item in result.items],["11","15"])
+        self.assertEqual(result.next_cursor,"opaque+/=?")
+        self.assertEqual(result.scanned,5)
+        self.assertEqual(result.skipped_other_author,1)
+        self.assertEqual(result.skipped_outside_window,2)
+        url,size,host=calls[0]
+        self.assertEqual(host,"api.fxtwitter.com")
+        self.assertEqual(urlsplit(url).path,"/2/profile/fixture/statuses")
+        self.assertEqual(parse_qs(urlsplit(url).query),
+                         {"count":["5"],"cursor":["start+/="],"with_replies":["true"]})
+        self.assertTrue(result.items[0].request.tweet_thread)
+        self.assertEqual(result.items[0].request.tweet_media,"none")
+        for bad in ("https://x.com/fixture/status/12","https://x.com/home","https://example.org/fixture",
+                    "https://x.com/fixture?token=x","https://x.com/@fixture"):
+            with self.assertRaises(ValueError):
+                author_handle(bad)
+        for payload in (page(node(11),bottom="same"),page(node(11),node(11)),
+                        page({**node(11),"url":"https://x.com/fixture/status/12"}),
+                        b'{"code":200,"results":{}}'):
+            with self.assertRaises(ValueError):
+                fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,cursor="same",get=lambda *_:payload)
+
+    def test_focal_only_no_refetch_media_types_and_per_file_limits(self):
+        post=node(42,media={"photos":[{"url":PHOTO}],"videos":[{"url":VIDEO}]})
+        def request(media,limit=1024):
+            return fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=False,
+                media=media,image_max_bytes=limit,video_max_bytes=2048,get=lambda *_:page(post)).items[0].request
+        calls=[]
+        def transport(url,*,media=False,limit=None,**kwargs):
+            self.assertTrue(media,"focal-only must not retrieve the status/thread again")
+            calls.append((url,limit))
+            if url.startswith(PHOTO):
+                self.assertLessEqual(limit,1024)
+                return IMAGE
+            self.assertEqual(url,VIDEO)
+            self.assertEqual(limit,2048)
+            return MOVIE
+        with patch("docsrc.acquisition.tweet.live_http",side_effect=transport):
+            packet=produce(request("none"))
+            self.assertEqual(calls,[])
+            self.assertIn(b"Media not archived",packet.markdown)
+            self.assertIn(b"Timeline capture",packet.markdown)
+            self.assertEqual(len([a for a in packet.assets if a.role=="media"]),0)
+            packet=produce(request("images"))
+            self.assertEqual(calls,[(PHOTO+"?name=medium",1024)])
+            self.assertEqual([a.data for a in packet.assets if a.role=="media"],[IMAGE])
+            calls.clear()
+            packet=produce(request("videos"))
+            self.assertEqual(calls,[(VIDEO,2048)])
+            self.assertEqual([a.data for a in packet.assets if a.role=="media"],[MOVIE])
+            calls.clear()
+            packet=produce(request("all"))
+            self.assertEqual(set(a.data for a in packet.assets if a.role=="media"),{IMAGE,MOVIE})
+            packet=produce(request("images",limit=3))
+            self.assertFalse(any(a.role=="media" for a in packet.assets))
+            self.assertIn(b"Media archive incomplete",packet.markdown)
+        self.assertIn("timeline-status.json",[a.name for a in packet.observation_assets])
+
+    def test_cli_full_thread_default_cursor_resume_and_source_dedup(self):
+        focal=node(42)
+        later=node(43)
+        earlier=node(41)
+        calls=[]
+        def timeline(url,**kwargs):
+            query=parse_qs(urlsplit(url).query)
+            calls.append(query.get("cursor"))
+            return page(later) if query.get("cursor")==["older"] else page(focal,bottom="older")
+        def thread(url,**kwargs):
+            self.assertTrue(url.endswith("/2/thread/42") or url.endswith("/2/thread/43"))
+            focal_node=focal if url.endswith("/42") else later
+            return json.dumps({"code":200,"status":focal_node,"thread":[earlier,focal_node]}).encode()
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            args=["save","https://x.com/fixture","--since",BEGIN.isoformat(),"--until",NOW.isoformat(),
+                  "--media","none","--max-pages","1"]
+            with patch("docsrc.acquisition.tweet_timeline.live_http",side_effect=timeline),patch("docsrc.acquisition.tweet.live_http",side_effect=thread) as get:
+                stdout=io.StringIO()
+                with redirect_stdout(stdout):
+                    self.assertEqual(execute(lib,parser().parse_args(args)),0)
+                result=json.loads(stdout.getvalue())
+                first=result["authors"][0]
+                self.assertEqual(first["next_cursor"],"older")
+                self.assertTrue(result["include_thread"])
+                self.assertEqual(first["coverage"],"continuation")
+                saved=first["items"][0]
+                self.assertEqual(saved["status"],"saved")
+                self.assertIn(b"Synthetic post 41",lib.read_markdown(LOCAL_OWNER,saved["source_id"]))
+                self.assertIn(b"Synthetic post 42",lib.read_markdown(LOCAL_OWNER,saved["source_id"]))
+                replay=save_authors(lib,LOCAL_OWNER,"reference",("https://x.com/fixture",),
+                    since=BEGIN.isoformat(),until=NOW.isoformat(),media="none")
+                self.assertEqual(replay["authors"][0]["items"][0]["status"],"duplicate")
+                self.assertEqual(get.call_count,1)
+                stdout=io.StringIO()
+                with redirect_stdout(stdout):
+                    self.assertEqual(execute(lib,parser().parse_args([*args,"--cursor","older"])),0)
+                self.assertEqual(json.loads(stdout.getvalue())["authors"][0]["items"][0]["status_id"],"43")
+                self.assertEqual(len(lib.list(LOCAL_OWNER)),2)
+                self.assertEqual(get.call_count,2)
+                self.assertEqual(calls,[None,None,["older"]])
+                self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],2)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_scheduler_multi_account_per_collection_and_restart(self):
+        def get(url,*_):
+            name=urlsplit(url).path.split("/")[-2]
+            query=parse_qs(urlsplit(url).query)
+            if name=="fixture":
+                return page(node(43)) if query.get("cursor")==["older"] else page(node(42),bottom="older")
+            return page(node(51,author="second"))
+        with open_installation(self.state) as (i,db):
+            create_collection(db,"finance",library=i.library)
+            lib=Library(i,db)
+            owner=local_installation_actor(db)
+            scheduler=Scheduler(lib,get=get,clock=lambda:NOW)
+            definition=ScheduleDefinition(id="watch-reference",kind="twitter",initial_mode="available",settings={"accounts":[
+                {"author_url":"https://x.com/fixture","admission":"auto_save","media":"none","include_thread":False},
+                {"author_url":"https://x.com/second","admission":"stage","media":"videos","video_max_bytes":1024}]})
+            scheduler.configure(owner,definition)
+            scheduler.configure(owner,definition.model_copy(update={"id":"watch-finance","collection":"finance"}))
+            with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no refetch")):
+                first=scheduler.poll(owner,"watch-reference")
+                self.assertIsNone(first["error_code"])
+                self.assertEqual(first["coverage"],"continuation")
+                self.assertEqual(first["counts"]["saved"],1)
+                self.assertEqual(scheduler.poll(owner,"watch-finance")["counts"]["saved"],1)
+                cursor=json.loads(db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='watch-reference'").fetchone()[0])
+                self.assertEqual(cursor["cursor"],"older")
+                self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
+                self.assertEqual(len(lib.list(owner,"finance")),1)
+                self.assertNotEqual(lib.list(LOCAL_OWNER)[0]["source_id"],lib.list(owner,"finance")[0]["source_id"])
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);owner=local_installation_actor(db)
+            scheduler=Scheduler(lib,get=get,clock=lambda:NOW)
+            with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no refetch")):
+                self.assertEqual(scheduler.poll(owner,"watch-reference")["counts"]["saved"],1)
+                result=scheduler.poll(owner,"watch-reference")
+                self.assertIsNone(result["error_code"])
+                self.assertEqual(result["counts"]["staged"],1)
+                self.assertEqual(result["coverage"],"provider_window")
+                self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),1)
+                self.assertEqual(len(lib.list(LOCAL_OWNER)),2)
+                # Re-reading the same observations does not promote staged
+                # discoveries or produce another accepted version.
+                self.assertEqual(scheduler.poll(owner,"watch-reference")["counts"]["replayed"],1)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_frozen_staging_media_policy_and_authorization(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            with patch("docsrc.acquisition.tweet_timeline.live_http",return_value=page(node(42))) as discovery,patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("staging cannot fetch thread")):
+                with self.assertRaises(CoreError):
+                    save_authors(lib,Actor("denied",frozenset()),"reference",("https://x.com/fixture",))
+                discovery.assert_not_called()
+                report=save_authors(lib,LOCAL_OWNER,"reference",("https://x.com/fixture",),
+                    since=BEGIN.isoformat(),until=NOW.isoformat(),admission=AdmissionPolicy.STAGE,media="videos",video_max_bytes=1024)
+                self.assertEqual(report["authors"][0]["items"][0]["status"],"staged")
+                self.assertEqual(lib.list(LOCAL_OWNER),[])
+                self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),1)
+
+
+    def test_save_infers_author_and_rejects_mismatched_flags_before_discovery(self):
+        self.assertEqual(url_profile("https://x.com/Fixture"),"tweet-author")
+        self.assertEqual(url_profile("https://twitter.com/fixture/"),"tweet-author")
+        self.assertEqual(url_profile("https://x.com/fixture/status/42"),"tweet")
+        self.assertEqual(url_profile("https://x.com/home"),"tweet")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            with patch("docsrc.acquisition.tweet_timeline.live_http",return_value=page(node(42))) as discovery:
+                for args in (
+                    ["save","https://x.com/fixture/status/42","--max-pages","2"],
+                    ["save","https://example.org/article","--media","none"],
+                    ["save","https://x.com/fixture","https://x.com/fixture/status/42"],
+                    ["save","https://x.com/fixture","--profile","tweet-author","--sections"],
+                    ["save","https://x.com/fixture","--page-size","0"],
+                    ["save","https://x.com/fixture","--bookmark","--since","2026-01-01"],
+                ):
+                    with self.subTest(args=args),self.assertRaises(ValueError):
+                        execute(lib,parser().parse_args(args))
+                discovery.assert_not_called()
+                stdout=io.StringIO()
+                with redirect_stdout(stdout):
+                    self.assertEqual(execute(lib,parser().parse_args(
+                        ["save","https://x.com/fixture","--bookmark"])),0)
+                self.assertEqual(json.loads(stdout.getvalue())["status"],"saved")
+                discovery.assert_not_called()
+                stdout=io.StringIO()
+                with redirect_stdout(stdout):
+                    self.assertEqual(execute(lib,parser().parse_args([
+                        "stage","https://x.com/fixture","--since",BEGIN.isoformat(),
+                        "--until",NOW.isoformat(),"--tag","fixture","--focal-only","--media","none"])),0)
+                self.assertEqual(json.loads(stdout.getvalue())["authors"][0]["items"][0]["status"],"staged")
+                self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
+                self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),1)
+                discovery.assert_called_once()
+
+    def test_remote_author_options_are_not_silently_ignored(self):
+        from docsrc.remote_client import _submit_body
+        for argv in (
+            ["save","https://x.com/fixture"],
+            ["save","https://x.com/fixture/status/42","--max-pages","2"],
+        ):
+            with self.assertRaises(CoreError):
+                _submit_body(parser().parse_args(argv),{"collection":"reference"})
+        _,_,body=_submit_body(parser().parse_args(
+            ["save","https://x.com/fixture","--bookmark"]),{"collection":"reference"})
+        self.assertEqual(json.loads(body)["items"][0]["capture_intent"],"bookmark")
