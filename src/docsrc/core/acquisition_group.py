@@ -16,6 +16,8 @@ from .commands import Actor, CoreError, IntegrityError, IntakeRequest, MultiRece
 from .filesystem import checked_dir, fsync_dir, write_new
 from .library import Library
 from .prepared import encode_packets, decode_packet
+from .retention import require_identity, require_request, require_active
+from .tweet_reconciliation import choose_source
 from .models import DocumentPacket, SourceIdentity, fingerprint
 
 
@@ -69,6 +71,21 @@ def create_group(library: Library, actor: Actor, command: IntakeRequest, binding
                  cached: list[dict] | None = None) -> MultiReceipt:
     if (packets is None) == (cached is None):
         raise ValueError("exactly one prepared or cached group is required")
+    if packets is not None:
+        for packet in packets:
+            require_identity(library.db,command.collection,packet.identity)
+            source=library._source(command.collection,packet.identity)
+            source,_,_=choose_source(library,command.collection,packet,source)
+            if source is not None:
+                require_active(library.db,source["id"],command.collection)
+    if cached is not None:
+        for entry in cached:
+            identity=SourceIdentity(**entry["identity"])
+            require_identity(library.db,command.collection,identity)
+            owner=library.db.execute("SELECT source_id FROM versions WHERE id=?",(entry["cached_version"],)).fetchone()
+            if owner is None:
+                raise IntegrityError("cached acquisition version is missing")
+            require_active(library.db,owner["source_id"],command.collection)
     work_id, plan = _store_packets(library, packets) if packets is not None else (None, cached)
     assert plan
     args = (actor.id, command.collection, command.request_id)
@@ -89,6 +106,7 @@ def create_group(library: Library, actor: Actor, command: IntakeRequest, binding
 def finish_group(library: Library, actor: Actor, command: IntakeRequest) -> MultiReceipt:
     actor.require(command.collection, save=True)
     args = (actor.id, command.collection, command.request_id)
+    require_request(library.db,*args)
     group = group_row(library, actor, command)
     if group is None:
         raise IntegrityError("missing acquisition group")

@@ -22,6 +22,7 @@ from .installation import Installation
 from .models import AdmissionPolicy, Artifact, DocumentPacket, SourceIdentity, artifact_storage_name, fingerprint, sha256
 from .tweet_reconciliation import choose_source, combine
 from .catalog import classify_packet, make_projection, write_projection
+from .retention import require_active, require_identity, require_request, require_no_deletion, identity_digest
 
 MARKDOWN_ROLE = "markdown"
 
@@ -96,6 +97,7 @@ class Library:
         Existing save intents may recover; only this promotion's reserved
         child commands may start new accepted writes during that fence.
         """
+        require_no_deletion(self.db, collection)
         row = self.db.execute("""SELECT promotion_actor,promotion_id FROM stage_candidates
             WHERE collection=? AND state='promoting' LIMIT 1""",(collection,)).fetchone()
         if row is None:
@@ -145,6 +147,8 @@ class Library:
                                  (collection, source_id)).fetchone()
         if source is None:
             raise CoreError("unknown source")
+        require_active(self.db,source_id,collection)
+        require_identity(self.db,collection,alias)
         existing = self._source(collection, alias)
         if existing:
             if existing["id"] != source_id:
@@ -158,6 +162,7 @@ class Library:
             )
 
     def _receipt(self, actor: Actor, collection: str, request_id: str) -> Receipt:
+        require_request(self.db,actor.id,collection,request_id)
         row = self.db.execute(
             """SELECT r.status, v.source_id, r.version_id, a.path, a.sha256
                FROM requests r JOIN versions v ON v.id=r.version_id
@@ -167,6 +172,7 @@ class Library:
         ).fetchone()
         if row is None:
             raise IntegrityError("receipt is not finalized")
+        require_active(self.db,row["source_id"],collection)
         self._verify_version(row["version_id"])
         for entry in self.db.execute(
             "SELECT path,sha256,size FROM observation_artifacts WHERE actor=? AND collection=? AND request_id=?",
@@ -197,6 +203,8 @@ class Library:
         actor.require(collection, save=True)
         self.require_promotion_fence(collection, actor_id=actor.id, request_id=request_id)
         args = (actor.id, collection, request_id)
+        require_request(self.db,*args)
+        require_identity(self.db,collection,identity)
         if self.db.execute("SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone() or self.db.execute(
             "SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?", args
         ).fetchone():
@@ -207,10 +215,10 @@ class Library:
         if not reserved or reserved["binding"] != binding:
             raise Conflict("acquisition reservation mismatch")
         owner = self.db.execute(
-            """SELECT s.collection FROM versions v JOIN sources s ON s.id=v.source_id WHERE v.id=?""",
+            """SELECT s.collection,s.visibility FROM versions v JOIN sources s ON s.id=v.source_id WHERE v.id=?""",
             (version_id,),
         ).fetchone()
-        if not owner or owner["collection"] != collection:
+        if not owner or owner["collection"] != collection or owner["visibility"] != "active":
             raise CoreError("cached version outside collection")
         self._verify_version(version_id)
         with self.db:
@@ -228,9 +236,13 @@ class Library:
                                   role: str, name: str) -> bytes:
         """Exact observation bytes are private to the request actor and collection."""
         actor.require(collection)
+        require_request(self.db,actor.id,collection,request_id)
         row = self.db.execute(
-            """SELECT path,sha256,size FROM observation_artifacts
-               WHERE actor=? AND collection=? AND request_id=? AND role=? AND name=?""",
+            """SELECT a.path,a.sha256,a.size FROM observation_artifacts a JOIN observations o
+               ON (a.actor,a.collection,a.request_id)=(o.actor,o.collection,o.request_id)
+               JOIN versions v ON v.id=o.version_id JOIN sources s ON s.id=v.source_id
+               WHERE a.actor=? AND a.collection=? AND a.request_id=? AND a.role=? AND a.name=?
+                 AND s.visibility='active'""",
             (actor.id, collection, request_id, role, name),
         ).fetchone()
         if row is None:
@@ -261,6 +273,8 @@ class Library:
 
     def save(self, actor: Actor, request: IntakeRequest, *, acquisition_binding: str | None = None) -> Receipt:
         actor.require(request.collection, save=True)
+        if request.resave_of is not None and not actor.can_delete:
+            raise CoreError("explicit re-save is not authorized")
         if request.admission != AdmissionPolicy.AUTO_SAVE or not isinstance(request.input, DocumentPacket):
             raise CoreError("this slice supports finalized Save packets only")
         self.recover()
@@ -275,9 +289,10 @@ class Library:
         }
         binding = fingerprint({"content": content_key, "identity": observed_identity,
                                "observation_assets": [a.manifest() for a in sorted(packet.observation_assets, key=lambda a: (a.role, a.name))],
-                               "admission": request.admission.value,
+                               "admission": request.admission.value, "resave_of": request.resave_of,
                                "producer": provenance["producer"], "detail": provenance["detail"]})
         args = (actor.id, request.collection, request.request_id)
+        require_request(self.db,*args)
         if self.db.execute("SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone() or self.db.execute(
             "SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?", args
         ).fetchone():
@@ -297,8 +312,11 @@ class Library:
             return self._receipt(actor, request.collection, request.request_id)
         if not self.db.execute("SELECT 1 FROM collections WHERE id=?", (request.collection,)).fetchone():
             raise CoreError("unknown collection")
+        require_identity(self.db,request.collection,packet.identity,resave_of=request.resave_of)
         source = self._source(request.collection, packet.identity)
         source, tweet_match, match_reason = choose_source(self, request.collection, packet, source)
+        if request.resave_of is not None and source is not None:
+            raise Conflict("explicit re-save requires a new canonical source; existing match needs reconciliation")
         promote_from = None
         alias_to_add = None
         version_id, op = uuid4().hex, uuid4().hex
@@ -306,6 +324,7 @@ class Library:
         duplicate = False
         if source:
             source_id = source["id"]
+            require_active(self.db,source_id,request.collection)
             canonical = SourceIdentity(source["namespace"], source["external_id"])
             if tweet_match is not None:
                 if packet.identity.namespace == "tweet_status" and canonical.namespace == "tweet_screenshot":
@@ -398,7 +417,7 @@ class Library:
             "provenance": provenance, "accepted_at": datetime.now(timezone.utc).isoformat(),
             "manifest": manifest, "observation_manifest": observation_manifest, "duplicate": duplicate,
             "tweet_match": tweet_match, "promote_from": promote_from,
-            "alias_to_add": alias_to_add, "match_reason": match_reason,
+            "alias_to_add": alias_to_add, "match_reason": match_reason, "resave_of": request.resave_of,
         }
         with self.db:
             self.db.execute("INSERT INTO requests VALUES (?, ?, ?, ?, 'pending', NULL, ?)",
@@ -526,6 +545,16 @@ class Library:
                 if changed != 1:
                     raise IntegrityError("source no longer matches save intent")
                 write_projection(self.db, projection)
+                if plan["resave_of"] is not None:
+                    digest=identity_digest(SourceIdentity(**plan["identity"]))
+                    changed=self.db.execute("""DELETE FROM suppressed_identities
+                        WHERE collection=? AND digest=? AND deleted_source_id=?""",
+                        (plan["collection"],digest,plan["resave_of"])).rowcount
+                    if changed!=1:
+                        raise IntegrityError("re-save suppression fence changed")
+                    self.db.execute("""DELETE FROM suppressed_acquisitions WHERE collection=? AND deleted_source_id=?
+                        AND cache_key IN (SELECT cache_key FROM acquisition_requests WHERE actor=? AND collection=? AND id=?)""",
+                        (plan["collection"],plan["resave_of"],*args))
             changed = self.db.execute(
                 """UPDATE requests SET status=?,version_id=?
                    WHERE actor=? AND collection=? AND id=? AND status='pending' AND operation_id=?""",
@@ -563,6 +592,8 @@ class Library:
             self.db.execute("UPDATE requests SET operation_id=NULL WHERE operation_id=? AND status IN ('saved','duplicate')", (op,))
 
     def recover(self) -> None:
+        from .deletion import recover_deletions
+        recover_deletions(self)
         for row in self.db.execute("SELECT id,plan FROM save_intents ORDER BY id").fetchall():
             self._finish(row["id"], json.loads(row["plan"]))
         for row in self.db.execute(
@@ -577,7 +608,7 @@ class Library:
                       v.coverage,v.metadata,v.accepted_at,a.path AS markdown_path,a.sha256 AS markdown_sha256
                FROM sources s JOIN versions v ON s.current_version_id=v.id
                JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
-               WHERE s.collection=? ORDER BY v.accepted_at DESC, s.id LIMIT 1000""", (collection,)
+               WHERE s.collection=? AND s.visibility='active' ORDER BY v.accepted_at DESC, s.id LIMIT 1000""", (collection,)
         )
         return [{**dict(row), "metadata": json.loads(row["metadata"])} for row in rows]
 
@@ -589,7 +620,7 @@ class Library:
                       a.path AS markdown_path,a.sha256 AS markdown_sha256
                FROM sources s JOIN versions v ON v.source_id=s.id
                JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
-               WHERE s.collection=? AND s.id=? ORDER BY v.accepted_at DESC,v.id""",
+               WHERE s.collection=? AND s.id=? AND s.visibility='active' ORDER BY v.accepted_at DESC,v.id""",
             (collection, source_id),
         ).fetchall()
         if not rows:
@@ -603,7 +634,7 @@ class Library:
         row = self.db.execute(
             """SELECT a.path,a.sha256,a.size FROM sources s JOIN versions v ON v.source_id=s.id
                JOIN artifacts a ON a.version_id=v.id
-               WHERE s.collection=? AND s.id=? AND v.id=COALESCE(?,s.current_version_id)
+               WHERE s.collection=? AND s.id=? AND s.visibility='active' AND v.id=COALESCE(?,s.current_version_id)
                  AND a.role=? AND a.name=?""", (collection, source_id, version_id, role, name)
         ).fetchone()
         if row is None:

@@ -31,6 +31,7 @@ class Actor:
     can_use_hosted_vision: bool = False
     can_stage: bool = False
     can_review: bool = False
+    can_delete: bool = False
 
     def __post_init__(self) -> None:
         if not _ID.fullmatch(self.id):
@@ -42,7 +43,7 @@ class Actor:
 
 
 LOCAL_OWNER = Actor("local-owner", frozenset({"reference"}), can_save=True, can_manage_identity=True, can_use_hosted_vision=True,
-                    can_stage=True, can_review=True)
+                    can_stage=True, can_review=True, can_delete=True)
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,7 @@ class IntakeRequest:
     collection: str
     admission: AdmissionPolicy
     input: DocumentPacket | AcquisitionRequest
+    resave_of: str | None = None
 
     def __post_init__(self) -> None:
         if not _ID.fullmatch(self.request_id) or not _ID.fullmatch(self.collection):
@@ -59,6 +61,8 @@ class IntakeRequest:
             raise ValueError("invalid admission policy")
         if not isinstance(self.input, (DocumentPacket, AcquisitionRequest)):
             raise ValueError("invalid intake input")
+        if self.resave_of is not None and (not re.fullmatch(r"[0-9a-f]{32}",self.resave_of) or self.admission != AdmissionPolicy.AUTO_SAVE):
+            raise ValueError("explicit re-save requires a deleted source ID and Save admission")
 
 
 @dataclass(frozen=True)

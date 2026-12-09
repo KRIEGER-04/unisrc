@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS sources (
     namespace TEXT NOT NULL,
     external_id TEXT NOT NULL,
     current_version_id TEXT,
+    visibility TEXT NOT NULL DEFAULT 'active' CHECK (visibility IN ('active','withdrawn','deleting')),
     UNIQUE (collection, namespace, external_id),
     UNIQUE (collection, id),
     FOREIGN KEY (id, current_version_id) REFERENCES versions(source_id, id)
@@ -223,6 +224,55 @@ CREATE TABLE IF NOT EXISTS review_requests (
     status TEXT NOT NULL CHECK (status IN ('pending','done','failed','uncertain')),
     PRIMARY KEY (actor,collection,id),
     FOREIGN KEY (collection,candidate_id) REFERENCES stage_candidates(collection,id)
+);
+CREATE TABLE IF NOT EXISTS lifecycle_events (
+    id TEXT PRIMARY KEY,
+    collection TEXT NOT NULL REFERENCES collections(id),
+    source_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('withdraw','delete')),
+    manifest_digest TEXT NOT NULL,
+    occurred_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS lifecycle_event_once ON lifecycle_events(source_id,version_id,kind);
+CREATE TABLE IF NOT EXISTS suppressed_identities (
+    collection TEXT NOT NULL REFERENCES collections(id),
+    digest TEXT NOT NULL,
+    deleted_source_id TEXT NOT NULL,
+    PRIMARY KEY (collection,digest)
+);
+CREATE TABLE IF NOT EXISTS suppressed_acquisitions (
+    collection TEXT NOT NULL REFERENCES collections(id),
+    cache_key TEXT NOT NULL,
+    deleted_source_id TEXT NOT NULL,
+    PRIMARY KEY (collection,cache_key)
+);
+CREATE TABLE IF NOT EXISTS revoked_requests (
+    actor TEXT NOT NULL,
+    collection TEXT NOT NULL REFERENCES collections(id),
+    id TEXT NOT NULL,
+    PRIMARY KEY (actor,collection,id)
+);
+CREATE TABLE IF NOT EXISTS deletion_operations (
+    id TEXT PRIMARY KEY,
+    collection TEXT NOT NULL REFERENCES collections(id),
+    source_id TEXT NOT NULL UNIQUE,
+    digest TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending','completed')),
+    plan TEXT,
+    summary TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    completed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS deletion_files (
+    operation_id TEXT NOT NULL REFERENCES deletion_operations(id),
+    ordinal INTEGER NOT NULL,
+    root TEXT NOT NULL CHECK (root IN ('library','state')),
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN ('pending','moving','quarantined','done')),
+    PRIMARY KEY (operation_id,ordinal)
 );
 CREATE TABLE IF NOT EXISTS save_intents (
     id TEXT PRIMARY KEY REFERENCES requests(operation_id),
