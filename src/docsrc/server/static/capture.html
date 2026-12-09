@@ -6,7 +6,7 @@
 <form id="connect"><label>Access token <input id="token" type="password" required autocomplete="off"></label> <button>Connect</button></form>
 <p role="status" id="status"></p>
 <section id="dashboard" hidden>
-<header class="toolbar"><nav aria-label="Dashboard sections">
+<header class="toolbar"><nav id="dashboard-nav" aria-label="Dashboard sections">
 <button type="button" data-panel="overview-page" aria-pressed="true">Overview</button>
 <button type="button" data-panel="capture-page" aria-pressed="false">Capture</button>
 <button type="button" data-panel="staging-page" aria-pressed="false">Staging</button>
@@ -15,11 +15,13 @@
 <button type="button" data-panel="settings-page" aria-pressed="false">Settings</button>
 <button type="button" data-panel="operations-page" aria-pressed="false">Operations</button>
 </nav><button id="logout">Sign out</button></header>
+<label id="collection-picker" hidden>Collection <select id="collection-select"></select></label>
+<form id="collection-create"><label>New collection <input id="collection-id" pattern="[a-z0-9][a-z0-9_-]{0,63}" maxlength="64" required></label> <button>Create</button></form>
 <section id="overview-page" class="dashboard-page"><h2>Overview</h2><div id="overview" class="rows"></div></section>
 <section id="capture-page" class="dashboard-page" hidden>
 <form id="capture" hidden>
 <h2>Capture</h2>
-<label>Destination <select id="dest"></select></label>
+<label hidden>Destination <select id="dest"></select></label>
 <label>Input <select id="kind"><option value="text">Text</option><option value="url">Retrieve URL</option><option value="bookmark">Bookmark URL</option><option value="snapshot">Supplied page snapshot</option><option value="image">Single image (local OCR)</option></select></label>
 <p id="capture-content"><label>Content or URL <textarea id="content" rows="5" cols="50"></textarea></label></p>
 <label id="snapshot-locator" hidden>Snapshot source URL <input id="snapshot-url" type="url" maxlength="2048"></label>
