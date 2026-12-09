@@ -22,6 +22,13 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class PollBudget(Config):
+    items: int = Field(default=100, ge=1, le=100)
+    requests: int = Field(default=24, ge=1, le=24)
+    bytes: int = Field(default=16*1024*1024, ge=1, le=16*1024*1024)
+    seconds: int = Field(default=600, ge=5, le=600)
+
+
 class ScheduleDefinition(Config):
     id: str = Field(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$")
     collection: str = Field(default="reference", pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$")
@@ -32,6 +39,7 @@ class ScheduleDefinition(Config):
     interval_seconds: int = Field(default=3600, ge=300, le=604800)
     initial_mode: Literal["available", "from_now", "backfill"] = "from_now"
     backfill_days: int | None = Field(default=None, ge=1, le=90)
+    budget: PollBudget = Field(default_factory=PollBudget)
 
     @model_validator(mode="after")
     def initial_window(self) -> ScheduleDefinition:
@@ -74,6 +82,9 @@ class Discovery:
     admission: AdmissionPolicy
     input: AcquisitionRequest | DocumentPacket
     change: Literal["upsert", "unavailable", "retracted"] = "upsert"
+    # Adapter evidence independent of admission/acquisition preferences. If
+    # absent, the scheduler binds the immutable generic representation.
+    revision_evidence: str | None = None
 
     def __post_init__(self) -> None:
         if not (self.provider_item_id and self.revision_key
@@ -81,6 +92,10 @@ class Discovery:
                 and len(self.revision_key.encode()) <= 512
                 and self.observed_at.utcoffset() is not None):
             raise ValueError("invalid discovery identity or time")
+        if self.change not in {"upsert","unavailable","retracted"}:
+            raise ValueError("invalid discovery change")
+        if self.revision_evidence is not None and (len(self.revision_evidence)!=64 or any(c not in "0123456789abcdef" for c in self.revision_evidence)):
+            raise ValueError("invalid discovery revision evidence")
         if not isinstance(self.admission, AdmissionPolicy) or not isinstance(self.input, (AcquisitionRequest, DocumentPacket)):
             raise ValueError("invalid discovery input or admission")
         if isinstance(self.input, DocumentPacket) and (
@@ -109,6 +124,7 @@ class SourceConnector(Protocol[C]):
     @property
     def config_model(self) -> type[C]: ...
     def hosts(self, config: C) -> frozenset[str]: ...
+    def identity_scope(self, config: C) -> JsonValue: ...
     def poll(self, config: C, context: PollContext) -> PollResult: ...
 
 

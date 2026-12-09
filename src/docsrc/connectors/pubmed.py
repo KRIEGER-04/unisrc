@@ -12,7 +12,7 @@ from pydantic import Field
 
 from docsrc.acquisition.render import markdown_text
 from docsrc.core.models import (
-    Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity,
+    Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint,
 )
 from .base import Config, Discovery, Fetcher, PollContext, PollResult
 
@@ -132,6 +132,9 @@ class PubMedConnector:
     contract_version = 1
     start_modes = ("available", "from_now", "backfill")
 
+    def identity_scope(self, config: PubMedSettings) -> str:
+        return config.query
+
     def hosts(self, config: PubMedSettings) -> frozenset[str]:
         return frozenset({HOST})
 
@@ -145,10 +148,17 @@ class PubMedConnector:
         if int(data["count"]) != len(ids) or len(ids) > min(20, context.limits.items):
             raise ValueError("saved search exceeds batch budget; narrow the query")
         result = []
+        revisions = []
+        baseline = set(context.cursor.get("baseline", [])) if isinstance(context.cursor, dict) else set()
         for pmid in ids:
             checked_pmid(pmid)
             time.sleep(0.35)
             packet = fetch_record(pmid, context.fetch, context.end)
-            result.append(Discovery(pmid, packet.assets[0].digest, context.end, packet.identity,
-                packet.metadata, context.admission_default, packet))
-        return PollResult(tuple(result), None, "provider_window")
+            revision = fingerprint([pmid, packet.assets[0].digest])
+            revisions.append(revision)
+            if revision not in baseline:
+                result.append(Discovery(pmid, packet.assets[0].digest, context.end, packet.identity,
+                    packet.metadata, context.admission_default, packet))
+        if context.initial_mode == "from_now" and context.cursor is None:
+            return PollResult((), {"baseline": revisions}, "provider_window")
+        return PollResult(tuple(result), context.cursor if context.cursor is not None else {}, "provider_window")

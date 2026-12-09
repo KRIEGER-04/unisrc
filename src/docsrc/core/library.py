@@ -619,6 +619,8 @@ class Library:
     def recover(self) -> None:
         from .deletion import recover_deletions
         recover_deletions(self)
+        from docsrc.connectors.scheduler import recover_batches
+        recover_batches(self)
         for row in self.db.execute("SELECT id,plan FROM save_intents ORDER BY id").fetchall():
             self._finish(row["id"], json.loads(row["plan"]))
         for row in self.db.execute(

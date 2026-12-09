@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -290,6 +290,52 @@ CREATE TABLE IF NOT EXISTS capture_requests (
     received_at TEXT NOT NULL,
     PRIMARY KEY (actor,collection,capture_id),
     UNIQUE (actor,collection,core_id)
+);
+CREATE TABLE IF NOT EXISTS connector_instances (
+    id TEXT PRIMARY KEY,
+    collection TEXT NOT NULL REFERENCES collections(id),
+    generation TEXT NOT NULL UNIQUE,
+    definition TEXT NOT NULL,
+    scope_digest TEXT NOT NULL,
+    config_revision INTEGER NOT NULL CHECK (config_revision > 0),
+    enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS connector_runtime (
+    instance_id TEXT PRIMARY KEY REFERENCES connector_instances(id),
+    cursor TEXT,
+    due_at TEXT NOT NULL,
+    window_begin TEXT,
+    window_end TEXT,
+    last_completed_end TEXT,
+    last_attempt TEXT,
+    last_success TEXT,
+    lease_epoch INTEGER NOT NULL DEFAULT 0,
+    lease_until TEXT,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    coverage TEXT CHECK (coverage IN ('complete_window','provider_window','continuation')),
+    counts TEXT NOT NULL DEFAULT '{}',
+    error_code TEXT,
+    CHECK ((window_begin IS NULL)=(window_end IS NULL))
+);
+CREATE INDEX IF NOT EXISTS connector_due ON connector_runtime(due_at);
+CREATE TABLE IF NOT EXISTS connector_items (
+    instance_id TEXT NOT NULL REFERENCES connector_instances(id),
+    item_key TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    admission TEXT NOT NULL CHECK (admission IN ('stage','auto_save','classify')),
+    disposition TEXT NOT NULL CHECK (disposition IN ('saved','duplicate','staged','filtered','promoted','discarded','suppressed')),
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY(instance_id,item_key),
+    UNIQUE(instance_id,request_id)
+);
+CREATE TABLE IF NOT EXISTS connector_batches (
+    instance_id TEXT PRIMARY KEY REFERENCES connector_instances(id),
+    work_id TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('writing','ready','cleanup')),
+    plan TEXT NOT NULL,
+    size INTEGER NOT NULL CHECK (size>=0)
 );
 CREATE TABLE IF NOT EXISTS service_credentials (
     id TEXT PRIMARY KEY,
