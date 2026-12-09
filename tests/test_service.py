@@ -167,6 +167,61 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.http("GET","/api/v2/collections/reference/captures/"+body["capture_id"],headers=pinned)[0],404)
         self.assertEqual(self.http("GET","/api/v2/capabilities",headers=native|{"Host":"evil.example"})[0],400)
 
+    def test_remote_cli_profiles_and_persistent_outbox(self):
+        self.start(authentication=None)
+        client_state=self.root/"remote-client"
+        def remote(*args,success=True,env=None):
+            result=subprocess.run([sys.executable,"-m","docsrc","--installation",str(client_state),*args],
+                                  capture_output=True,text=True,env=env,timeout=40)
+            self.assertEqual(result.returncode==0,success,result.stderr)
+            return json.loads(result.stdout) if success else result.stderr
+        original=remote("destinations","connect","primary",self.origin)
+        self.assertEqual(original["collection"],"reference")
+        self.assertEqual(original["principal"],"trusted-capture")
+        receipt=remote("--destination","primary","save","--bookmark","https://example.org/paper")
+        key=receipt["capture_id"]
+        self.assertEqual(receipt["destination"],"reference")
+        self.assertEqual(remote("--destination","primary","capture-status",key),receipt)
+        with open(self.notes/"unmanaged-marker","w") as file:
+            file.write("fixture")
+        # Create a second collection using the existing local CLI socket.
+        self.assertEqual(self.cli("collections","create","biology").returncode,0)
+        remote("--collection","biology","destinations","connect","biology",self.origin)
+        remote("--destination","biology","capture-status",key,success=False)
+        second=remote("--destination","biology","stage","--bookmark","https://example.org/staged")
+        self.assertEqual(second["destination"],"biology")
+        self.assertEqual(len(remote("destinations","list")["items"]),2)
+        self.assertFalse((client_state/"registry.sqlite3").exists())
+        self.assertEqual(stat.S_IMODE((client_state/"remote-clients.json").stat().st_mode),0o600)
+        # Stop the service before submitting. The exact bytes and original
+        # identity remain pending across CLI invocations, without a local DB.
+        self.stop()
+        error=remote("--destination","primary","save","--bookmark","https://example.org/uncertain",success=False)
+        self.assertIn("no local fallback",error)
+        pending=remote("destinations","list")["pending"]
+        self.assertEqual(pending["name"],"primary")
+        self.assertEqual(remote("destinations","list")["pending"],pending)
+        remote("destinations","remove","primary",success=False)
+        remote("--destination","biology","retry-remote",success=False)
+        remote("--destination","primary","discard-remote","--confirm",pending["request_id"])
+        self.assertIsNone(remote("destinations","list")["pending"])
+
+    def test_remote_cli_capture_credentials_are_optional_and_not_stored(self):
+        self.start(authentication="required")
+        client_state=self.root/"remote-credentials"
+        def remote(*args,success=True,env=None):
+            result=subprocess.run([sys.executable,"-m","docsrc","--installation",str(client_state),*args],
+                                  capture_output=True,text=True,env=env,timeout=40)
+            self.assertEqual(result.returncode==0,success,result.stderr)
+            return json.loads(result.stdout) if success else result.stderr
+        remote("destinations","connect","auth",self.origin,success=False)
+        env={**os.environ,"DOCSRC_TEST_CAPTURE":self.capture["token"]}
+        profile=remote("destinations","connect","auth",self.origin,"--token-env","DOCSRC_TEST_CAPTURE",env=env)
+        self.assertEqual(profile["principal"],"capture-"+self.capture["credential_id"])
+        remote("--destination","auth","save","--bookmark","https://example.org/authorized",env=env)
+        self.assertNotIn(self.capture["token"],(client_state/"remote-clients.json").read_text())
+        self.assertFalse((client_state/"registry.sqlite3").exists())
+
     def test_real_service_cli_parity_and_writer_fence(self):
         before=self.root/"before.txt"
         before.write_bytes(b"Offline fixture")
