@@ -345,6 +345,10 @@ class Staging:
         return verify(directory/entry["sha256"],entry["sha256"],entry["size"])
 
     def _release(self, row, state: str) -> None:
+        if state=="discarding":
+            self.db.execute("""UPDATE capture_requests SET note=NULL,rationale=NULL,confidence='unassessed' WHERE EXISTS
+                (SELECT 1 FROM stage_requests r WHERE (r.actor,r.collection,r.id)=(capture_requests.actor,capture_requests.collection,capture_requests.core_id)
+                 AND r.candidate_id=?)""",(row["id"],))
         self.db.execute("""UPDATE stage_candidates SET state=?, retrieval='none',
             input_payload=NULL,prepared_payload=NULL,baseline=NULL,updated_at=? WHERE id=?""",
             (state,_now(),row["id"]))

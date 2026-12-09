@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -273,6 +273,31 @@ CREATE TABLE IF NOT EXISTS deletion_files (
     size INTEGER NOT NULL,
     phase TEXT NOT NULL CHECK (phase IN ('pending','moving','quarantined','done')),
     PRIMARY KEY (operation_id,ordinal)
+);
+CREATE TABLE IF NOT EXISTS capture_requests (
+    actor TEXT NOT NULL,
+    collection TEXT NOT NULL REFERENCES collections(id),
+    capture_id TEXT NOT NULL,
+    core_id TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    client_item_id TEXT NOT NULL,
+    handling TEXT NOT NULL CHECK (handling IN ('retain','stage')),
+    accepted_scope TEXT NOT NULL,
+    retrieval INTEGER NOT NULL CHECK (retrieval IN (0,1)),
+    confidence TEXT NOT NULL,
+    note TEXT,
+    rationale TEXT,
+    received_at TEXT NOT NULL,
+    PRIMARY KEY (actor,collection,capture_id),
+    UNIQUE (actor,collection,core_id)
+);
+CREATE TABLE IF NOT EXISTS service_credentials (
+    id TEXT PRIMARY KEY,
+    role TEXT NOT NULL CHECK (role IN ('owner','capture')),
+    label TEXT NOT NULL,
+    token_digest TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT
 );
 CREATE TABLE IF NOT EXISTS save_intents (
     id TEXT PRIMARY KEY REFERENCES requests(operation_id),

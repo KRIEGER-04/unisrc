@@ -176,7 +176,9 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
 
 
 def acquisition_cache_key(request: AcquisitionRequest, profile: str) -> str | None:
-    """Reuse local exact inputs and native tweet status IDs unless reprocessed."""
+    """Reuse exact inputs and native IDs; observation-only metadata is not a processor input."""
+    if profile not in MULTI_PROFILES:
+        request=replace(request,observation_assets=())
     if profile == "tweet":
         sid = live_status_id(request.locator)
         return request_fingerprint(replace(request, locator=f"https://x.com/i/status/{sid}"), profile)

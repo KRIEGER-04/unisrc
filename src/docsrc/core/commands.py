@@ -18,6 +18,10 @@ class Conflict(CoreError):
     """The request conflicts with existing durable state."""
 
 
+class WriterActive(Conflict):
+    """The installation writer lock is held by another process."""
+
+
 class IntegrityError(CoreError):
     """Managed content or an incomplete operation needs reconciliation."""
 

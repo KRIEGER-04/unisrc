@@ -13,7 +13,7 @@ import sys
 from typing import Iterator
 from uuid import uuid4
 
-from .commands import Conflict, CoreError, IntegrityError
+from .commands import Conflict, CoreError, IntegrityError, WriterActive
 from .filesystem import checked_dir, fsync_dir, read_regular, write_new
 from .schema import SCHEMA, SCHEMA_VERSION
 
@@ -52,7 +52,7 @@ def writer_lock(state: Path) -> Iterator[None]:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise Conflict("installation writer is active; no competing local write") from exc
+            raise WriterActive("installation writer is active; no competing local write") from exc
         yield
     finally:
         os.close(fd)

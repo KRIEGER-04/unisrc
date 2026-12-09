@@ -168,7 +168,8 @@ def _linked_staging(library: Library, collection: str, source_id: str, identitie
                 blockers.append("mixed staged candidate "+row["id"]+" contains unrelated outputs; review/discard explicitly")
                 continue
             candidates.append({"id":row["id"],"revision":row["revision"],"state":row["state"],
-                               "payloads":[[p["id"],fingerprint(json.loads(p["plan"]))] for p in payloads]})
+                               "payloads":[[p["id"],fingerprint(json.loads(p["plan"]))] for p in payloads],
+                               "submissions":[list(r) for r in db.execute("SELECT actor,id,binding FROM stage_requests WHERE candidate_id=? ORDER BY actor,id",(row["id"],))]})
             for payload in payloads:
                 relative="staging/"+payload["id"]
                 manifest=_stage_entries(json.loads(payload["plan"]))
@@ -382,6 +383,8 @@ def _remove_file(library: Library, operation: str, row, qparts: tuple[str,...]) 
 
 def _revoke(db,actor: str,collection: str,request_id: str) -> None:
     db.execute("INSERT OR IGNORE INTO revoked_requests VALUES (?,?,?)",(actor,collection,request_id))
+    db.execute("UPDATE capture_requests SET note=NULL,rationale=NULL,confidence='unassessed' WHERE actor=? AND collection=? AND core_id=?",
+               (actor,collection,request_id))
 
 
 def _purge_registry(library: Library, operation, plan: dict) -> None:
@@ -395,6 +398,10 @@ def _purge_registry(library: Library, operation, plan: dict) -> None:
         for group in plan["groups"]:
             args=(group["actor"],collection,group["id"])
             _revoke(db,*args)
+            db.execute("""UPDATE capture_requests SET note=NULL,rationale=NULL,confidence='unassessed' WHERE EXISTS
+                (SELECT 1 FROM stage_requests r JOIN stage_candidates c ON c.id=r.candidate_id
+                 WHERE (r.actor,r.collection,r.id)=(capture_requests.actor,capture_requests.collection,capture_requests.core_id)
+                 AND c.promotion_actor=? AND c.collection=? AND c.promotion_id=?)""",args)
             db.execute("""UPDATE stage_candidates SET promotion_id=NULL,promotion_actor=NULL,state='discarded',
                 retrieval='none',revision=revision+1,updated_at=? WHERE promotion_actor=? AND collection=? AND promotion_id=?""",
                        (_now(),*args))
@@ -413,6 +420,9 @@ def _purge_registry(library: Library, operation, plan: dict) -> None:
             db.execute("""UPDATE stage_candidates SET state='discarded',retrieval='none',
                 input_payload=NULL,prepared_payload=NULL,baseline=NULL,updated_at=? WHERE id=?""",(_now(),cid))
             db.execute("DELETE FROM stage_payloads WHERE candidate_id=?",(cid,))
+            db.execute("""UPDATE capture_requests SET note=NULL,rationale=NULL,confidence='unassessed' WHERE EXISTS
+                (SELECT 1 FROM stage_requests r WHERE (r.actor,r.collection,r.id)=(capture_requests.actor,capture_requests.collection,capture_requests.core_id)
+                 AND r.candidate_id=?)""",(cid,))
         clear_projection(db,source)
         db.execute("DELETE FROM tweet_match_index WHERE source_id=?",(source,))
         db.execute("DELETE FROM aliases WHERE source_id=?",(source,))

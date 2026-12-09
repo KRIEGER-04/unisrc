@@ -1,4 +1,4 @@
-"""Thin offline command adapter for the first shared-core slice."""
+"""Thin command adapter for offline or service-owned shared-core execution."""
 from __future__ import annotations
 
 import argparse
@@ -13,7 +13,7 @@ from uuid import uuid4
 from .acquisition.batch import discover, file_request
 from .acquisition.dispatch import UnsupportedProfile, produce, url_profile
 from .core.intake import acquire
-from .core.commands import CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand
+from .core.commands import CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand, WriterActive
 from .core.staging import Staging
 from .core.deletion import plan_delete, delete, withdraw, withdrawn
 from .core.installation import default_state, initialize, open_installation
@@ -46,6 +46,16 @@ def parser() -> argparse.ArgumentParser:
     commands = p.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init")
     init.add_argument("--library", type=Path)
+    serve = commands.add_parser("serve",help="run the authenticated local service")
+    serve.add_argument("--port",type=int,default=8765)
+    auth = commands.add_parser("auth",help="manage local service credentials")
+    auth_actions = auth.add_subparsers(dest="auth_action",required=True)
+    issue = auth_actions.add_parser("create")
+    issue.add_argument("--role",choices=("owner","capture"),required=True)
+    issue.add_argument("--label",required=True)
+    auth_actions.add_parser("list")
+    revoke = auth_actions.add_parser("revoke")
+    revoke.add_argument("credential_id")
     save = commands.add_parser("save", aliases=["stage"], help="save or privately stage URLs, local files or selected directories")
     save.add_argument("inputs", nargs="+")
     profile = save.add_mutually_exclusive_group()
@@ -330,9 +340,92 @@ def review_command(library: Library, args: argparse.Namespace) -> int:
     return 0
 
 
+def execute(library: Library, args: argparse.Namespace) -> int:
+    installation, db = library.installation,library.db
+    if args.command == "auth":
+        from .server.auth import Credentials
+        credentials=Credentials(db)
+        if args.auth_action=="create":
+            emit(credentials.create(args.role,args.label))
+        elif args.auth_action=="list":
+            emit(credentials.list())
+        elif args.auth_action=="revoke":
+            emit(credentials.revoke(args.credential_id))
+        return 0
+    # Planning must not execute existing recovery or modify the registry.
+    if args.command == "delete":
+        if args.plan:
+            result=plan_delete(library,LOCAL_OWNER,args.source_id)
+            emit(result)
+            return int(not result["can_delete"])
+        emit(delete(library,LOCAL_OWNER,args.source_id,args.confirm))
+        return 0
+    if args.command == "withdraw":
+        emit(withdraw(library,LOCAL_OWNER,args.source_id,args.version))
+        return 0
+    if args.command == "status":
+        from .core.status import status
+        emit(status(library,LOCAL_OWNER))
+        return 0
+    library.recover()
+    if args.command in {"save","stage"}:
+        return save_inputs(library, args)
+    elif args.command == "review":
+        return review_command(library,args)
+    elif args.command == "export":
+        result,update=prepare_export(library,LOCAL_OWNER,ExportOptions(
+            selection(args),args.timeline,args.query,args.tokens,args.raw,args.no_citations,args.new_since,args.checkpoint))
+        sys.stdout.write(result.markdown)
+        sys.stdout.flush()
+        if update is not None:
+            commit_checkpoint(library,LOCAL_OWNER,update)
+        print(json.dumps({k:v for k,v in asdict(result).items() if k!="markdown"}),file=sys.stderr)
+    elif args.action == "list":
+        emit(library.list(LOCAL_OWNER))
+    elif args.action == "withdrawn":
+        emit(withdrawn(library,LOCAL_OWNER))
+    elif args.action == "search":
+        emit(Catalog(library).search(LOCAL_OWNER,selection(args),query=args.query,limit=args.limit,offset=args.offset))
+    elif args.action == "authors":
+        emit(Catalog(library).authors(LOCAL_OWNER))
+    elif args.action == "tags":
+        emit(Catalog(library).tags(LOCAL_OWNER))
+    elif args.action == "reconcile":
+        result=Catalog(library).rebuild(LOCAL_OWNER)
+        emit(result)
+        return 1 if result["issues"] else 0
+    elif args.action == "tag-vocabulary":
+        catalog=Catalog(library)
+        if args.add or args.remove:
+            emit({"tags":catalog.configure_vocabulary(LOCAL_OWNER,tuple(parse_cli_tags(args.add or args.remove)),remove=bool(args.remove))})
+        else:
+            emit({"tags":catalog.vocabulary(LOCAL_OWNER)})
+    elif args.action == "metadata":
+        edit=MetadataEdit(args.source_id,args.version,args.request_id or uuid4().hex,title=args.title,
+            authors=() if args.clear_authors else tuple(args.author) if args.author is not None else None,
+            tags=() if args.clear_tags else tuple(parse_cli_tags(args.tag)) if args.tag is not None else None,
+            published_at=args.published_at,clear_date=args.clear_date)
+        emit(asdict(correct_metadata(library,LOCAL_OWNER,edit)))
+    elif args.action == "show":
+        sys.stdout.buffer.write(library.read_markdown(LOCAL_OWNER, args.source_id, version_id=args.version))
+    elif args.action == "versions":
+        emit(library.versions(LOCAL_OWNER, args.source_id))
+    elif args.action == "alias":
+        library.add_alias(LOCAL_OWNER, args.source_id,
+                          SourceIdentity(args.namespace, args.external_id), args.evidence)
+        emit({"source_id": args.source_id, "namespace": args.namespace,
+              "external_id": args.external_id, "status": "registered"})
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = parser().parse_args(argv)
     try:
+        if args.command == "serve":
+            from .server.runtime import serve
+            serve(args.installation,args.port)
+            return 0
         if args.command == "inspect":
             packet = produce(file_request(args.input.expanduser().absolute(), args.profile, (), False,
                                           preserve_layout=args.preserve_layout, page_markers=args.page_markers,
@@ -350,90 +443,12 @@ def main(argv: list[str] | None = None) -> int:
             emit({"installation_id": installation.id, "state": str(installation.state),
                   "library": str(installation.library)})
             return 0
-        with open_installation(args.installation) as (installation, db):
-            library = Library(installation, db)
-            # Planning must not execute existing recovery or modify the registry.
-            if args.command == "delete":
-                if args.plan:
-                    result=plan_delete(library,LOCAL_OWNER,args.source_id)
-                    emit(result)
-                    return int(not result["can_delete"])
-                emit(delete(library,LOCAL_OWNER,args.source_id,args.confirm))
-                return 0
-            if args.command == "withdraw":
-                emit(withdraw(library,LOCAL_OWNER,args.source_id,args.version))
-                return 0
-            if args.command == "status":
-                pending = db.execute("SELECT count(*) FROM save_intents").fetchone()[0]
-                deletions = db.execute("SELECT count(*) FROM deletion_operations WHERE status='pending'").fetchone()[0]
-                cleanup = db.execute("SELECT count(*) FROM requests WHERE status IN ('saved','duplicate') AND operation_id IS NOT NULL").fetchone()[0]
-                groups = db.execute("SELECT count(*) FROM acquisition_groups WHERE completed_at IS NULL").fetchone()[0]
-                uncertain_vision = db.execute(
-                    """SELECT count(*) FROM acquisition_requests a WHERE a.vision_attempted=1
-                       AND NOT EXISTS (SELECT 1 FROM acquisition_groups g
-                       WHERE (g.actor,g.collection,g.id)=(a.actor,a.collection,a.id))"""
-                ).fetchone()[0]
-                emit({"installation_id": installation.id, "library": str(installation.library),
-                      "sources": db.execute("SELECT count(*) FROM sources WHERE visibility='active'").fetchone()[0],
-                      "withdrawn_sources": db.execute("SELECT count(*) FROM sources WHERE visibility='withdrawn'").fetchone()[0],
-                      "pending_deletions": deletions,
-                      "versions": db.execute("SELECT count(*) FROM versions").fetchone()[0],
-                      "pending_saves": pending, "pending_save_cleanup": cleanup, "pending_acquisition_groups": groups,
-                      "uncertain_vision_attempts": uncertain_vision,
-                      "staging": Staging(library).capacity(LOCAL_OWNER),
-                      "pending_stage_payload_cleanup": db.execute("SELECT count(*) FROM stage_payloads WHERE status IN ('writing','cleanup')").fetchone()[0],
-                      "pending_reviews": db.execute("SELECT count(*) FROM review_requests WHERE status='pending'").fetchone()[0],
-                      "recovery_required": pending + cleanup + groups + deletions > 0 or bool(db.execute("SELECT 1 FROM review_requests WHERE status='pending' LIMIT 1").fetchone()) or bool(db.execute("SELECT 1 FROM stage_payloads WHERE status IN ('writing','cleanup') LIMIT 1").fetchone())})
-                return 0
-            library.recover()
-            if args.command in {"save","stage"}:
-                return save_inputs(library, args)
-            elif args.command == "review":
-                return review_command(library,args)
-            elif args.command == "export":
-                result,update=prepare_export(library,LOCAL_OWNER,ExportOptions(
-                    selection(args),args.timeline,args.query,args.tokens,args.raw,args.no_citations,args.new_since,args.checkpoint))
-                sys.stdout.write(result.markdown)
-                sys.stdout.flush()
-                if update is not None:
-                    commit_checkpoint(library,LOCAL_OWNER,update)
-                print(json.dumps({k:v for k,v in asdict(result).items() if k!="markdown"}),file=sys.stderr)
-            elif args.action == "list":
-                emit(library.list(LOCAL_OWNER))
-            elif args.action == "withdrawn":
-                emit(withdrawn(library,LOCAL_OWNER))
-            elif args.action == "search":
-                emit(Catalog(library).search(LOCAL_OWNER,selection(args),query=args.query,limit=args.limit,offset=args.offset))
-            elif args.action == "authors":
-                emit(Catalog(library).authors(LOCAL_OWNER))
-            elif args.action == "tags":
-                emit(Catalog(library).tags(LOCAL_OWNER))
-            elif args.action == "reconcile":
-                result=Catalog(library).rebuild(LOCAL_OWNER)
-                emit(result)
-                return 1 if result["issues"] else 0
-            elif args.action == "tag-vocabulary":
-                catalog=Catalog(library)
-                if args.add or args.remove:
-                    emit({"tags":catalog.configure_vocabulary(LOCAL_OWNER,tuple(parse_cli_tags(args.add or args.remove)),remove=bool(args.remove))})
-                else:
-                    emit({"tags":catalog.vocabulary(LOCAL_OWNER)})
-            elif args.action == "metadata":
-                edit=MetadataEdit(args.source_id,args.version,args.request_id or uuid4().hex,title=args.title,
-                    authors=() if args.clear_authors else tuple(args.author) if args.author is not None else None,
-                    tags=() if args.clear_tags else tuple(parse_cli_tags(args.tag)) if args.tag is not None else None,
-                    published_at=args.published_at,clear_date=args.clear_date)
-                emit(asdict(correct_metadata(library,LOCAL_OWNER,edit)))
-            elif args.action == "show":
-                sys.stdout.buffer.write(library.read_markdown(LOCAL_OWNER, args.source_id, version_id=args.version))
-            elif args.action == "versions":
-                emit(library.versions(LOCAL_OWNER, args.source_id))
-            elif args.action == "alias":
-                library.add_alias(LOCAL_OWNER, args.source_id,
-                                  SourceIdentity(args.namespace, args.external_id), args.evidence)
-                emit({"source_id": args.source_id, "namespace": args.namespace,
-                      "external_id": args.external_id, "status": "registered"})
-        return 0
+        try:
+            with open_installation(args.installation) as (installation, db):
+                return execute(Library(installation,db),args)
+        except WriterActive:
+            from .server.local import route_cli
+            return route_cli(args.installation,argv)
     except (CoreError, ValueError, OSError, sqlite3.Error) as exc:
         print(f"docsrc: {exc}", file=sys.stderr)
         return 1

@@ -198,7 +198,8 @@ class Library:
         return self._receipt(actor, collection, request_id)
 
     def reuse_acquisition(self, actor: Actor, collection: str, request_id: str,
-                          binding: str, version_id: str, identity: SourceIdentity) -> Receipt:
+                          binding: str, version_id: str, identity: SourceIdentity,
+                          *, observation_assets: tuple[Artifact,...]=()) -> Receipt:
         """Record a new request for an already verified cached acquisition."""
         actor.require(collection, save=True)
         self.require_promotion_fence(collection, actor_id=actor.id, request_id=request_id)
@@ -221,15 +222,39 @@ class Library:
         if not owner or owner["collection"] != collection or owner["visibility"] != "active":
             raise CoreError("cached version outside collection")
         self._verify_version(version_id)
-        with self.db:
-            self.db.execute(
-                "INSERT INTO requests VALUES (?, ?, ?, ?, 'duplicate', ?, NULL)",
-                (*args, binding, version_id),
-            )
-            self._observe(*args, version_id, {
-                "producer": "acquisition-cache", "observed_at": datetime.now(timezone.utc).isoformat(),
-                "detail": "cached acquisition identity and processor configuration",
-            }, asdict(identity))
+        provenance={"producer":"acquisition-cache","observed_at":datetime.now(timezone.utc).isoformat(),
+                    "detail":"cached acquisition identity and processor configuration"}
+        if observation_assets:
+            if (len(observation_assets)>64 or any(a.role==MARKDOWN_ROLE or len(a.data)>MAX_ARTIFACT_BYTES
+                    for a in observation_assets) or sum(len(a.data) for a in observation_assets)>MAX_PACKET_BYTES
+                    or len({(a.role,a.name) for a in observation_assets})!=len(observation_assets)):
+                raise ValueError("invalid cached observation artifacts")
+            op=uuid4().hex
+            work=self.installation.work/op
+            work.mkdir(mode=0o700)
+            fsync_dir(work.parent)
+            manifest=[]
+            for index,asset in enumerate(observation_assets):
+                path,reused=self._asset(collection,asset)
+                manifest.append({"role":asset.role,"name":asset.name,"media_type":asset.media_type,
+                                 "path":path,"sha256":asset.digest,"size":len(asset.data)})
+                if not reused:
+                    write_new(work/str(index),asset.data)
+            plan={"actor":actor.id,"collection":collection,"request_id":request_id,
+                  "version_id":version_id,"previous":None,"duplicate":True,
+                  "observed_identity":asdict(identity),"provenance":provenance,
+                  "manifest":[],"observation_manifest":manifest}
+            # Use the same durable intent as a duplicate with new evidence.
+            with self.db:
+                self.db.execute("INSERT INTO requests VALUES (?, ?, ?, ?, 'pending', NULL, ?)",
+                                (*args,binding,op))
+                self.db.execute("INSERT INTO save_intents VALUES (?, ?)",(op,_json(plan)))
+            self._finish(op,plan)
+        else:
+            with self.db:
+                self.db.execute("INSERT INTO requests VALUES (?, ?, ?, ?, 'duplicate', ?, NULL)",
+                                (*args,binding,version_id))
+                self._observe(*args,version_id,provenance,asdict(identity))
         return self._receipt(actor, collection, request_id)
 
     def read_observation_artifact(self, actor: Actor, collection: str, request_id: str,

@@ -96,7 +96,8 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
         if cached:
             return library.reuse_acquisition(actor, command.collection, command.request_id, binding,
                                              cached["version_id"], SourceIdentity(cached["observed_namespace"],
-                                                                                cached["observed_external_id"]))
+                                                                                cached["observed_external_id"]),
+                                             observation_assets=request.observation_assets)
     if request.vision_model is not None:
         with db:
             db.execute("UPDATE acquisition_requests SET vision_attempted=1 WHERE actor=? AND collection=? AND id=?", args)
