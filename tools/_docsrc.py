@@ -27,6 +27,17 @@ import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse, unquote
 
+from docsrc.core.metadata import (
+    normalize_user_tag, tags_from_meta_value, parse_cli_tags, normalize_path_tag_component,
+    build_path_tag_trie, tags_from_relpath as shared_tags_from_relpath,
+    explicit_import_roots, source_relpath_for_import, effective_source_tags as shared_effective_source_tags,
+)
+from docsrc.export.corpus import (
+    strip_markdown_frontmatter, QUOTE_PREFIX, CALLOUT, FENCE, MEDIA_EXT, dequote, is_tweet_media,
+    clean_tweet_body, SX_KINDS, SX_LABELS, sx_key, sx_line, sx_date, sx_meta_authors,
+    sx_tokens, sx_terms, sx_passages, sx_rank, sx_render_entry, assemble_export,
+)
+
 from docsrc.acquisition.media_native import (
     AUDIO_EXTS, VIDEO_EXTS, AUDIO_COMMAND_EXTS, NoCaptionTrack, choose_caption, transcribe_file,
     youtube_metadata as shared_youtube_metadata, download_caption as shared_download_caption,
@@ -4460,66 +4471,6 @@ def parse_frontmatter_rich(path: Path) -> tuple[dict, str]:
     return meta, body
 
 
-def normalize_user_tag(value: str) -> str:
-    """Canonical Obsidian tag form used by ingestion and the SQLite mirror."""
-    tag = unicodedata.normalize("NFKC", str(value)).strip().lstrip("#").strip()
-    tag = tag.lower()
-    # Preserve explicit nested-tag structure; only remove accidental empty
-    # path segments and surrounding slash whitespace.
-    parts = [part.strip() for part in tag.split("/") if part.strip()]
-    return "/".join(parts)
-
-
-def tags_from_meta_value(value) -> list[str]:
-    """Parse common Obsidian/YAML tag representations."""
-    if value is None:
-        return []
-    if isinstance(value, list):
-        items = value
-    else:
-        raw = str(value).strip()
-        if not raw:
-            return []
-        if raw.startswith("[") and raw.endswith("]"):
-            try:
-                decoded = json.loads(raw)
-                items = decoded if isinstance(decoded, list) else [decoded]
-            except Exception:
-                items = [x.strip() for x in raw[1:-1].split(",")]
-        elif "," in raw:
-            items = [x.strip() for x in raw.split(",")]
-        else:
-            items = [raw]
-
-    out = []
-    seen = set()
-    for item in items:
-        tag = normalize_user_tag(item)
-        if tag and tag not in seen:
-            seen.add(tag)
-            out.append(tag)
-    return out
-
-
-def parse_cli_tags(values: list[str] | None) -> list[str]:
-    out = []
-    seen = set()
-    for value in values or []:
-        for raw in str(value).split(","):
-            tag = normalize_user_tag(raw)
-            if tag and tag not in seen:
-                seen.add(tag)
-                out.append(tag)
-    return out
-
-
-def normalize_path_tag_component(value: str) -> str:
-    value = unicodedata.normalize("NFKC", value).strip().lower()
-    value = re.sub(r"[\s_]+", "-", value)
-    value = re.sub(r"[^0-9a-záéíóöőúüűàèìòùâêîôûäëïöüçñß-]+", "-", value)
-    return re.sub(r"-{2,}", "-", value).strip("-")
-
-
 _PATH_TAG_TRIE: dict = {}
 _PATH_TAG_MAX_DEPTH = 1
 
@@ -4546,20 +4497,7 @@ def set_active_path_tag_vocabulary(db: sqlite3.Connection) -> int:
         """
     ).fetchall()
 
-    count = 0
-    for row in rows:
-        canonical = normalize_user_tag(row["tag"])
-        raw_parts = canonical.split("/")
-        parts = [normalize_path_tag_component(p) for p in raw_parts]
-        if len(parts) < 2 or any(not p for p in parts):
-            continue
-
-        node = trie
-        for part in parts:
-            node = node.setdefault(part, {})
-        node["__tag__"] = canonical
-        max_depth = max(max_depth, len(parts))
-        count += 1
+    trie, max_depth, count = build_path_tag_trie(row["tag"] for row in rows)
 
     _PATH_TAG_TRIE = trie
     _PATH_TAG_MAX_DEPTH = max_depth
@@ -4567,145 +4505,11 @@ def set_active_path_tag_vocabulary(db: sqlite3.Connection) -> int:
 
 
 def tags_from_relpath(relpath: Path | None) -> list[str]:
-    """
-    Adaptively segment a source directory path into tags.
-
-    Matching is greedy longest-match, left-to-right. Existing nested tags are
-    recognized through a trie, so lookup is O(depth * max_nested_tag_depth)
-    rather than O(depth * number_of_tags).
-
-    Examples:
-      no active nested tags:
-        History/Hungary/WW1/file.pdf
-          -> ["history", "hungary", "ww1"]
-
-      active tag `history/ww1`:
-        History/WW1/file.pdf
-          -> ["history/ww1"]
-
-      active tag `x/y`:
-        Z/X/Y/file.pdf
-          -> ["z", "x/y"]
-    """
-    if relpath is None:
-        return []
-
-    parts = []
-    for part in Path(relpath).parent.parts:
-        if part in {"", ".", ".."}:
-            continue
-        cleaned = normalize_path_tag_component(part)
-        if cleaned:
-            parts.append(cleaned)
-
-    out = []
-    seen = set()
-    i = 0
-    while i < len(parts):
-        node = _PATH_TAG_TRIE
-        best_tag = None
-        best_end = i
-
-        limit = min(len(parts), i + _PATH_TAG_MAX_DEPTH)
-        j = i
-        while j < limit:
-            node = node.get(parts[j])
-            if node is None:
-                break
-            if "__tag__" in node:
-                best_tag = node["__tag__"]
-                best_end = j + 1
-            j += 1
-
-        if best_tag is not None:
-            tag = best_tag
-            i = best_end
-        else:
-            tag = parts[i]
-            i += 1
-
-        if tag not in seen:
-            seen.add(tag)
-            out.append(tag)
-
-    return out
-
-
-def explicit_import_roots(
-    source_args: list[str],
-    *,
-    primary_roots: list[Path] | None = None,
-) -> list[Path]:
-    """
-    Return path-tag derivation roots in semantic precedence order.
-
-    Canonical/configured raw roots come first so a directly supplied file such
-    as `<raw-root>/History/file.pdf` still derives `history`. Explicit external
-    directory arguments are fallback boundaries for ad-hoc directory imports.
-    """
-    roots = []
-    seen = set()
-
-    for root in primary_roots or []:
-        p = Path(root).expanduser().resolve()
-        if p not in seen:
-            seen.add(p)
-            roots.append(p)
-
-    external_dirs = []
-    for raw in source_args:
-        p = Path(raw).expanduser()
-        if p.exists() and p.is_dir():
-            rp = p.resolve()
-            if rp not in seen:
-                external_dirs.append(rp)
-
-    # Among external directory boundaries, the most specific matching directory
-    # wins. Semantic raw roots above always retain precedence.
-    for p in sorted(set(external_dirs), key=lambda x: len(x.parts), reverse=True):
-        seen.add(p)
-        roots.append(p)
-    return roots
-
-
-def source_relpath_for_import(src: Path, roots: list[Path]) -> Path | None:
-    resolved = src.expanduser().resolve()
-    for root in roots:
-        try:
-            return resolved.relative_to(root)
-        except ValueError:
-            continue
-    return None
+    return shared_tags_from_relpath(relpath, _PATH_TAG_TRIE, _PATH_TAG_MAX_DEPTH, known_only=False)
 
 
 def effective_source_tags(explicit_tags, *, relpath, tags_from_path):
-    """
-    Merge explicit and path-derived tags without redundant path ancestors.
-
-    Obsidian treats a nested tag such as `x/y` as already belonging under `x`.
-    Therefore, when the same import explicitly supplies `x/y`, a path-derived
-    standalone `x` is redundant and is omitted.
-
-    This only affects tags proposed by the CURRENT import. Existing note tags
-    remain append-only and are never removed here.
-    """
-    explicit = list(explicit_tags)
-    result = [(tag, "explicit") for tag in explicit]
-
-    if tags_from_path:
-        for tag in tags_from_relpath(relpath):
-            prefix = tag.rstrip("/") + "/"
-            if any(explicit_tag.startswith(prefix) for explicit_tag in explicit):
-                continue
-            result.append((tag, "path"))
-
-    out = []
-    seen = set()
-    for tag, origin in result:
-        if tag not in seen:
-            seen.add(tag)
-            out.append((tag, origin))
-    return out
+    return shared_effective_source_tags(explicit_tags, relpath=relpath, tags_from_path=tags_from_path, derive=tags_from_relpath)
 
 
 def merge_preserved_note_fields(path: Path, fields: list[tuple]) -> list[tuple]:
@@ -6293,16 +6097,6 @@ def obsidian_embed_path_safe(rel_no_ext: str) -> bool:
         "|" in rel_no_ext
         or any(ord(ch) < 32 for ch in rel_no_ext)
     )
-
-
-def strip_markdown_frontmatter(text: str) -> str:
-    """Return Markdown body text without leading YAML frontmatter."""
-    if not text.startswith("---\n"):
-        return text
-    end = text.find("\n---", 4)
-    if end < 0:
-        return text
-    return text[end + 4:].lstrip("\r\n")
 
 
 def render_tweet_index_item(
@@ -10429,112 +10223,6 @@ def remove_tweet_command(argv,root,d,db):
 
 # Strip only known ingestion scaffolding. Do not infer tweet text from the
 # first blockquote: that would lose nested quotes, threads and user edits.
-QUOTE_PREFIX = re.compile(r"^ {0,3}>[ \t]?")
-CALLOUT = re.compile(r"^\[!([\w-]+)\][+-]?\s*(.*)$")
-FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-MEDIA_EXT = re.compile(r"\.(?:png|jpe?g|gif|webp|avif|heic|heif|bmp|svg|tiff?|mp4|mov|webm|m4v|mp3|m4a|wav|ogg|opus)$", re.I)
-
-
-def dequote(line: str, limit: int | None = None) -> tuple[int, str]:
-    depth = 0
-    while limit is None or depth < limit:
-        match = QUOTE_PREFIX.match(line)
-        if not match:
-            break
-        depth += 1
-        line = line[match.end():]
-    return depth, line
-
-
-def is_tweet_media(line: str) -> bool:
-    # Standalone media embeds emitted by the plugin, including older files
-    # without extensions. Preserve ordinary text hyperlinks and note embeds.
-    match = re.fullmatch(r"!\[\[([^\]\n]+)\]\]", line)
-    if match:
-        path = match[1].split("|", 1)[0].strip()
-        return (path.startswith(("reference/tweets/assets/", "reference/tweets/raw/"))
-                or bool(MEDIA_EXT.search(path)))
-    return bool(re.fullmatch(r"!\[Embedded Media(?:\|\d+)?\]\([^\n]+\)", line, re.I))
-
-
-def clean_tweet_body(body: str) -> str:
-    parts: list[list[str]] = [[]]
-    skip_depth: int | None = None
-    fence: tuple[str, int, int] | None = None
-    at_start = True
-    for raw in body.splitlines():
-        out = parts[-1]
-        if fence is not None:
-            char, width, outer_depth = fence
-            _, line = dequote(raw, outer_depth)
-            out.append(line)
-            if re.fullmatch(r" {0,3}" + re.escape(char) + r"{" + str(width) + r",}[ \t]*", line):
-                fence = None
-            continue
-        depth, line = dequote(raw)
-        stripped = line.strip()
-        callout = CALLOUT.fullmatch(stripped) if depth else None
-        if skip_depth is not None:
-            if depth >= skip_depth and not (callout and depth == skip_depth):
-                continue
-            skip_depth = None
-        if callout:
-            kind, label = callout[1].lower(), callout[2].strip()
-            if ((kind == "info" and label.casefold() in ("attached media", "source screenshot"))
-                    or (kind == "warning" and label.casefold() == "media archive incomplete")):
-                skip_depth = depth
-                if out and out[-1].strip():
-                    out.append("")
-                continue
-            # Keep meaningful attribution and warnings, but not Obsidian syntax.
-            if out and out[-1].strip():
-                out.append("")
-            out.append(f"**{label or kind.title()}**")
-            at_start = False
-            continue
-        if depth == 0:
-            if stripped == "## Live tweet capture":
-                parts.append([])
-                at_start = True
-                continue
-            if stripped == "## Additional archived media":
-                continue
-            if at_start and line.startswith("# Tweet by "):
-                at_start = False
-                continue
-            if re.fullmatch(r"\[View (?:original|source)\]\(https?://(?:[\w-]+\.)?(?:x|twitter)\.com/[^\s]+\)", stripped, re.I):
-                continue
-            if stripped.startswith("💬 ") and " | 🔁 " in stripped and " | ❤️ " in stripped:
-                continue  # generated engagement metrics footer
-        if is_tweet_media(stripped):
-            continue
-        if depth >= 2 and stripped.startswith("**Media:** "):
-            continue  # generated description inside screenshot quoted tweet
-        if re.fullmatch(r"\*\*Source:\*\* \[\[reference/tweets/raw/[^\n]+\]\]", stripped):
-            continue
-        opening = FENCE.fullmatch(line)
-        if opening:
-            marks = opening[1]
-            fence = (marks[0], len(marks), depth)
-        if not stripped and (not out or not out[-1].strip()):
-            continue  # avoid leftover blank lines from removed blocks
-        out.append(line)
-        if stripped:
-            at_start = False
-
-    # A screenshot note may also contain a materialized live capture. Suppress
-    # only identical cleaned text; retain differing captures with attribution.
-    cleaned = []
-    seen = set()
-    for part in parts:
-        text = "\n".join(part).strip()
-        if not text or text in seen:
-            continue
-        seen.add(text)
-        cleaned.append(text)
-    return "\n\n**Live tweet capture**\n\n".join(cleaned) or "*(No textual content.)*"
-
-
 # ---------------------------------------------------------------------------
 # Read-only corpus exports and integrity diagnostics.
 # These entry points deliberately bypass ensure_layout(), db_open(), sync,
@@ -10542,22 +10230,11 @@ def clean_tweet_body(body: str) -> str:
 # checkpoint writes state, in its own directory, never canonical notes.
 # ---------------------------------------------------------------------------
 
-SX_KINDS = ('tweet', 'website', 'document', 'book', 'clipping', 'image', 'transcript')
-SX_LABELS = {'tweet':'Tweets', 'website':'Websites', 'document':'Documents',
-             'book':'Books', 'clipping':'Clippings', 'image':'Images', 'transcript':'Transcripts'}
 SX_DIRECT = {'document':'documents', 'book':'books', 'clipping':'clippings', 'image':'images'}
 SX_TREES = {'tweet':['tweets/posts'], 'website':['websites'],
             'transcript':['transcripts/'+k for k in ('youtube','audio','video','subtitles','spotify')]}
 SX_RAW = {'book':'books/raw','document':'documents/raw','tweet':'tweets/raw',
           'clipping':'clippings/raw','image':'images/raw','transcript':'transcripts/raw'}
-
-
-def sx_key(value):
-    return str(value or '').strip().lstrip('@').casefold()
-
-
-def sx_line(value):
-    return ' '.join(str(value or '').split())
 
 
 def sx_root(value):
@@ -10643,38 +10320,6 @@ def sx_read(root, rel):
         raise ValueError(f'Unclosed frontmatter: {rel}')
     meta,body=parse_frontmatter_rich(TextSnapshot())
     return meta,body,hashlib.sha256(data).hexdigest(),after
-
-
-def sx_date(value):
-    """Sortable source dates, no invented publication dates or timezone."""
-    value=sx_line(value)
-    if not value or value=='9999' or value.startswith('9999-'):
-        return ''
-    m=re.match(r'^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2})(?::(\d{2}))?)?',value)
-    if m:
-        try:
-            dt.date.fromisoformat(m[1])
-            if m[2]: dt.time.fromisoformat(m[2]+':'+(m[3] or '00'))
-            return m[1]+('T'+m[2]+':'+(m[3] or '00') if m[2] else '')
-        except ValueError: return ''
-    for fmt in ('%b %d, %Y','%B %d, %Y','%d %B %Y','%d %b %Y'):
-        try: return dt.datetime.strptime(value,fmt).date().isoformat()
-        except ValueError: pass
-    return ''
-
-
-def sx_meta_authors(meta):
-    # Explicit keys/names/author-note links, never fuzzy author matching.
-    result=set()
-    for field in ('author_key','author_screen_name','author','authors','author_entity'):
-        value=meta.get(field)
-        for item in (value if isinstance(value,list) else [value]):
-            if not item: continue
-            s=str(item).strip()
-            if s.startswith('[[') and s.endswith(']]'):
-                s=s[2:-2].split('|',1)[0].rsplit('/',1)[-1]
-            result.add(sx_key(s))
-    return result
 
 
 def sx_collect(root,db,args):
@@ -10765,84 +10410,6 @@ def sx_load_checkpoint(path,selector):
     return data['notes']
 
 
-def sx_tokens(text):
-    # Conservative heuristic (NOT a model tokenizer). UTF-8 accounts for
-    # non-ASCII scripts, punctuation/words for compact prose and markup.
-    return max((len(text.encode('utf-8'))+2)//3,
-               len(re.findall(r'\w+|[^\w\s]',text,flags=re.UNICODE)))
-
-
-def sx_terms(text):
-    from collections import Counter
-    return Counter(re.findall(r'[^\W_]+',unicodedata.normalize('NFKC',text).casefold()))
-
-
-def sx_passages(text, size=3200):
-    """Nonoverlapping complete paragraphs where possible, bounded long ones."""
-    current=''
-    for paragraph in re.split(r'\n\s*\n',text):
-        if not paragraph.strip(): continue
-        if len(paragraph)>size:
-            if current: yield current; current=''
-            remaining=paragraph
-            while len(remaining)>size:
-                cut=remaining.rfind(' ',size//2,size+1)
-                if cut<0: cut=size
-                yield remaining[:cut].strip(); remaining=remaining[cut:].lstrip()
-            current=remaining
-        elif current and len(current)+2+len(paragraph)>size:
-            yield current; current=paragraph
-        else:
-            current=(current+'\n\n'+paragraph).strip()
-    if current: yield current
-
-
-def sx_rank(rows,query,budget=None):
-    """Local BM25 lexical passage ranking. No QMD/LLM invocation or embeddings."""
-    import math
-    from collections import Counter
-    terms=set(sx_terms(query))
-    if not terms: raise ValueError('Query must contain searchable terms')
-    passages=[]; df=Counter(); total=0; n=0
-    # Keep long-source excerpts small enough for tighter budgets.
-    size=min(3200,max(240,(budget-120)*2)) if budget else 3200
-    for e in rows:
-        title=sx_terms(e['title'])
-        for i,body in enumerate(sx_passages(e['body'],size),1):
-            n+=1
-            counts=sx_terms(body); length=sum(counts.values())
-            hits={t:counts[t] for t in terms if counts[t]}
-            df.update(hits.keys()); total+=length
-            if hits or terms.intersection(title): passages.append((e,i,body,hits,length,title))
-    # Include nonmatching passages in corpus length/DF statistics.
-    average=total/max(n,1) or 1
-    ranked=[]
-    for e,i,body,hits,length,title in passages:
-        score=sum(math.log(1+(n-df[t]+.5)/(df[t]+.5)) *
-                  (f*2.2/(f+1.2*(.25+.75*length/average))) for t,f in hits.items())
-        score+=.4*sum(1 for t in terms if title[t])
-        ranked.append(dict(e,body=body,passage=i,score=score))
-    return sorted(ranked,key=lambda e:(-e['score'],e['path'],e['passage']))
-
-
-def sx_render_entry(e,args):
-    title=e['title'] or Path(e['path']).stem
-    if args.timeline or args.query:
-        heading=f"### {e['date'] or 'Unknown date'} — {e['kind'].title()}"
-        if e['kind']!='tweet': heading+=' — '+title
-    else: heading='### '+title
-    lines=[heading]
-    if e['kind']!='tweet' and e['display_date']!='Unknown date': lines.append('**Date:** '+e['display_date'])
-    if e['author'] and (not args.author or len(args.author)>1): lines.append('**Author:** '+e['author'])
-    if not args.no_citations:
-        if e['url']: lines.append('**Source:** '+e['url'])
-        # Retain the cleaned tweet format for author corpora. Local note
-        # citations are particularly useful for ranked passages/non-tweets.
-        if e['kind']!='tweet' or args.query or args.raw: lines.append('**Note:** '+e['path'])
-    if 'passage' in e: lines.append(f"**Excerpt:** passage {e['passage']} (not the complete note)")
-    return '\n\n'.join(lines)+'\n\n'+e['body'].strip()+'\n\n---\n\n'
-
-
 def sx_export(argv, *, timeline=False):
     from contextlib import closing
     prog = (CLI_NAME + (" timeline" if timeline else "") if CLI_NAME == "docexport"
@@ -10892,39 +10459,7 @@ def sx_export(argv, *, timeline=False):
         raise ValueError('Checkpoint already exists; advance it explicitly with --new-since NAME --checkpoint NAME')
     with closing(sx_db(root)) as db:
         rows=sx_collect(root,db,args)
-    current={e['path']:e['fingerprint'] for e in rows}
-    removed=sorted(set(previous)-set(current))
-    rows=[e for e in rows if previous.get(e['path'])!=e['fingerprint']]
-    if args.query: rows=sx_rank(rows,args.query,args.tokens)
-    elif args.timeline: rows.sort(key=lambda e:(e['date'] or '9999',e['path']))
-    else: rows.sort(key=lambda e:(SX_KINDS.index(e['kind']),e['date'] or '9999',e['path']))
-    title='# '+('Author corpus: '+', '.join(args.author) if args.author else 'Source corpus')
-    if args.timeline: title+=' — timeline'
-    if args.query: title+=' — relevant excerpts'
-    header=title+'\n\n'
-    if args.new_since: header+='Changes since checkpoint `'+args.new_since+'`.\n\n'
-    if removed:
-        header+='## Removed or no longer matching the selected scope\n\n'+'\n'.join('- '+p for p in removed)+'\n\n'
-    if args.tokens and sx_tokens(header)>args.tokens:
-        raise ValueError('Checkpoint removal list/header alone exceeds budget; increase --tokens')
-    parts=[header]; used=sx_tokens(header); delivered={}; omitted=0; group=None
-    for e in rows:
-        section=''
-        if not args.timeline and not args.query and group!=e['kind']: section='## '+SX_LABELS[e['kind']]+'\n\n'
-        block=section+sx_render_entry(e,args)
-        cost=sx_tokens(block)
-        if args.tokens and used+cost>args.tokens:
-            # Query mode already ranks bounded passages. For unranked
-            # exports, omit oversize notes rather than mark partial as sent.
-            omitted+=1; continue
-        parts.append(block); used+=cost; group=e['kind']; delivered[e['path']]=e['fingerprint']
-    if len(parts)==1 and not removed:
-        msg='No matching new/changed content.' if args.new_since else 'No matching content fits the selection.'
-        if args.tokens and used+sx_tokens(msg+'\n')>args.tokens: raise ValueError('No content fits the budget')
-        parts.append(msg+'\n')
-    result=''.join(parts).rstrip()+'\n'
-    # Summed per-block estimates may differ slightly from whole-output count.
-    if args.tokens and sx_tokens(result)>args.tokens: raise ValueError('Output exceeds estimated budget; increase --tokens')
+    result, current, delivered, omitted, removed, excerpts = assemble_export(rows, args, previous)
     sys.stdout.write(result); sys.stdout.flush()
     if checkpoint:
         # Keep previous versions for omitted/changed notes; never mark an
@@ -10933,7 +10468,7 @@ def sx_export(argv, *, timeline=False):
         state.update(delivered)
         atomic_write(checkpoint,json.dumps(dict(version=1,created_at=now_iso(),selector=selector,notes=state),ensure_ascii=False,indent=2)+'\n')
         print(f'Checkpoint: {checkpoint.relative_to(root)} ({len(state)} delivered notes)',file=sys.stderr)
-    print(f'Exported {len(delivered)} note(s)'+(f', {len(parts)-1} excerpts' if args.query else '')+f'; ~{sx_tokens(result):,} tokens (estimate); {omitted} omitted by budget; {len(removed)} removed/out of scope.',file=sys.stderr)
+    print(f'Exported {len(delivered)} note(s)'+(f', {excerpts} excerpts' if args.query else '')+f'; ~{sx_tokens(result):,} tokens (estimate); {omitted} omitted by budget; {len(removed)} removed/out of scope.',file=sys.stderr)
 
 
 # Diagnostics are observational: no sync, cleanup, schema creation, backup or

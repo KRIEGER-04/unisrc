@@ -21,7 +21,7 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
     multiple = profile in MULTI_PROFILES
     key = request_fingerprint(request, profile)
     binding = fingerprint({"input": key, "admission": command.admission.value,
-                           "reprocess": request.reprocess})
+                           "reprocess": request.reprocess, "relative_path": request.relative_path})
     args = (actor.id, command.collection, command.request_id)
     db = library.db
     prior = db.execute(
@@ -50,8 +50,8 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
         if not db.execute("SELECT 1 FROM collections WHERE id=?", (command.collection,)).fetchone():
             raise CoreError("unknown collection")
         with db:
-            db.execute("INSERT INTO acquisition_requests(actor,collection,id,binding,cache_key) VALUES (?, ?, ?, ?, ?)",
-                       (*args, binding, cache_key))
+            db.execute("INSERT INTO acquisition_requests(actor,collection,id,binding,cache_key,relative_path) VALUES (?, ?, ?, ?, ?, ?)",
+                       (*args, binding, cache_key, request.relative_path))
     # Exact local inputs and native tweet/video IDs are reused by default.
     # Ordinary mutable website URLs continue to retrieve on a new request.
     if multiple and cache_key is not None and not request.reprocess:

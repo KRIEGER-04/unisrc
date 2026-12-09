@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS versions (
     metadata TEXT NOT NULL,
     coverage TEXT NOT NULL,
     accepted_at TEXT NOT NULL,
+    kind TEXT NOT NULL,
     UNIQUE (source_id, fingerprint),
     UNIQUE (source_id, id)
 );
@@ -42,6 +43,49 @@ CREATE TABLE IF NOT EXISTS artifacts (
 );
 CREATE INDEX IF NOT EXISTS artifacts_by_path ON artifacts(path);
 CREATE UNIQUE INDEX IF NOT EXISTS markdown_paths ON artifacts(path) WHERE role='markdown';
+CREATE TABLE IF NOT EXISTS library_catalog (
+    source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+    version_id TEXT NOT NULL REFERENCES versions(id),
+    kind TEXT NOT NULL,
+    date_key TEXT NOT NULL,
+    date_start TEXT,
+    date_end TEXT,
+    year TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS library_authors (
+    source_id TEXT NOT NULL REFERENCES library_catalog(source_id) ON DELETE CASCADE,
+    author_key TEXT NOT NULL,
+    display TEXT NOT NULL,
+    PRIMARY KEY (source_id, author_key)
+);
+CREATE INDEX IF NOT EXISTS library_author_lookup ON library_authors(author_key,source_id);
+CREATE TABLE IF NOT EXISTS library_tags (
+    source_id TEXT NOT NULL REFERENCES library_catalog(source_id) ON DELETE CASCADE,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (source_id,tag)
+);
+CREATE INDEX IF NOT EXISTS library_tag_lookup ON library_tags(tag,source_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS library_keywords USING fts5(
+    title, authors, tags, body, tokenize='unicode61 remove_diacritics 0'
+);
+CREATE TRIGGER IF NOT EXISTS catalog_keywords_delete AFTER DELETE ON library_catalog
+BEGIN
+    DELETE FROM library_keywords WHERE rowid=OLD.rowid;
+END;
+CREATE TABLE IF NOT EXISTS path_tag_vocabulary (
+    collection TEXT NOT NULL REFERENCES collections(id),
+    tag TEXT NOT NULL,
+    PRIMARY KEY (collection,tag)
+);
+CREATE TABLE IF NOT EXISTS export_checkpoints (
+    actor TEXT NOT NULL,
+    collection TEXT NOT NULL REFERENCES collections(id),
+    name TEXT NOT NULL,
+    selector TEXT NOT NULL,
+    state TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (actor,collection,name)
+);
 CREATE TABLE IF NOT EXISTS tweet_match_index (
     source_id TEXT PRIMARY KEY REFERENCES sources(id),
     status_id TEXT,
@@ -80,6 +124,7 @@ CREATE TABLE IF NOT EXISTS acquisition_requests (
     id TEXT NOT NULL,
     binding TEXT NOT NULL,
     cache_key TEXT,
+    relative_path TEXT,
     parent_id TEXT,
     ordinal INTEGER,
     vision_attempted INTEGER NOT NULL DEFAULT 0 CHECK (vision_attempted IN (0,1)),

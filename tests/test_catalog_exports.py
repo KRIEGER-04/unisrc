@@ -1,0 +1,235 @@
+"""Registry-backed metadata, search and original corpus export behavior."""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from docsrc.core.catalog import Catalog, Selection
+from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER
+from docsrc.core.installation import initialize, open_installation
+from docsrc.core.library import Library
+from docsrc.core.metadata_edit import MetadataEdit, correct_metadata
+from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, sha256
+from docsrc.export.service import ExportOptions, prepare_export, commit_checkpoint
+
+
+def packet(key: str, title: str, body: str, *, authors=(), tags=(), published=None) -> DocumentPacket:
+    original=Artifact("original",key+".txt","text/plain",body.encode())
+    return DocumentPacket(SourceIdentity("file",key),DocumentMetadata(title,authors=tuple(authors),tags=tuple(tags),
+                          published_at=published),body.encode(),(original,),"full_text",
+                          Provenance("supplied-document",datetime.now(timezone.utc)))
+
+
+class CatalogExportTest(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        self.state=self.root/"state"
+        self.notes=self.root/"notes"
+        initialize(self.state,self.notes)
+
+    def save(self,library,request_id,p,actor=LOCAL_OWNER,collection="reference"):
+        return library.save(actor,IntakeRequest(request_id,collection,AdmissionPolicy.AUTO_SAVE,p))
+
+    def cli(self,*args):
+        return subprocess.run([sys.executable,"-m","docsrc","--installation",str(self.state),*args],
+                              capture_output=True,check=False)
+
+    def test_search_current_only_scope_nested_tags_and_date_precision(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            first=self.save(lib,"first",packet("a","First","obsolete phrase",authors=("Alice",),
+                            tags=("#History/WW1","Research"),published="2024"))
+            second=self.save(lib,"second",packet("b","Second","new material",authors=("Bob",),
+                             tags=("history/ww2",),published="2025-03"))
+            updated=self.save(lib,"update",packet("a","First updated","revised material",authors=("Alice",),
+                              tags=("history/ww1","research"),published="2024"))
+            self.assertEqual(first.source_id,updated.source_id)
+            self.assertNotEqual(first.version_id,updated.version_id)
+            c=Catalog(lib)
+            self.assertEqual(c.search(LOCAL_OWNER,query="obsolete")["items"],[])
+            self.assertEqual(len(c.search(LOCAL_OWNER,query="material")["items"]),2)
+            result=c.search(LOCAL_OWNER,Selection(author=("ALICE",),tags=("history","research"),since="2024-06",until="2024-07"))
+            self.assertEqual([r["source_id"] for r in result["items"]],[first.source_id])
+            self.assertEqual(result["items"][0]["year"],"2024")
+            self.assertEqual(result["items"][0]["kind"],"document")
+            self.assertEqual(result["items"][0]["metadata"]["tags"],["history/ww1","research"])
+            page=c.search(LOCAL_OWNER,limit=1)
+            self.assertEqual(page["next_offset"],1)
+            self.assertEqual(c.search(LOCAL_OWNER,limit=1,offset=1)["next_offset"],None)
+            self.assertTrue(any(r["author_key"]=="alice" and r["year"]=="2024" for r in c.authors(LOCAL_OWNER)["items"]))
+            self.assertTrue(any(r["tag"]=="history/ww1" for r in c.tags(LOCAL_OWNER)["items"]))
+            # Another collection has independently owned sources and indexes.
+            with db: db.execute("INSERT INTO collections VALUES ('private')")
+            other=Actor("other",frozenset({"private"}),can_save=True)
+            self.save(lib,"secret",packet("x","Private","privateword material"),other,"private")
+            self.assertEqual(c.search(LOCAL_OWNER,query="privateword")["items"],[])
+            self.assertEqual(len(c.search(other,collection="private",query="privateword")["items"]),1)
+            with self.assertRaises(CoreError):
+                c.search(LOCAL_OWNER,collection="private")
+            self.assertEqual(c.search(LOCAL_OWNER,query='"; DROP TABLE sources; --')["items"],[])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_metadata_edit_reuses_exact_artifacts_and_fences(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            p=packet("a","Original","Original body\n",authors=("Before",),tags=("old",))
+            p=replace(p,markdown=(f"Original body\n\n[Original](docsrc-asset:{p.assets[0].digest})\n").encode())
+            before=self.save(lib,"save",p)
+            old_bytes=lib.read_markdown(LOCAL_OWNER,before.source_id,version_id=before.version_id)
+            edit=MetadataEdit(before.source_id,before.version_id,"edit",title="Corrected",authors=("After",),
+                              tags=("#New/Topic",),published_at="2025-02")
+            with patch("docsrc.core.intake.produce",side_effect=AssertionError("metadata edit must not extract")):
+                new=correct_metadata(lib,LOCAL_OWNER,edit)
+                self.assertEqual(correct_metadata(lib,LOCAL_OWNER,edit),new)
+            self.assertEqual(new.source_id,before.source_id)
+            self.assertNotEqual(new.version_id,before.version_id)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,before.source_id,version_id=before.version_id),old_bytes)
+            new_bytes=lib.read_markdown(LOCAL_OWNER,new.source_id)
+            self.assertEqual(new_bytes.split(b"\n---\n\n",1)[1],old_bytes.split(b"\n---\n\n",1)[1])
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,new.source_id,new.version_id,"original","a.txt"),p.assets[0].data)
+            c=Catalog(lib)
+            self.assertEqual(c.search(LOCAL_OWNER,Selection(author=("Before",)))["items"],[])
+            item=c.search(LOCAL_OWNER,Selection(author=("After",),tags=("new",)))["items"][0]
+            self.assertEqual(item["metadata"]["title"],"Corrected")
+            self.assertEqual(item["kind"],"document")
+            with self.assertRaises(Conflict):
+                correct_metadata(lib,LOCAL_OWNER,replace(edit,request_id="stale",title="Other"))
+            with self.assertRaises(Conflict):
+                correct_metadata(lib,LOCAL_OWNER,replace(edit,title="Different replay"))
+            with self.assertRaises(CoreError):
+                correct_metadata(lib,Actor("writer",frozenset({"reference"}),can_save=True),
+                                 MetadataEdit(new.source_id,new.version_id,"denied",title="No"))
+            self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],2)
+
+    def test_rebuild_reports_edited_notes_without_adoption(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            first=self.save(lib,"a",packet("a","A","alpha words"))
+            second=self.save(lib,"b",packet("b","B","beta words"))
+            c=Catalog(lib)
+            with db:
+                db.execute("DELETE FROM library_keywords")
+            self.assertEqual(c.missing_count(LOCAL_OWNER,"reference"),2)
+            with patch("docsrc.core.intake.produce",side_effect=AssertionError("index rebuild must not extract")):
+                result=c.rebuild(LOCAL_OWNER)
+            self.assertEqual(result,{"indexed":2,"issues":[]})
+            self.assertEqual(len(c.search(LOCAL_OWNER,query="alpha")["items"]),1)
+            path=i.library/first.markdown_path
+            accepted=path.read_bytes()
+            path.write_bytes(b"user edit")
+            with self.assertRaises(IntegrityError):
+                c.search(LOCAL_OWNER,query="alpha")
+            result=c.rebuild(LOCAL_OWNER)
+            self.assertEqual(result["indexed"],1)
+            self.assertEqual(result["issues"][0]["source_id"],first.source_id)
+            self.assertEqual(path.read_bytes(),b"user edit")
+            self.assertEqual(c.search(LOCAL_OWNER,query="beta")["unindexed"],1)
+            with self.assertRaises(IntegrityError):
+                prepare_export(lib,LOCAL_OWNER,ExportOptions())
+            path.write_bytes(accepted)
+            self.assertEqual(c.rebuild(LOCAL_OWNER)["indexed"],2)
+            self.assertEqual(c.missing_count(LOCAL_OWNER,"reference"),0)
+
+    def test_projection_and_save_recover_together(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            with patch("docsrc.core.library.write_projection",side_effect=OSError("fixture interruption")):
+                with self.assertRaises(OSError):
+                    self.save(lib,"recover",packet("a","Recover","recovery keyword"))
+            self.assertEqual(db.execute("SELECT count(*) FROM save_intents").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0],0)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            lib.recover()
+            found=Catalog(lib).search(LOCAL_OWNER,query="recovery")["items"]
+            self.assertEqual(len(found),1)
+            self.assertEqual(db.execute("SELECT count(*) FROM save_intents").fetchone()[0],0)
+            replay=self.save(lib,"recover",packet("a","Recover","recovery keyword"))
+            self.assertEqual(replay.version_id,found[0]["version_id"])
+
+    def test_original_export_timeline_rank_and_checkpoint(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.save(lib,"a",packet("a","First item","Early discussion of mitochondria.",authors=("Alice",),published="2020"))
+            b=self.save(lib,"b",packet("b","Second item","Later ordinary document.",authors=("Alice",),published="2021-05"))
+            self.save(lib,"c",packet("c","Undated item","Undated material.",authors=("Alice",)))
+            selection=Selection(author=("Alice",))
+            options=ExportOptions(selection,timeline=True,checkpoint="alice")
+            result,update=prepare_export(lib,LOCAL_OWNER,options)
+            self.assertEqual(result.sources,3)
+            self.assertLess(result.markdown.index("Early discussion"),result.markdown.index("Later ordinary"))
+            self.assertLess(result.markdown.index("Later ordinary"),result.markdown.index("Undated material"))
+            self.assertIn("Unknown date",result.markdown)
+            self.assertIn("**Coverage:** full_text",result.markdown)
+            self.assertEqual(db.execute("SELECT count(*) FROM export_checkpoints").fetchone()[0],0)
+            commit_checkpoint(lib,LOCAL_OWNER,update)
+            follow=replace(options,new_since="alice")
+            result,update=prepare_export(lib,LOCAL_OWNER,follow)
+            self.assertEqual(result.sources,0)
+            self.assertIn("No matching new/changed content",result.markdown)
+            self.save(lib,"rev",packet("b","Second item","Updated ordinary document.",authors=("Alice",),published="2021-05"))
+            result,update=prepare_export(lib,LOCAL_OWNER,follow)
+            self.assertEqual(result.sources,1)
+            self.assertIn("Updated ordinary",result.markdown)
+            self.assertNotIn("Early discussion",result.markdown)
+            commit_checkpoint(lib,LOCAL_OWNER,update)
+            with self.assertRaises(Conflict):
+                prepare_export(lib,LOCAL_OWNER,replace(follow,selection=Selection(author=("Bob",))))
+            ranked,_=prepare_export(lib,LOCAL_OWNER,ExportOptions(selection,query="mitochondria",tokens=600))
+            self.assertIn("Early discussion",ranked.markdown)
+            self.assertIn("**Excerpt:** passage",ranked.markdown)
+            self.assertEqual(ranked.sources,1)
+            self.assertNotIn("Updated ordinary",ranked.markdown)
+            with self.assertRaises(ValueError):
+                ExportOptions(selection,query="mitochondria",checkpoint="invalid")
+
+    def test_budget_never_checkpoints_omitted_notes(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.save(lib,"short",packet("short","Short","Small note.",published="2020"))
+            self.save(lib,"long",packet("long","Long","Long content "*2000,published="2021"))
+            options=ExportOptions(timeline=True,tokens=300,checkpoint="budget")
+            result,update=prepare_export(lib,LOCAL_OWNER,options)
+            self.assertEqual(result.sources,1)
+            self.assertEqual(result.omitted,1)
+            self.assertLessEqual(result.estimated_tokens,300)
+            commit_checkpoint(lib,LOCAL_OWNER,update)
+            result,update=prepare_export(lib,LOCAL_OWNER,replace(options,tokens=None,new_since="budget"))
+            self.assertEqual(result.sources,1)
+            self.assertIn("Long content",result.markdown)
+            self.assertNotIn("Small note",result.markdown)
+
+    def test_cli_approved_path_tags_and_relative_input_identity(self):
+        folder=self.root/"imports"
+        source=folder/"History"/"WW1"/"Unapproved Folder"/"paper.txt"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"Vocabulary fixture")
+        result=self.cli("library","tag-vocabulary","--add","history/ww1")
+        self.assertEqual(result.returncode,0,result.stderr)
+        result=self.cli("save",str(folder),"--tags-from-path","--tag","#Research")
+        self.assertEqual(result.returncode,0,result.stderr)
+        found=self.cli("library","search","Vocabulary","--tag","history")
+        self.assertEqual(found.returncode,0,found.stderr)
+        item=json.loads(found.stdout)["items"][0]
+        self.assertEqual(item["metadata"]["tags"],["research","history/ww1"])
+        with open_installation(self.state) as (i,db):
+            row=db.execute("SELECT relative_path FROM acquisition_requests WHERE parent_id IS NULL").fetchone()
+            self.assertEqual(row["relative_path"],"History/WW1/Unapproved Folder/paper.txt")
+            note=Library(i,db).read_markdown(LOCAL_OWNER,item["source_id"])
+            self.assertNotIn(b"Unapproved Folder",note)
+        exported=self.cli("export","--tag","history","--timeline")
+        self.assertEqual(exported.returncode,0,exported.stderr)
+        self.assertIn(b"Vocabulary fixture",exported.stdout)
+
+
+if __name__=="__main__":
+    unittest.main()
