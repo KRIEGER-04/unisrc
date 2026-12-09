@@ -52,6 +52,7 @@ class IntakeRequest:
     collection: str
     admission: AdmissionPolicy
     input: DocumentPacket | AcquisitionRequest
+    resave_of: str | None = None
 
     def __post_init__(self) -> None:
         if not _ID.fullmatch(self.request_id) or not _ID.fullmatch(self.collection):
@@ -60,6 +61,8 @@ class IntakeRequest:
             raise ValueError("invalid admission policy")
         if not isinstance(self.input, (DocumentPacket, AcquisitionRequest)):
             raise ValueError("invalid intake input")
+        if self.resave_of is not None and (not re.fullmatch(r"[0-9a-f]{32}",self.resave_of) or self.admission != AdmissionPolicy.AUTO_SAVE):
+            raise ValueError("explicit re-save requires a deleted source ID and Save admission")
 
 
 @dataclass(frozen=True)

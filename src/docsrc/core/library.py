@@ -22,7 +22,7 @@ from .installation import Installation
 from .models import AdmissionPolicy, Artifact, DocumentPacket, SourceIdentity, artifact_storage_name, fingerprint, sha256
 from .tweet_reconciliation import choose_source, combine
 from .catalog import classify_packet, make_projection, write_projection
-from .retention import require_active, require_identity, require_request, require_no_deletion
+from .retention import require_active, require_identity, require_request, require_no_deletion, identity_digest
 
 MARKDOWN_ROLE = "markdown"
 
@@ -273,6 +273,8 @@ class Library:
 
     def save(self, actor: Actor, request: IntakeRequest, *, acquisition_binding: str | None = None) -> Receipt:
         actor.require(request.collection, save=True)
+        if request.resave_of is not None and not actor.can_delete:
+            raise CoreError("explicit re-save is not authorized")
         if request.admission != AdmissionPolicy.AUTO_SAVE or not isinstance(request.input, DocumentPacket):
             raise CoreError("this slice supports finalized Save packets only")
         self.recover()
@@ -287,11 +289,10 @@ class Library:
         }
         binding = fingerprint({"content": content_key, "identity": observed_identity,
                                "observation_assets": [a.manifest() for a in sorted(packet.observation_assets, key=lambda a: (a.role, a.name))],
-                               "admission": request.admission.value,
+                               "admission": request.admission.value, "resave_of": request.resave_of,
                                "producer": provenance["producer"], "detail": provenance["detail"]})
         args = (actor.id, request.collection, request.request_id)
         require_request(self.db,*args)
-        require_identity(self.db,request.collection,packet.identity)
         if self.db.execute("SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone() or self.db.execute(
             "SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?", args
         ).fetchone():
@@ -311,8 +312,11 @@ class Library:
             return self._receipt(actor, request.collection, request.request_id)
         if not self.db.execute("SELECT 1 FROM collections WHERE id=?", (request.collection,)).fetchone():
             raise CoreError("unknown collection")
+        require_identity(self.db,request.collection,packet.identity,resave_of=request.resave_of)
         source = self._source(request.collection, packet.identity)
         source, tweet_match, match_reason = choose_source(self, request.collection, packet, source)
+        if request.resave_of is not None and source is not None:
+            raise Conflict("explicit re-save requires a new canonical source; existing match needs reconciliation")
         promote_from = None
         alias_to_add = None
         version_id, op = uuid4().hex, uuid4().hex
@@ -413,7 +417,7 @@ class Library:
             "provenance": provenance, "accepted_at": datetime.now(timezone.utc).isoformat(),
             "manifest": manifest, "observation_manifest": observation_manifest, "duplicate": duplicate,
             "tweet_match": tweet_match, "promote_from": promote_from,
-            "alias_to_add": alias_to_add, "match_reason": match_reason,
+            "alias_to_add": alias_to_add, "match_reason": match_reason, "resave_of": request.resave_of,
         }
         with self.db:
             self.db.execute("INSERT INTO requests VALUES (?, ?, ?, ?, 'pending', NULL, ?)",
@@ -541,6 +545,16 @@ class Library:
                 if changed != 1:
                     raise IntegrityError("source no longer matches save intent")
                 write_projection(self.db, projection)
+                if plan["resave_of"] is not None:
+                    digest=identity_digest(SourceIdentity(**plan["identity"]))
+                    changed=self.db.execute("""DELETE FROM suppressed_identities
+                        WHERE collection=? AND digest=? AND deleted_source_id=?""",
+                        (plan["collection"],digest,plan["resave_of"])).rowcount
+                    if changed!=1:
+                        raise IntegrityError("re-save suppression fence changed")
+                    self.db.execute("""DELETE FROM suppressed_acquisitions WHERE collection=? AND deleted_source_id=?
+                        AND cache_key IN (SELECT cache_key FROM acquisition_requests WHERE actor=? AND collection=? AND id=?)""",
+                        (plan["collection"],plan["resave_of"],*args))
             changed = self.db.execute(
                 """UPDATE requests SET status=?,version_id=?
                    WHERE actor=? AND collection=? AND id=? AND status='pending' AND operation_id=?""",

@@ -54,6 +54,7 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--tag", action="append", default=[])
     save.add_argument("--tags-from-path", action="store_true", help="match selected-root directory names only against approved vocabulary")
     save.add_argument("--reprocess", action="store_true")
+    save.add_argument("--resave-deleted",metavar="SOURCE_ID",help="explicitly readmit one known deleted identity as a new source")
     save.add_argument("--request-id", default=None)
     save.add_argument("--preserve-layout", action="store_true", help="preserve PDF layout instead of prose reflow")
     save.add_argument("--page-markers", action="store_true", help="use explicit PDF page headings")
@@ -173,6 +174,8 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
         not value.lower().startswith(("https://", "http://"))
         and Path(value).expanduser().is_dir() for value in args.inputs
     )
+    if args.resave_deleted and (batch or admission!=AdmissionPolicy.AUTO_SAVE):
+        raise ValueError("--resave-deleted requires one explicit Save input")
     roots = explicit_import_roots([value for value in args.inputs if not value.lower().startswith(("https://","http://"))])
     trie,depth,_ = build_path_tag_trie(Catalog(library).vocabulary(LOCAL_OWNER)) if args.tags_from_path else ({},1,0)
     def local_request(path: Path) -> AcquisitionRequest:
@@ -238,7 +241,7 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
     def submit(label: str, request: AcquisitionRequest) -> None:
         request_id = ("batch-" + fingerprint({"batch": root_id, "input": label})) if batch else root_id
         result = acquire(library, LOCAL_OWNER, IntakeRequest(
-            request_id, "reference", admission, request))
+            request_id, "reference", admission, request,args.resave_deleted))
         outcomes.append({"input": label, **asdict(result)})
 
     def attempt(label: str, make_request) -> None:

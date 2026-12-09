@@ -17,6 +17,8 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
     if isinstance(command.input,DocumentPacket):
         return library.save(actor,command)
     actor.require(command.collection, save=True)
+    if command.resave_of is not None and not actor.can_delete:
+        raise CoreError("explicit re-save is not authorized")
     if command.admission != AdmissionPolicy.AUTO_SAVE or not isinstance(command.input, AcquisitionRequest):
         raise CoreError("acquisition requires an authorized Save request")
     library.recover()
@@ -28,17 +30,11 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
     multiple = profile in MULTI_PROFILES
     key = request_fingerprint(request, profile)
     binding = fingerprint({"input": key, "admission": command.admission.value,
-                           "reprocess": request.reprocess, "relative_path": request.relative_path})
+                           "reprocess": request.reprocess, "relative_path": request.relative_path,
+                           "resave_of": command.resave_of})
     args = (actor.id, command.collection, command.request_id)
     db = library.db
     require_request(db,*args)
-    from docsrc.acquisition.identity_hint import acquisition_identity
-    hint = acquisition_identity(request)
-    if hint is not None:
-        require_identity(db,command.collection,hint)
-        existing = library._source(command.collection,hint)
-        if existing is not None:
-            require_active(db,existing["id"],command.collection)
     if db.execute("SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone() or db.execute(
         "SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?", args
     ).fetchone():
@@ -62,8 +58,17 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
             raise CoreError("prior hosted vision attempt has no prepared result; use a new request ID to explicitly authorize another call")
     elif result:
         raise Conflict("request ID already binds a supplied packet")
+    from docsrc.acquisition.identity_hint import acquisition_identity
+    hint = acquisition_identity(request)
+    if command.resave_of is not None and (multiple or hint is None):
+        raise CoreError("explicit re-save requires a single known identity or finalized packet")
+    if hint is not None:
+        require_identity(db,command.collection,hint,resave_of=command.resave_of)
+        existing = library._source(command.collection,hint)
+        if existing is not None:
+            require_active(db,existing["id"],command.collection)
     cache_key = acquisition_cache_key(request, profile)
-    require_cache(db,command.collection,cache_key)
+    require_cache(db,command.collection,cache_key,resave_of=command.resave_of)
     if prior and prior["cache_key"] != cache_key:
         raise Conflict("configured acquisition processor changed; use a new request ID")
     if prior is None:
@@ -78,7 +83,7 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
         group_cache = cached_plan(library, command.collection, cache_key)
         if group_cache is not None:
             return create_group(library, actor, command, binding, cached=group_cache)
-    if not multiple and cache_key is not None and not request.reprocess:
+    if not multiple and cache_key is not None and not request.reprocess and command.resave_of is None:
         cached = db.execute(
             """SELECT r.version_id,o.observed_namespace,o.observed_external_id
                FROM acquisition_requests a
@@ -110,5 +115,5 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
         return create_group(library, actor, command, binding, packets=packet)
     if multiple:
         raise CoreError("expected multi-document acquisition result")
-    return library.save(actor, IntakeRequest(command.request_id, command.collection, command.admission, packet),
+    return library.save(actor, IntakeRequest(command.request_id, command.collection, command.admission, packet,command.resave_of),
                         acquisition_binding=binding)
