@@ -1,0 +1,458 @@
+"""Private staging, explicit review and promotion using the shared save core.
+
+The registry owns private payload directories before any bytes are written.
+Only prepared, reviewed packets can be promoted; promotion uses the ordinary
+durable multi-output save path. No provider work runs on Stage or recovery.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+from typing import Any, TYPE_CHECKING
+from uuid import uuid4
+
+from docsrc.acquisition.dispatch import acquisition_cache_key, produce, validate_request
+from .acquisition_group import create_group, finish_group, group_row
+from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand, StageReceipt
+from .filesystem import checked_dir, fsync_dir, verify, write_new
+from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, fingerprint
+from .prepared import decode_packet, decode_request, encode_packets, encode_request
+from .tweet_reconciliation import choose_source
+
+if TYPE_CHECKING:
+    from .library import Library
+
+DEFAULT_ITEMS = 1000
+DEFAULT_BYTES = 512 * 1024**2
+INSTALLATION_BYTES = 2 * 1024**3
+FREE_RESERVE = 16 * 1024**2
+TERMINAL = ("promoted", "discarded")
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Staging:
+    def __init__(self, library: Library):
+        self.library = library
+        self.db = library.db
+        self.root = library.installation.staging
+
+    @staticmethod
+    def _review_permission(actor: Actor, collection: str) -> None:
+        actor.require(collection)
+        if not actor.can_review:
+            raise CoreError("review is not authorized")
+
+    def _row(self, collection: str, candidate_id: str):
+        row = self.db.execute("SELECT * FROM stage_candidates WHERE collection=? AND id=?",
+                              (collection, candidate_id)).fetchone()
+        if row is None:
+            raise CoreError("unknown staged candidate")
+        return row
+
+    def _receipt(self, row, request_id: str) -> StageReceipt:
+        state = {"inbox": "staged", "promoted_cleanup": "promoting"}.get(row["state"], row["state"])
+        return StageReceipt(request_id, row["id"], state, row["revision"], row["retrieval"])
+
+    def _usage(self, collection: str) -> dict:
+        limits = self.db.execute("SELECT max_items,max_bytes FROM staging_limits WHERE collection=?",
+                                 (collection,)).fetchone()
+        count = self.db.execute("""SELECT count(*) FROM stage_candidates
+            WHERE collection=? AND state NOT IN ('promoted','discarded')""", (collection,)).fetchone()[0]
+        size = self.db.execute("SELECT coalesce(sum(byte_size),0) FROM stage_payloads WHERE collection=?",
+                               (collection,)).fetchone()[0]
+        total = self.db.execute("SELECT coalesce(sum(byte_size),0) FROM stage_payloads").fetchone()[0]
+        free = shutil.disk_usage(self.root).free
+        return {"items": count, "bytes": size, "max_items": limits[0] if limits else DEFAULT_ITEMS,
+                "max_bytes": limits[1] if limits else DEFAULT_BYTES,
+                "installation_bytes": total, "installation_max_bytes": INSTALLATION_BYTES,
+                "free_bytes": free, "backpressure": count >= (limits[0] if limits else DEFAULT_ITEMS)
+                or size >= (limits[1] if limits else DEFAULT_BYTES) or total >= INSTALLATION_BYTES or free < FREE_RESERVE}
+
+    def capacity(self, actor: Actor, collection: str = "reference") -> dict:
+        self._review_permission(actor, collection)
+        return self._usage(collection)
+
+    def configure_limits(self, actor: Actor, collection: str, *, max_items: int,
+                         max_bytes: int) -> dict:
+        self._review_permission(actor, collection)
+        actor.require(collection, save=True)
+        if not actor.can_manage_identity:
+            raise CoreError("staging configuration is not authorized")
+        if type(max_items) is not int or type(max_bytes) is not int or not 1 <= max_items <= 10000 or not 1 <= max_bytes <= INSTALLATION_BYTES:
+            raise ValueError("invalid staging limits")
+        with self.db:
+            self.db.execute("""INSERT INTO staging_limits VALUES (?,?,?)
+                ON CONFLICT(collection) DO UPDATE SET max_items=excluded.max_items,max_bytes=excluded.max_bytes""",
+                            (collection, max_items, max_bytes))
+        return self.capacity(actor, collection)
+
+    def _write_payload(self, collection: str, candidate_id: str, plan: dict,
+                       blobs: dict[str, bytes], *, new_candidate: bool = False) -> str:
+        size = sum(map(len, blobs.values()))
+        usage = self._usage(collection)
+        if (new_candidate and usage["items"] >= usage["max_items"]
+                or usage["bytes"] + size > usage["max_bytes"]
+                or usage["installation_bytes"] + size > INSTALLATION_BYTES
+                or usage["free_bytes"] < size + FREE_RESERVE):
+            raise CoreError("staging capacity exceeded; review or discard existing candidates")
+        payload_id = uuid4().hex
+        directory = self.root / payload_id
+        # Intent precedes creation. An interrupted writer owns this private
+        # scratch directory; no unregistered library path is ever adopted.
+        with self.db:
+            self.db.execute("INSERT INTO stage_payloads VALUES (?,?,?,'writing',?,?)",
+                            (payload_id, collection, candidate_id, _json(plan), size))
+        directory.mkdir(mode=0o700)
+        fsync_dir(self.root)
+        for digest, data in blobs.items():
+            write_new(directory / digest, data)
+            verify(directory / digest, digest, len(data))
+        return payload_id
+
+    def _payload(self, row, column: str) -> tuple[Path, dict]:
+        payload_id = row[column]
+        payload = self.db.execute("""SELECT * FROM stage_payloads
+            WHERE id=? AND collection=? AND candidate_id=? AND status='owned'""",
+            (payload_id, row["collection"], row["id"])).fetchone()
+        if payload is None:
+            raise IntegrityError("candidate payload is missing or not owned")
+        directory = self.root / payload_id
+        checked_dir(directory)
+        return directory, json.loads(payload["plan"])
+
+    def _packets(self, row) -> tuple[DocumentPacket, ...]:
+        directory, plan = self._payload(row, "prepared_payload")
+        return tuple(decode_packet(directory, item) for item in plan["packets"])
+
+    def _baseline(self, collection: str, packets: tuple[DocumentPacket, ...]) -> list:
+        result = []
+        for packet in packets:
+            source = self.library._source(collection, packet.identity)
+            source, _, _ = choose_source(self.library, collection, packet, source)
+            result.append([source["id"], source["current_version_id"]] if source else None)
+        return result
+
+    def _cleanup(self) -> None:
+        checked_dir(self.root)
+        rows = self.db.execute("SELECT * FROM stage_payloads WHERE status IN ('writing','cleanup') ORDER BY id").fetchall()
+        for row in rows:
+            if self.db.execute("""SELECT 1 FROM stage_candidates
+                WHERE input_payload=? OR prepared_payload=?""", (row["id"], row["id"])).fetchone():
+                raise IntegrityError("cleanup payload is still referenced")
+            directory = self.root / row["id"]
+            if os.path.lexists(directory):
+                checked_dir(directory)
+                # The entire directory is private scratch allocated by the
+                # durable payload intent, not a user-selected filesystem path.
+                shutil.rmtree(directory)
+                fsync_dir(self.root)
+            with self.db:
+                self.db.execute("DELETE FROM stage_payloads WHERE id=?", (row["id"],))
+        with self.db:
+            self.db.execute("""UPDATE stage_candidates SET
+                state=CASE state WHEN 'discarding' THEN 'discarded' ELSE 'promoted' END,
+                retrieval='none', updated_at=?
+                WHERE state IN ('discarding','promoted_cleanup') AND NOT EXISTS
+                    (SELECT 1 FROM stage_payloads p WHERE p.candidate_id=stage_candidates.id)""", (_now(),))
+            self.db.execute("""UPDATE review_requests SET status='done'
+                WHERE status='pending' AND action IN ('discard','promote') AND EXISTS
+                (SELECT 1 FROM stage_candidates c WHERE c.id=review_requests.candidate_id
+                 AND ((review_requests.action='discard' AND c.state='discarded') OR
+                      (review_requests.action='promote' AND c.state='promoted')))""")
+
+    def recover(self) -> None:
+        """Never retry an uncertain acquisition. Resume only explicit cleanup."""
+        self.library.recover()
+        self._cleanup()
+        with self.db:
+            self.db.execute("""UPDATE review_requests SET status='uncertain'
+                WHERE status='pending' AND action='acquire' AND EXISTS
+                (SELECT 1 FROM stage_candidates c WHERE c.id=review_requests.candidate_id AND c.retrieval='acquiring')""")
+            self.db.execute("""UPDATE stage_candidates SET retrieval='uncertain',
+                revision=revision+1,updated_at=? WHERE retrieval='acquiring'""", (_now(),))
+
+    def _other_request(self, args: tuple[str,str,str], *, review: bool) -> bool:
+        tables = ("requests", "acquisition_requests", "stage_requests" if review else "review_requests")
+        return any(self.db.execute(f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?", args).fetchone()
+                   for table in tables)
+
+    def stage(self, actor: Actor, command: IntakeRequest) -> StageReceipt:
+        actor.require(command.collection)
+        if not (actor.can_stage or actor.can_save):
+            raise CoreError("staging is not authorized")
+        if command.admission not in {AdmissionPolicy.STAGE, AdmissionPolicy.CLASSIFY}:
+            raise ValueError("stage requires Stage or reserved Classify admission")
+        self.recover()
+        if not self.db.execute("SELECT 1 FROM collections WHERE id=?", (command.collection,)).fetchone():
+            raise CoreError("unknown collection")
+        request = command.input
+        if isinstance(request, AcquisitionRequest):
+            validate_request(request)
+            body, blobs = encode_request(request)
+            plan = {"kind": "request", "request": body}
+            key = fingerprint(plan)
+            baseline = None
+            retrieval = "unacquired"
+        else:
+            packets = (request,)
+            body, blobs = encode_packets(packets)
+            plan = {"kind": "packets", "packets": body}
+            # Observation timestamps do not create distinct exact-content candidates.
+            meaningful = json.loads(_json(plan))
+            for item in meaningful["packets"]:
+                item["provenance"].pop("observed_at")
+            key = fingerprint(meaningful)
+            baseline = self._baseline(command.collection, packets)
+            retrieval = "ready"
+        binding = fingerprint({"input": key, "admission": command.admission.value})
+        args = (actor.id, command.collection, command.request_id)
+        prior = self.db.execute("SELECT * FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone()
+        if prior:
+            if prior["binding"] != binding:
+                raise Conflict("request ID already binds different staged input or policy")
+            return self._receipt(self._row(command.collection, prior["candidate_id"]), command.request_id)
+        if self._other_request(args, review=False):
+            raise Conflict("request ID belongs to another intake or review action")
+        existing = self.db.execute("SELECT * FROM stage_candidates WHERE collection=? AND fingerprint=?",
+                                   (command.collection, key)).fetchone()
+        if existing:
+            candidate_id = existing["id"]
+            with self.db:
+                self.db.execute("INSERT INTO stage_requests VALUES (?,?,?,?,?,?)",
+                                (*args, binding, command.admission.value, candidate_id))
+            return self._receipt(existing, command.request_id)
+        candidate_id = uuid4().hex
+        payload_id = self._write_payload(command.collection, candidate_id, plan, blobs, new_candidate=True)
+        now = _now()
+        with self.db:
+            self.db.execute("UPDATE stage_payloads SET status='owned' WHERE id=? AND status='writing'", (payload_id,))
+            self.db.execute("""INSERT INTO stage_candidates
+                (id,collection,fingerprint,state,retrieval,revision,input_payload,prepared_payload,baseline,created_at,updated_at)
+                VALUES (?,?,?,'inbox',?,1,?,?,?,?,?)""",
+                (candidate_id, command.collection, key, retrieval, payload_id,
+                 payload_id if retrieval == "ready" else None, _json(baseline) if baseline is not None else None, now, now))
+            self.db.execute("INSERT INTO stage_requests VALUES (?,?,?,?,?,?)",
+                            (*args, binding, command.admission.value, candidate_id))
+        return self._receipt(self._row(command.collection, candidate_id), command.request_id)
+
+    def _summary(self, row, *, preview: bool = False) -> dict:
+        result = {"candidate_id": row["id"], "state": row["state"], "retrieval": row["retrieval"],
+                  "revision": row["revision"], "created_at": row["created_at"], "updated_at": row["updated_at"]}
+        if row["state"] in ("discarded", "discarding", "promoted", "promoted_cleanup"):
+            if row["state"] == "promoted":
+                result["outputs"] = [dict(r) for r in self.db.execute("""SELECT r.version_id,v.source_id
+                    FROM acquisition_requests a JOIN requests r ON (r.actor,r.collection,r.id)=(a.actor,a.collection,a.id)
+                    JOIN versions v ON v.id=r.version_id WHERE a.actor=? AND a.collection=? AND a.parent_id=?
+                    ORDER BY a.ordinal""", (row["promotion_actor"], row["collection"], row["promotion_id"]))]
+            return result
+        result["submissions"] = [dict(r) for r in self.db.execute("""SELECT actor,admission FROM stage_requests
+            WHERE candidate_id=? GROUP BY actor,admission ORDER BY actor,admission LIMIT 100""", (row["id"],))]
+        if row["prepared_payload"]:
+            directory, plan = self._payload(row, "prepared_payload")
+            outputs = []
+            # Bounded aggregate preview, not one unbounded body per packet.
+            remaining = 8192
+            for item in plan["packets"]:
+                output = {k: item[k] for k in ("identity", "metadata", "coverage", "provenance")}
+                if preview:
+                    m = item["markdown"]
+                    data = verify(directory / m["sha256"], m["sha256"], m["size"])
+                    take = data[:min(2048,remaining)]
+                    remaining -= len(take)
+                    output["preview"] = take.decode("utf-8","ignore")
+                    output["preview_truncated"] = len(take) < len(data)
+                    output["artifacts"] = [*item["assets"], *item["observation_assets"]]
+                outputs.append(output)
+            result["outputs"] = outputs
+            result["baseline"] = json.loads(row["baseline"])
+        else:
+            directory, plan = self._payload(row, "input_payload")
+            request = plan["request"]
+            result["input"] = {key: request[key] for key in ("locator","profile","file","tags","vision_model","language")}
+            if preview:
+                result["input"]["evidence"] = [*request["evidence"], *request["observation_assets"]]
+        return result
+
+    def list(self, actor: Actor, collection: str = "reference", *, state: str = "inbox",
+             limit: int = 50, offset: int = 0) -> dict:
+        self._review_permission(actor, collection)
+        if state not in {"inbox","filtered","promoting","promoted","discarded","all"} or not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("invalid staging page")
+        rows = self.db.execute("""SELECT * FROM stage_candidates WHERE collection=? AND (?='all' OR state=?)
+            ORDER BY updated_at DESC,id LIMIT ? OFFSET ?""", (collection,state,state,limit+1,offset)).fetchall()
+        return {"items": [self._summary(row) for row in rows[:limit]],
+                "next_offset": offset+limit if len(rows)>limit else None, "capacity":self._usage(collection)}
+
+    def show(self, actor: Actor, candidate_id: str, collection: str = "reference") -> dict:
+        self._review_permission(actor, collection)
+        return self._summary(self._row(collection,candidate_id), preview=True)
+
+    def read_artifact(self, actor: Actor, candidate_id: str, revision: int, role: str,
+                      name: str, collection: str = "reference", *, output: int = 1) -> bytes:
+        self._review_permission(actor, collection)
+        row = self._row(collection,candidate_id)
+        if row["revision"] != revision or row["state"] not in {"inbox","filtered"}:
+            raise Conflict("candidate changed or is not available for review")
+        directory, plan = self._payload(row,"prepared_payload" if row["prepared_payload"] else "input_payload")
+        if plan["kind"] == "packets":
+            if not 1 <= output <= len(plan["packets"]):
+                raise ValueError("invalid staged output")
+            item = plan["packets"][output-1]
+            entries = [*item["assets"], *item["observation_assets"],
+                       {"role":"markdown","name":"document.md",**item["markdown"]}]
+        else:
+            req = plan["request"]
+            entries = [*req["evidence"], *req["observation_assets"]]
+            if req["file"]:
+                entries.append(req["file"])
+        matches = [entry for entry in entries if (entry["role"],entry["name"])==(role,name)]
+        if len(matches)!=1:
+            raise CoreError("unknown or ambiguous staged artifact")
+        entry = matches[0]
+        return verify(directory/entry["sha256"],entry["sha256"],entry["size"])
+
+    def _release(self, row, state: str) -> None:
+        self.db.execute("""UPDATE stage_candidates SET state=?, retrieval='none',
+            input_payload=NULL,prepared_payload=NULL,baseline=NULL,updated_at=? WHERE id=?""",
+            (state,_now(),row["id"]))
+        self.db.execute("UPDATE stage_payloads SET status='cleanup' WHERE candidate_id=? AND status='owned'", (row["id"],))
+
+    def _promote(self, actor: Actor, row, command: ReviewCommand) -> StageReceipt:
+        actor.require(row["collection"],save=True)
+        if row["promotion_actor"] != actor.id:
+            raise CoreError("promotion must be resumed by its authorized reviewer")
+        packets = self._packets(row)
+        internal = IntakeRequest(row["promotion_id"],row["collection"],AdmissionPolicy.AUTO_SAVE,packets[0])
+        reservation = self.db.execute("""SELECT binding FROM acquisition_requests
+            WHERE actor=? AND collection=? AND id=?""",(actor.id,row["collection"],row["promotion_id"])).fetchone()
+        if reservation is None:
+            raise IntegrityError("missing promotion reservation")
+        if group_row(self.library,actor,internal) is None:
+            create_group(self.library,actor,internal,reservation["binding"],packets=packets)
+        else:
+            finish_group(self.library,actor,internal)
+        with self.db:
+            self._release(row,"promoted_cleanup")
+        self._cleanup()
+        return self._receipt(self._row(row["collection"],row["id"]),command.request_id)
+
+    def review(self, actor: Actor, command: ReviewCommand,
+               collection: str = "reference") -> StageReceipt:
+        self._review_permission(actor, collection)
+        self.recover()
+        args = (actor.id,collection,command.request_id)
+        binding = fingerprint(asdict(command))
+        row = self._row(collection,command.candidate_id)
+        prior = self.db.execute("SELECT * FROM review_requests WHERE actor=? AND collection=? AND id=?",args).fetchone()
+        if prior:
+            if prior["binding"] != binding:
+                raise Conflict("review request ID already binds another action or revision")
+            if prior["status"] == "done":
+                return self._receipt(row,command.request_id)
+            if prior["status"] == "pending" and prior["action"] == "promote" and row["state"] == "promoting":
+                return self._promote(actor,row,command)
+            raise CoreError("review attempt did not complete; inspect the candidate and use a new request ID")
+        if self._other_request(args,review=True):
+            raise Conflict("request ID belongs to another intake")
+        if row["revision"] != command.expected_revision:
+            raise Conflict("review revision changed; inspect before retrying")
+        action = command.action
+        state = row["state"]
+        if state not in {"inbox","filtered"}:
+            raise Conflict("candidate is not available for a new review action")
+        if action == "filter" and state != "inbox" or action == "restore" and state != "filtered":
+            raise Conflict("review action does not match candidate state")
+        if action in {"acquire","refresh","promote"} and state != "inbox":
+            raise Conflict("restore a filtered candidate before acquisition or promotion")
+        if action in {"refresh","promote"} and row["retrieval"] != "ready":
+            raise Conflict("acquire and review the frozen representation before promotion")
+        if action == "acquire":
+            if row["retrieval"] not in {"unacquired","failed","uncertain"}:
+                raise Conflict("candidate already has a frozen representation")
+            directory,plan = self._payload(row,"input_payload")
+            request = decode_request(directory,plan["request"])
+            profile = validate_request(request)
+            if request.vision_model and not (actor.can_use_hosted_vision and command.allow_hosted_vision):
+                raise CoreError("hosted vision requires explicit authorized reviewer approval")
+            cache_key = acquisition_cache_key(request,profile)
+        if action in {"refresh","promote"}:
+            packets = self._packets(row)
+            baseline = self._baseline(collection,packets)
+            if action == "promote":
+                actor.require(collection,save=True)
+                if baseline != json.loads(row["baseline"]):
+                    raise Conflict("accepted source changed since review; refresh and review again")
+
+        with self.db:
+            self.db.execute("INSERT INTO review_requests VALUES (?,?,?,?,?,?,'pending')",
+                            (*args,binding,row["id"],action))
+            self.db.execute("UPDATE stage_candidates SET revision=revision+1,updated_at=? WHERE id=?",
+                            (_now(),row["id"]))
+            if action == "filter" or action == "restore":
+                self.db.execute("UPDATE stage_candidates SET state=? WHERE id=?",
+                                ("filtered" if action=="filter" else "inbox",row["id"]))
+            elif action == "discard":
+                self._release(row,"discarding")
+            elif action == "refresh":
+                self.db.execute("UPDATE stage_candidates SET baseline=? WHERE id=?",(_json(baseline),row["id"]))
+            elif action == "acquire":
+                self.db.execute("UPDATE stage_candidates SET retrieval='acquiring' WHERE id=?",(row["id"],))
+            elif action == "promote":
+                promotion_id = "promotion-" + uuid4().hex
+                self.db.execute("""INSERT INTO acquisition_requests(actor,collection,id,binding,cache_key)
+                    VALUES (?,?,?,?,NULL)""",(actor.id,collection,promotion_id,
+                    fingerprint({"candidate":row["id"],"revision":row["revision"],"review":binding})))
+                self.db.execute("""UPDATE stage_candidates SET state='promoting',promotion_actor=?,promotion_id=?
+                    WHERE id=?""",(actor.id,promotion_id,row["id"]))
+            if action in {"filter","restore","refresh"}:
+                self.db.execute("UPDATE review_requests SET status='done' WHERE actor=? AND collection=? AND id=?",args)
+        if action == "discard":
+            self._cleanup()
+        elif action == "promote":
+            return self._promote(actor,self._row(collection,row["id"]),command)
+        elif action == "acquire":
+            try:
+                result = produce(request)
+                packets = result if isinstance(result,tuple) else (result,)
+                if profile in {"audio","video"} and acquisition_cache_key(request,profile)!=cache_key:
+                    raise CoreError("configured acquisition model changed")
+                plan,blobs = encode_packets(packets)
+                baseline = self._baseline(collection,packets)
+                payload_id = self._write_payload(collection,row["id"],{"kind":"packets","packets":plan},blobs)
+            except Exception as exc:
+                with self.db:
+                    self.db.execute("UPDATE stage_candidates SET retrieval='failed',updated_at=? WHERE id=?",(_now(),row["id"]))
+                    self.db.execute("UPDATE review_requests SET status='failed' WHERE actor=? AND collection=? AND id=?",args)
+                # Avoid retaining provider errors/private response text in state.
+                raise CoreError("staged acquisition failed; inspect and retry explicitly") from exc
+            with self.db:
+                self.db.execute("UPDATE stage_payloads SET status='owned' WHERE id=? AND status='writing'",(payload_id,))
+                self.db.execute("""UPDATE stage_candidates SET prepared_payload=?,baseline=?,retrieval='ready',updated_at=?
+                    WHERE id=?""",(payload_id,_json(baseline),_now(),row["id"]))
+                self.db.execute("UPDATE review_requests SET status='done' WHERE actor=? AND collection=? AND id=?",args)
+        return self._receipt(self._row(collection,row["id"]),command.request_id)
+
+    def bulk(self, actor: Actor, commands: tuple[ReviewCommand,...],
+             collection: str = "reference") -> list[dict[str, Any]]:
+        self._review_permission(actor, collection)
+        if not 1 <= len(commands) <= 100 or len({c.candidate_id for c in commands})!=len(commands) or len({c.request_id for c in commands})!=len(commands):
+            raise ValueError("bulk review requires 1–100 distinct candidate and request IDs")
+        results = []
+        for command in commands:
+            try:
+                results.append(asdict(self.review(actor,command,collection)))
+            except (CoreError,ValueError,OSError) as exc:
+                results.append({"candidate_id":command.candidate_id,"request_id":command.request_id,
+                                "status":"uncertain" if isinstance(exc,(IntegrityError,OSError)) else "failed","error":str(exc)})
+        return results
