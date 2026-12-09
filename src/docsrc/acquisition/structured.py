@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
-import mimetypes
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
@@ -19,7 +18,7 @@ import xml.etree.ElementTree as ET
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES, read_regular
-from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, artifact_storage_name, sha256
 from .book_structure import (
     annotate_ebook_navigation, derive_pdf_structure_plan, epub_package_info,
     markdown_heading_records, pandoc_to_markdown, parse_calibre_ebook_with_structure,
@@ -112,7 +111,6 @@ def _package_media(path: Path, members: list[str]) -> tuple[dict[str, Artifact],
                 continue
             if ext not in IMAGE_EXTENSIONS:
                 continue
-            from docsrc.core.models import sha256
             digest = sha256(data)
             asset = by_digest.setdefault(digest, Artifact("media", f"{digest}.{ext}", IMAGE_EXTENSIONS[ext], data))
             aliases[member] = asset
@@ -168,10 +166,11 @@ def _pdf_links(body: str) -> str:
 
 
 def _derived(body: str, plan: dict | None, toc: list[dict], original: Artifact,
-             *, sections: bool) -> tuple[str, list[Artifact]]:
+             *, media: list[Artifact], sections: bool) -> tuple[str, list[Artifact]]:
     if plan is None:
         return body, []
     result: list[Artifact] = []
+    names = {asset.digest: artifact_storage_name(asset) for asset in [original, *media]}
     entries = []
     links = []
     for index, item in enumerate(plan.get("sections") or [], 1):
@@ -180,9 +179,13 @@ def _derived(body: str, plan: dict | None, toc: list[dict], original: Artifact,
             title = str(item.get("title") or "Section")
             section_body = _pdf_links(item["body"])
             # Section files reside beside the content-addressed media objects.
-            section_body = re.sub(r"(?<=\]\()docsrc-asset:([0-9a-f]{64})(?=\))", r"\1", section_body)
+            def resolve(match: re.Match[str]) -> str:
+                if match[1] not in names:
+                    raise CoreError("derived section references an unowned artifact")
+                return names[match[1]]
+            section_body = re.sub(r"(?<=\]\()docsrc-asset:([0-9a-f]{64})(?=\))", resolve, section_body)
             text = (f"# {markdown_text(title)}\n\n"
-                    f"Derived from [{markdown_text(original.name)}]({original.digest}).\n\n"
+                    f"Derived from [{markdown_text(original.name)}]({artifact_storage_name(original)}).\n\n"
                     + section_body.strip() + "\n")
             asset = Artifact("section", f"section-{index:04d}.md", "text/markdown", text.encode())
             result.append(asset)
@@ -242,20 +245,21 @@ def structured_document(original: Artifact, *, book: bool = False,
             notes.append(reason)
             outline = read_pdf_outline(raw)
             plan = derive_pdf_structure_plan(raw, pages, preserve_layout=preserve_layout,
-                                             outline_result=outline, assets_by_page=by_page)
+                                             outline_result=outline, assets_by_page=by_page,
+                                             text_transform=markdown_text)
             plan["outline"] = outline["entries"]
             plan["outline_reason"] = outline["reason"]
             if book:
                 prepare_book_navigation(plan)
                 body = render_pdf_book_body(pages, preserve_layout=preserve_layout,
                                             explicit_page_headings=page_markers, assets_by_page=by_page,
-                                            structure_plan=plan)
+                                            structure_plan=plan, text_transform=markdown_text)
                 contents = render_book_structure_contents(plan)
                 if contents:
                     body = contents + "\n\n" + body
             else:
                 body = render_pdf_pages(pages, preserve_layout=preserve_layout, page_markers=page_markers,
-                                        assets_by_page=by_page)
+                                        assets_by_page=by_page, text_transform=markdown_text)
                 if plan["ok"]:
                     contents = render_book_structure_contents(plan)
                     if contents:
@@ -305,7 +309,7 @@ def structured_document(original: Artifact, *, book: bool = False,
             raise CoreError("unsupported structured document format")
     if not body.strip():
         raise CoreError("no readable document content extracted")
-    body, derived = _derived(body, plan, toc, original, sections=sections)
+    body, derived = _derived(body, plan, toc, original, media=assets, sections=sections)
     if plan:
         notes.append(plan.get("reason") or plan.get("method") or "")
     all_assets = (original, *assets, *derived)

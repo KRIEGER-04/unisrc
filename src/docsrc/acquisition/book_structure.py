@@ -157,6 +157,7 @@ def derive_pdf_structure_plan(
     preserve_layout: bool = False,
     outline_result: dict | None = None,
     assets_by_page: dict[int, list[str]] | None = None,
+    text_transform: Callable[[str], str] = lambda text: text,
 ) -> dict:
     page_count = len(pages)
     if page_count < PDF_STRUCTURE_MIN_PAGES:
@@ -214,6 +215,7 @@ def derive_pdf_structure_plan(
             page_markers=False,
             first_page_number=start_page,
             assets_by_page=assets_by_page,
+            text_transform=text_transform,
         ).strip()
         if len(re.sub(r"\s+", "", body)) < 40:
             continue
@@ -1343,6 +1345,7 @@ def render_pdf_book_body(
     explicit_page_headings: bool = False,
     assets_by_page: dict[int, list[str]] | None = None,
     structure_plan: dict | None = None,
+    text_transform: Callable[[str], str] = lambda text: text,
 ) -> str:
     """
     Render canonical PDF-book text with lightweight physical-page landmarks.
@@ -1384,7 +1387,7 @@ def render_pdf_book_body(
         if page:
             if not preserve_layout:
                 page = reflow_pdf_page(page)
-            rendered.append(page)
+            rendered.append(text_transform(page))
 
         if page_assets:
             if page:

@@ -85,6 +85,23 @@ class Artifact:
                 "sha256": self.digest, "bytes": len(self.data)}
 
 
+# Renderable managed assets have recognizable, content-addressed filenames.
+_MEDIA_SUFFIX = {
+    "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
+    "image/webp": ".webp", "image/avif": ".avif", "image/heic": ".heic",
+    "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
+}
+
+
+def artifact_storage_name(asset: Artifact) -> str:
+    suffix = ""
+    if asset.role == "section" and asset.media_type == "text/markdown":
+        suffix = ".md"
+    elif asset.role == "media":
+        suffix = _MEDIA_SUFFIX.get(asset.media_type, "")
+    return asset.digest + suffix
+
+
 @dataclass(frozen=True)
 class Provenance:
     producer: str

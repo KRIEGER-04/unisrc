@@ -130,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
         if args.command == "inspect":
-            packet = produce(file_request(args.input.expanduser().resolve(), args.profile, (), False,
+            packet = produce(file_request(args.input.expanduser().absolute(), args.profile, (), False,
                                           preserve_layout=args.preserve_layout, page_markers=args.page_markers))
             structure = next((json.loads(a.data) for a in packet.assets if a.role == "structure"), None)
             emit({"identity": asdict(packet.identity), "metadata": asdict(packet.metadata),

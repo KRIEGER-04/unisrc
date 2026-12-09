@@ -76,7 +76,11 @@ def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ART
                     output.extend(part)
                     if len(output) > limit:
                         raise CoreError("extraction output exceeds byte budget")
-            if process.wait(timeout=max(0.01, deadline - time.monotonic())) != 0:
+            try:
+                status = process.wait(timeout=max(0.01, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError("extraction tool timed out") from exc
+            if status != 0:
                 raise CoreError("extraction tool failed")
             return bytes(output)
         finally:
