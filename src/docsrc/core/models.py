@@ -6,6 +6,7 @@ from datetime import datetime
 from enum import StrEnum
 import hashlib
 import json
+from pathlib import PurePosixPath
 import re
 from typing import Literal
 
@@ -164,6 +165,7 @@ class AcquisitionRequest:
     episode: str | None = None
     podcast_transcript: bool = False
     observation_assets: tuple[Artifact, ...] = ()
+    relative_path: str | None = None
 
     def __post_init__(self) -> None:
         if (self.locator is None) == (self.file is None):
@@ -172,6 +174,13 @@ class AcquisitionRequest:
             object.__setattr__(self, "locator", clean_url(self.locator))
         if self.file is not None and not isinstance(self.file, Artifact):
             raise ValueError("expected supplied file bytes")
+        if self.relative_path is not None:
+            value = self.relative_path
+            path = PurePosixPath(value)
+            if (self.file is None or path.is_absolute() or not path.parts or ".." in path.parts
+                    or path.as_posix() != value or "\\" in value or len(value.encode()) > 2048
+                    or any(ord(c) < 32 for c in value) or path.name != self.file.name):
+                raise ValueError("invalid selected-root-relative input path")
         if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", self.profile):
             raise ValueError("invalid acquisition profile")
         if len(self.tags) > 100 or any(not isinstance(t, str) or not t.strip() or len(t.encode()) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in t) for t in self.tags):

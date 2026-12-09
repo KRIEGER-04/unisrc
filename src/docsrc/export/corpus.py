@@ -238,11 +238,13 @@ def sx_render_entry(e,args):
     lines=[heading]
     if e['kind']!='tweet' and e['display_date']!='Unknown date': lines.append('**Date:** '+e['display_date'])
     if e['author'] and (not args.author or len(args.author)>1): lines.append('**Author:** '+e['author'])
+    if e.get('coverage'): lines.append('**Coverage:** '+e['coverage'])
     if not args.no_citations:
         if e['url']: lines.append('**Source:** '+e['url'])
         # Retain the cleaned tweet format for author corpora. Local note
         # citations are particularly useful for ranked passages/non-tweets.
-        if e['kind']!='tweet' or args.query or args.raw: lines.append('**Note:** '+e['path'])
+        if e['kind']!='tweet' or args.query or args.raw or e.get('version_id'): lines.append('**Note:** '+e['path'])
+        if e.get('version_id'): lines.append('**Version:** '+e['version_id'])
     if 'passage' in e: lines.append(f"**Excerpt:** passage {e['passage']} (not the complete note)")
     return '\n\n'.join(lines)+'\n\n'+e['body'].strip()+'\n\n---\n\n'
 

@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS acquisition_requests (
     id TEXT NOT NULL,
     binding TEXT NOT NULL,
     cache_key TEXT,
+    relative_path TEXT,
     parent_id TEXT,
     ordinal INTEGER,
     vision_attempted INTEGER NOT NULL DEFAULT 0 CHECK (vision_attempted IN (0,1)),

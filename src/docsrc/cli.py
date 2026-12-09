@@ -20,6 +20,22 @@ from .core.models import AcquisitionRequest, AdmissionPolicy, Artifact, SourceId
 from .core.filesystem import read_regular
 from .acquisition.transcripts import MAX_CAPTION_BYTES
 from .acquisition.providers import canonical_publication_url
+from .core.catalog import Catalog, Selection, KINDS
+from .core.metadata import parse_cli_tags, explicit_import_roots, source_relpath_for_import, effective_source_tags, build_path_tag_trie, tags_from_relpath
+from .core.metadata_edit import MetadataEdit, correct_metadata
+from .export.service import ExportOptions, prepare_export, commit_checkpoint
+
+
+def filters(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--author",action="append",default=[],help="exact author name or handle; repeatable OR")
+    parser.add_argument("--tag",action="append",default=[],help="tag or ancestor tag; repeatable AND")
+    parser.add_argument("--kind",action="append",choices=KINDS,default=[])
+    parser.add_argument("--since",help="inclusive date or year/month")
+    parser.add_argument("--until",help="inclusive date or year/month")
+
+
+def selection(args: argparse.Namespace) -> Selection:
+    return Selection(tuple(args.author),tuple(parse_cli_tags(args.tag)),tuple(args.kind),args.since,args.until)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -34,6 +50,7 @@ def parser() -> argparse.ArgumentParser:
     profile.add_argument("--bookmark", action="store_true")
     profile.add_argument("--profile", default="auto")
     save.add_argument("--tag", action="append", default=[])
+    save.add_argument("--tags-from-path", action="store_true", help="match selected-root directory names only against approved vocabulary")
     save.add_argument("--reprocess", action="store_true")
     save.add_argument("--request-id", default=None)
     save.add_argument("--preserve-layout", action="store_true", help="preserve PDF layout instead of prose reflow")
@@ -61,6 +78,41 @@ def parser() -> argparse.ArgumentParser:
     library = commands.add_parser("library")
     actions = library.add_subparsers(dest="action", required=True)
     actions.add_parser("list")
+    search = actions.add_parser("search",help="search the rebuildable keyword/metadata index")
+    filters(search)
+    search.add_argument("query",nargs="?")
+    search.add_argument("--limit",type=int,default=50)
+    search.add_argument("--offset",type=int,default=0)
+    actions.add_parser("authors",help="author/year counts")
+    actions.add_parser("tags",help="tag counts")
+    actions.add_parser("reconcile",help="verify current Markdown and rebuild indexes; no extraction")
+    vocabulary = actions.add_parser("tag-vocabulary",help="approved path tag vocabulary")
+    vocab = vocabulary.add_mutually_exclusive_group()
+    vocab.add_argument("--add",action="append")
+    vocab.add_argument("--remove",action="append")
+    edit = actions.add_parser("metadata",help="explicit version-fenced metadata correction")
+    edit.add_argument("source_id")
+    edit.add_argument("--version",required=True)
+    edit.add_argument("--request-id",default=None)
+    edit.add_argument("--title")
+    authors = edit.add_mutually_exclusive_group()
+    authors.add_argument("--author",action="append")
+    authors.add_argument("--clear-authors",action="store_true")
+    tags = edit.add_mutually_exclusive_group()
+    tags.add_argument("--tag",action="append")
+    tags.add_argument("--clear-tags",action="store_true")
+    dates = edit.add_mutually_exclusive_group()
+    dates.add_argument("--published-at")
+    dates.add_argument("--clear-date",action="store_true")
+    export = commands.add_parser("export",help="export scoped canonical Markdown or ranked excerpts")
+    filters(export)
+    export.add_argument("--timeline",action="store_true")
+    export.add_argument("--query")
+    export.add_argument("--tokens",type=int)
+    export.add_argument("--raw",action="store_true")
+    export.add_argument("--no-citations",action="store_true")
+    export.add_argument("--new-since")
+    export.add_argument("--checkpoint")
     show = actions.add_parser("show", help="write verified Markdown to stdout")
     show.add_argument("source_id")
     show.add_argument("--version", help="exact historical or current version ID")
@@ -81,7 +133,7 @@ def emit(value: object) -> None:
 def save_inputs(library: Library, args: argparse.Namespace) -> int:
     profile = "bookmark" if args.bookmark else args.profile
     args.inputs = [canonical_publication_url(value) if value.startswith(("pmid:", "doi:")) else value for value in args.inputs]
-    tags = tuple(dict.fromkeys(args.tag))
+    tags = tuple(parse_cli_tags(args.tag))
     root_id = args.request_id or uuid4().hex
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}", root_id):
         raise ValueError("invalid request ID")
@@ -90,6 +142,18 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
         not value.lower().startswith(("https://", "http://"))
         and Path(value).expanduser().is_dir() for value in args.inputs
     )
+    roots = explicit_import_roots([value for value in args.inputs if not value.lower().startswith(("https://","http://"))])
+    trie,depth,_ = build_path_tag_trie(Catalog(library).vocabulary(LOCAL_OWNER)) if args.tags_from_path else ({},1,0)
+    def local_request(path: Path) -> AcquisitionRequest:
+        relative=source_relpath_for_import(path,roots)
+        specs=effective_source_tags(tags,relpath=relative,tags_from_path=args.tags_from_path,
+                                    derive=lambda rel: tags_from_relpath(rel,trie,depth,known_only=True))
+        return file_request(path,profile,tuple(tag for tag,_ in specs),args.reprocess,
+                            preserve_layout=args.preserve_layout,page_markers=args.page_markers,sections=args.sections,
+                            vision_model=args.vision_model,language=args.language,
+                            transcription_model=args.transcription_model,continuous_context=args.continuous_context,
+                            relative_path=relative.as_posix() if relative else None)
+
     outcomes = []
     supplied: tuple[Artifact, ...] = ()
 
@@ -178,10 +242,7 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
                 if item.error:
                     outcomes.append({"input": item.label, "status": "failed", "error": item.error})
                 else:
-                    attempt(item.label, lambda: file_request(item.path, profile, tags, args.reprocess,
-                        preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections,
-                        vision_model=args.vision_model, language=args.language,
-                        transcription_model=args.transcription_model, continuous_context=args.continuous_context))
+                    attempt(item.label, lambda: local_request(item.path))
     except (CoreError, OSError) as exc:
         outcomes.append({"status": "failed", "error": str(exc)})
     if not outcomes:
@@ -237,8 +298,38 @@ def main(argv: list[str] | None = None) -> int:
             library.recover()
             if args.command == "save":
                 return save_inputs(library, args)
+            elif args.command == "export":
+                result,update=prepare_export(library,LOCAL_OWNER,ExportOptions(
+                    selection(args),args.timeline,args.query,args.tokens,args.raw,args.no_citations,args.new_since,args.checkpoint))
+                sys.stdout.write(result.markdown)
+                sys.stdout.flush()
+                if update is not None:
+                    commit_checkpoint(library,LOCAL_OWNER,update)
+                print(json.dumps({k:v for k,v in asdict(result).items() if k!="markdown"}),file=sys.stderr)
             elif args.action == "list":
                 emit(library.list(LOCAL_OWNER))
+            elif args.action == "search":
+                emit(Catalog(library).search(LOCAL_OWNER,selection(args),query=args.query,limit=args.limit,offset=args.offset))
+            elif args.action == "authors":
+                emit(Catalog(library).authors(LOCAL_OWNER))
+            elif args.action == "tags":
+                emit(Catalog(library).tags(LOCAL_OWNER))
+            elif args.action == "reconcile":
+                result=Catalog(library).rebuild(LOCAL_OWNER)
+                emit(result)
+                return 1 if result["issues"] else 0
+            elif args.action == "tag-vocabulary":
+                catalog=Catalog(library)
+                if args.add or args.remove:
+                    emit({"tags":catalog.configure_vocabulary(LOCAL_OWNER,tuple(parse_cli_tags(args.add or args.remove)),remove=bool(args.remove))})
+                else:
+                    emit({"tags":catalog.vocabulary(LOCAL_OWNER)})
+            elif args.action == "metadata":
+                edit=MetadataEdit(args.source_id,args.version,args.request_id or uuid4().hex,title=args.title,
+                    authors=() if args.clear_authors else tuple(args.author) if args.author is not None else None,
+                    tags=() if args.clear_tags else tuple(parse_cli_tags(args.tag)) if args.tag is not None else None,
+                    published_at=args.published_at,clear_date=args.clear_date)
+                emit(asdict(correct_metadata(library,LOCAL_OWNER,edit)))
             elif args.action == "show":
                 sys.stdout.buffer.write(library.read_markdown(LOCAL_OWNER, args.source_id, version_id=args.version))
             elif args.action == "versions":
