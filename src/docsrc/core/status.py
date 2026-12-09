@@ -26,7 +26,9 @@ def status(library: Library, actor: Actor, collection: str = "reference") -> dic
     batches = count("SELECT count(*) FROM connector_batches b JOIN connector_instances i ON i.id=b.instance_id WHERE i.collection=?")
     stage_cleanup = count("SELECT count(*) FROM stage_payloads WHERE collection=? AND status IN ('writing','cleanup')")
     reviews = count("SELECT count(*) FROM review_requests WHERE collection=? AND status='pending'")
+    transfer=db.execute("SELECT state,transfer_id FROM collection_transfers WHERE collection=?",(collection,)).fetchone()
     return {"installation_id": installation.id, "library": str(installation.library), "collection":collection,
+          "transfer":dict(transfer) if transfer else None,
           "sources": count("SELECT count(*) FROM sources WHERE collection=? AND visibility='active'"),
           "withdrawn_sources": count("SELECT count(*) FROM sources WHERE collection=? AND visibility='withdrawn'"),
           "pending_deletions": deletions,

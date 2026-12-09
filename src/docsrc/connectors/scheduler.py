@@ -112,6 +112,8 @@ class Scheduler:
 
     def _owner(self,actor: Actor,collection: str) -> None:
         actor.require(collection,save=True)
+        from docsrc.core.collections import require_collection_writable
+        require_collection_writable(self.db,collection)
         if not actor.can_manage_identity or not actor.can_review:
             raise CoreError("connector management is not authorized")
 
@@ -235,7 +237,8 @@ class Scheduler:
     def due(self, *, limit: int=1, collections: frozenset[str] | None = None) -> list[str]:
         now=_stamp(self.clock())
         sql="""SELECT i.id FROM connector_instances i JOIN connector_runtime r
-            ON r.instance_id=i.id WHERE i.enabled=1 AND r.due_at<=? AND (r.lease_until IS NULL OR r.lease_until<=?)"""
+            ON r.instance_id=i.id WHERE i.enabled=1 AND r.due_at<=? AND (r.lease_until IS NULL OR r.lease_until<=?)
+            AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)"""
         args: list = [now,now]
         if collections is not None:
             if not collections:

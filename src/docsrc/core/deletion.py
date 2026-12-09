@@ -74,6 +74,8 @@ def _event(library: Library, collection: str, source_id: str, version: str, kind
 def withdraw(library: Library, actor: Actor, source_id: str, expected_version: str,
              collection: str="reference") -> dict:
     _authorize(actor,collection)
+    from .collections import require_collection_writable
+    require_collection_writable(library.db,collection)
     source=_source(library,collection,source_id)
     if source["current_version_id"]!=expected_version:
         raise Conflict("current version changed; inspect before withdrawing")
@@ -290,6 +292,8 @@ def _summary(plan: dict) -> dict:
 
 def delete(library: Library, actor: Actor, source_id: str, digest: str, collection: str="reference") -> dict:
     _authorize(actor,collection)
+    from .collections import require_collection_writable
+    require_collection_writable(library.db,collection)
     db=library.db
     previous=db.execute("SELECT * FROM deletion_operations WHERE source_id=? AND collection=?",
                         (source_id,collection)).fetchone()

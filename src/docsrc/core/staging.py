@@ -19,6 +19,7 @@ from uuid import uuid4
 from docsrc.acquisition.dispatch import acquisition_cache_key, produce, validate_request
 from .acquisition_group import create_group, finish_group, group_row
 from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand, StageReceipt
+from .collections import require_collection_writable
 from .filesystem import checked_dir, fsync_dir, verify, write_new
 from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, fingerprint
 from .prepared import decode_packet, decode_request, encode_packets, encode_request
@@ -89,6 +90,7 @@ class Staging:
                          max_bytes: int) -> dict:
         self._review_permission(actor, collection)
         actor.require(collection, save=True)
+        require_collection_writable(self.db,collection)
         if not actor.can_manage_identity:
             raise CoreError("staging configuration is not authorized")
         if type(max_items) is not int or type(max_bytes) is not int or not 1 <= max_items <= 10000 or not 1 <= max_bytes <= INSTALLATION_BYTES:
@@ -196,6 +198,7 @@ class Staging:
 
     def stage(self, actor: Actor, command: IntakeRequest) -> StageReceipt:
         actor.require(command.collection)
+        require_collection_writable(self.db,command.collection)
         if not (actor.can_stage or actor.can_save):
             raise CoreError("staging is not authorized")
         if command.admission not in {AdmissionPolicy.STAGE, AdmissionPolicy.CLASSIFY}:
@@ -376,6 +379,7 @@ class Staging:
     def review(self, actor: Actor, command: ReviewCommand,
                collection: str = "reference") -> StageReceipt:
         self._review_permission(actor, collection)
+        require_collection_writable(self.db,collection)
         self.recover()
         args = (actor.id,collection,command.request_id)
         require_request(self.db,*args)

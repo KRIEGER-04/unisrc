@@ -51,6 +51,21 @@ def parser() -> argparse.ArgumentParser:
     collection_actions.add_parser("list")
     create = collection_actions.add_parser("create")
     create.add_argument("collection_id")
+    transfer = commands.add_parser("transfer", help="offline verified collection host transfer")
+    transfer_actions = transfer.add_subparsers(dest="transfer_action", required=True)
+    transfer_actions.add_parser("plan")
+    bundle = transfer_actions.add_parser("export")
+    bundle.add_argument("bundle",type=Path)
+    bundle.add_argument("--confirm",required=True,metavar="SNAPSHOT_DIGEST")
+    restore = transfer_actions.add_parser("import")
+    restore.add_argument("bundle",type=Path)
+    restore.add_argument("target",type=Path,help="new root containing state/ and library/")
+    commit = transfer_actions.add_parser("commit")
+    commit.add_argument("handoff",type=Path,help="JSON result of transfer import")
+    activate = transfer_actions.add_parser("activate")
+    activate.add_argument("approval",type=Path,help="JSON result of source transfer commit")
+    abort = transfer_actions.add_parser("abort")
+    abort.add_argument("--confirm",required=True,metavar="TRANSFER_ID")
     init = commands.add_parser("init")
     init.add_argument("--library", type=Path)
     serve = commands.add_parser("serve",help="run the authenticated local service")
@@ -61,6 +76,7 @@ def parser() -> argparse.ArgumentParser:
     issue = auth_actions.add_parser("create")
     issue.add_argument("--role",choices=("owner","capture"),required=True)
     issue.add_argument("--label",required=True)
+    issue.add_argument("--rebind-principal",help="explicitly reissue a historical capture principal after collection activation")
     auth_actions.add_parser("list")
     revoke = auth_actions.add_parser("revoke")
     revoke.add_argument("credential_id")
@@ -377,6 +393,32 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             emit({"id": create_collection(db,args.collection_id,library=installation.library)})
         return 0
     owner = local_installation_actor(db)
+    if args.command == "transfer":
+        from .core.collection_transfer import plan_transfer,export_transfer,commit_transfer,activate_transfer,abort_transfer
+        collection=select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
+        action=args.transfer_action
+        if action=="plan":
+            plan=plan_transfer(library,collection)
+            emit(plan)
+            return int(not plan["can_export"])
+        if action=="export":
+            result=export_transfer(library,collection,args.bundle,args.confirm)
+        elif action=="commit":
+            handoff=json.loads(read_regular(args.handoff,16384))
+            if not isinstance(handoff,dict):
+                raise ValueError("invalid transfer handoff")
+            result=commit_transfer(library,collection,handoff.get("handoff",handoff))
+        elif action=="activate":
+            approval=json.loads(read_regular(args.approval,16384))
+            if not isinstance(approval,dict):
+                raise ValueError("invalid transfer approval")
+            result=activate_transfer(library,collection,approval)
+        elif action=="abort":
+            result=abort_transfer(library,collection,args.confirm)
+        else:
+            raise ValueError("import requires a new target root")
+        emit(result)
+        return 0
     if args.command in {"connectors","poll"}:
         # Explicit connector definitions carry their own destination. Other
         # connector operations default to the collection of the working
@@ -429,7 +471,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         if args.auth_action=="create":
             emit(credentials.create(args.role,args.label,collection=(
                 select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
-                if args.role=="capture" else None)))
+                if args.role=="capture" else None),rebind_principal=args.rebind_principal))
         elif args.auth_action=="list":
             emit(credentials.list())
         elif args.auth_action=="revoke":
@@ -529,6 +571,12 @@ def main(argv: list[str] | None = None) -> int:
                   "coverage": packet.coverage, "structure": structure,
                   "artifacts": [a.manifest() for a in packet.assets]})
             return 0
+        if args.command == "transfer" and args.transfer_action=="import":
+            if args.collection is not None:
+                raise CoreError("import obtains its collection from the verified bundle")
+            from .core.collection_transfer import import_transfer
+            emit(import_transfer(args.bundle,args.target))
+            return 0
         if args.command == "init":
             installation = initialize(args.installation, args.library, collection=args.collection)
             emit({"installation_id": installation.id, "state": str(installation.state),
@@ -538,6 +586,8 @@ def main(argv: list[str] | None = None) -> int:
             with open_installation(args.installation) as (installation, db):
                 return execute(Library(installation,db),args)
         except WriterActive:
+            if args.command=="transfer":
+                raise CoreError("stop this installation's service before collection transfer")
             from .server.local import route_cli
             return route_cli(args.installation,argv)
     except (CoreError, ValueError, OSError, sqlite3.Error) as exc:

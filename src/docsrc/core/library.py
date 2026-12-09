@@ -97,6 +97,8 @@ class Library:
         Existing save intents may recover; only this promotion's reserved
         child commands may start new accepted writes during that fence.
         """
+        from .collections import require_collection_writable
+        require_collection_writable(self.db, collection)
         require_no_deletion(self.db, collection)
         row = self.db.execute("""SELECT promotion_actor,promotion_id FROM stage_candidates
             WHERE collection=? AND state='promoting' LIMIT 1""",(collection,)).fetchone()

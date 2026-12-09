@@ -1,0 +1,253 @@
+"""Portable collection transfer: disposable SQLite/files and offline handoff."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from uuid import uuid4
+
+from docsrc.connectors.base import ScheduleDefinition
+from docsrc.connectors.scheduler import Scheduler
+from docsrc.core.catalog import Catalog
+from docsrc.core.collection_transfer import (
+    abort_transfer, activate_transfer, commit_transfer, export_transfer,
+    import_transfer, plan_transfer,
+)
+from docsrc.core.collections import create_collection, local_collection_actor
+from docsrc.core.commands import Conflict, CoreError, IntakeRequest, ReviewCommand
+from docsrc.core.deletion import delete, plan_delete, withdraw
+from docsrc.core.installation import initialize, open_installation
+from docsrc.core.library import Library
+from docsrc.core.models import (
+    AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata,
+    DocumentPacket, Provenance, SourceIdentity,
+)
+from docsrc.core.staging import Staging
+from docsrc.export.service import ExportOptions, prepare_export
+from docsrc.server.auth import Credentials, AuthenticationError
+from docsrc.server.capture import capture_status, submit
+from test_connectors import FEED
+
+
+NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+def packet(key: str, text: str) -> DocumentPacket:
+    return DocumentPacket(SourceIdentity("fixture", key), DocumentMetadata("Fixture " + key),
+                          ("# " + text + "\n").encode(),
+                          (Artifact("original", "source.txt", "text/plain", text.encode()),),
+                          "full_text", Provenance("fixture", NOW))
+
+
+def command(key: str, text: str, *, request: str | None = None,
+            collection: str = "biology", admission=AdmissionPolicy.AUTO_SAVE) -> IntakeRequest:
+    return IntakeRequest(request or key, collection, admission, packet(key, text))
+
+
+class CollectionTransferTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.state = self.root / "source-state"
+        self.notes = self.root / "source-library"
+        self.bundle = self.root / "bundle"
+        self.target = self.root / "target"
+        initialize(self.state, self.notes, collection="biology")
+        with open_installation(self.state) as (i, db):
+            create_collection(db, "finance", library=i.library)
+
+    def test_complete_scoped_handoff_preserves_state_and_isolation(self) -> None:
+        capture_id = str(uuid4())
+        raw = json.dumps({
+            "schema_version": 2, "capture_id": capture_id, "source_channel": "fixture",
+            "sensitivity": "unknown", "items": [{"item_id": "entry", "text": "captured fixture",
+                "capture_intent": "content_only", "handling_intent": "retain"}],
+        }).encode()
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            bio = local_collection_actor(db, "biology")
+            fin = local_collection_actor(db, "finance")
+            first = lib.save(bio, command("paper", "original biological text"))
+            current = lib.save(bio, command("paper", "updated biological text", request="new"))
+            self.assertEqual(first.source_id, current.source_id)
+            self.assertNotEqual(first.version_id, current.version_id)
+            previous_bytes = lib.read_markdown(bio, first.source_id, "biology", version_id=first.version_id)
+            lib.add_alias(bio, first.source_id, SourceIdentity("fixture", "alias"), "owner evidence", "biology")
+            other = lib.save(fin, command("paper", "finance-private-marker", collection="finance"))
+            (i.library / "biology" / "untracked.txt").write_text("untracked-private-marker")
+            Staging(lib).configure_limits(bio, "biology", max_items=20, max_bytes=1024**2)
+            staged = Staging(lib).stage(bio, command("staged", "private staged fixture", admission=AdmissionPolicy.STAGE))
+            # A locator-only candidate has an owned empty payload directory.
+            empty = Staging(lib).stage(bio, IntakeRequest(
+                "locator", "biology", AdmissionPolicy.STAGE, AcquisitionRequest("https://example.org/paper")))
+            Catalog(lib).configure_vocabulary(bio, ("biology/papers",), collection="biology")
+            gone = lib.save(bio, command("gone", "delete me"))
+            delete(lib, bio, gone.source_id, plan_delete(lib, bio, gone.source_id, "biology")["digest"], "biology")
+            hidden = lib.save(bio, command("hidden", "withdrawn text"))
+            withdraw(lib, bio, hidden.source_id, hidden.version_id, "biology")
+            credentials = Credentials(db)
+            old = credentials.create("capture", "old capture", collection="biology")
+            old_actor = credentials.authenticate(old["token"]).actor
+            captured = submit(lib, old_actor, raw)
+            scheduler = Scheduler(lib, get=lambda *_: FEED, clock=lambda: NOW)
+            config = scheduler.configure(bio, ScheduleDefinition(id="feed", collection="biology",
+                kind="rss", settings={"endpoint": "https://example.org/feed"}, initial_mode="available"))
+            self.assertIsNone(scheduler.poll(bio, "feed")["error_code"])
+            cursor = db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='feed'").fetchone()[0]
+            items = db.execute("SELECT count(*) FROM connector_items").fetchone()[0]
+            self.assertTrue(items)
+            plan = plan_transfer(lib, "biology")
+            self.assertTrue(plan["can_export"], plan)
+            exported = export_transfer(lib, "biology", self.bundle, plan["snapshot_digest"])
+            self.assertEqual(exported["status"], "frozen")
+            # Freeze survives restart; source bytes are retained for reading.
+            self.assertEqual(lib.read_markdown(bio, first.source_id, "biology", version_id=first.version_id), previous_bytes)
+
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            bio = local_collection_actor(db, "biology")
+            fin = local_collection_actor(db, "finance")
+            for action in (
+                lambda: lib.save(bio, command("blocked", "blocked")),
+                lambda: Staging(lib).stage(bio, command("blocked", "blocked", admission=AdmissionPolicy.STAGE)),
+                lambda: Staging(lib).review(bio, ReviewCommand("blocked-review", staged.candidate_id, staged.revision, "discard"), "biology"),
+                lambda: withdraw(lib, bio, current.source_id, current.version_id, "biology"),
+                lambda: delete(lib, bio, current.source_id, "0"*64, "biology"),
+                lambda: Catalog(lib).configure_vocabulary(bio, ("blocked",), collection="biology"),
+                lambda: Scheduler(lib).poll(bio, "feed"),
+                lambda: prepare_export(lib, bio, ExportOptions(checkpoint="blocked"), "biology"),
+                lambda: submit(lib, old_actor, raw),
+            ):
+                with self.assertRaises(Conflict):
+                    action()
+            # The other collection remains independently writable.
+            lib.save(fin, command("finance-new", "another finance document", collection="finance"))
+
+        # A fresh registry contains no unrelated rows, deleted pages, or
+        # credential hashes; the bundle only carries manifest-owned files.
+        db_bytes = (self.bundle / "registry.sqlite3").read_bytes()
+        self.assertNotIn(b"finance-private-marker", db_bytes)
+        self.assertNotIn(old["token"].encode(), db_bytes)
+        self.assertFalse((self.bundle / "library" / other.markdown_path).exists())
+        self.assertFalse((self.bundle / "library" / "biology" / "untracked.txt").exists())
+        with sqlite3.connect(self.bundle / "registry.sqlite3") as bundle_db:
+            self.assertEqual(bundle_db.execute("SELECT id FROM collections").fetchall(), [("biology",)])
+            self.assertEqual(bundle_db.execute("SELECT count(*) FROM service_credentials").fetchone()[0], 0)
+            self.assertEqual(bundle_db.execute("SELECT count(*) FROM library_catalog").fetchone()[0], 0)
+            self.assertEqual(bundle_db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+        restored = import_transfer(self.bundle, self.target)
+        second = import_transfer(self.bundle, self.root / "second-target")
+        self.assertEqual(restored["status"], "incoming")
+        target_state = Path(restored["state"])
+        with open_installation(target_state) as (i, db):
+            lib = Library(i, db)
+            bio = local_collection_actor(db, "biology")
+            self.assertEqual(lib.read_markdown(bio, first.source_id, "biology", version_id=first.version_id), previous_bytes)
+            self.assertEqual(db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='feed'").fetchone()[0], cursor)
+            self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0], items)
+            self.assertEqual(db.execute("SELECT generation FROM connector_instances WHERE id='feed'").fetchone()[0], config["generation"])
+            self.assertEqual(db.execute("SELECT count(*) FROM service_credentials").fetchone()[0], 0)
+            self.assertEqual(Catalog(lib).vocabulary(bio, "biology"), ("biology/papers",))
+            self.assertEqual(Staging(lib).show(bio, empty.candidate_id, "biology")["retrieval"], "unacquired")
+            self.assertEqual(Staging(lib).show(bio, staged.candidate_id, "biology")["state"], "inbox")
+            self.assertTrue(Catalog(lib).search(bio, collection="biology", query="updated biological")["items"])
+            self.assertEqual(capture_status(lib, old_actor, capture_id), captured)
+            with self.assertRaises(Conflict):
+                lib.save(bio, command("blocked", "blocked"))
+            with self.assertRaises(Conflict):
+                activate_transfer(lib, "biology", {**restored["handoff"], "secret": "0"*64})
+            with self.assertRaises(AuthenticationError):
+                Credentials(db).authenticate(old["token"])
+
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            approval = commit_transfer(lib, "biology", restored["handoff"])
+            self.assertEqual(commit_transfer(lib, "biology", restored["handoff"]), approval)
+            with self.assertRaises(Conflict):
+                commit_transfer(lib, "biology", second["handoff"])
+            with self.assertRaises(Conflict):
+                abort_transfer(lib, "biology", exported["transfer_id"])
+            self.assertEqual(db.execute("SELECT state FROM collection_transfers").fetchone()[0], "retired")
+
+        with open_installation(Path(second["state"])) as (i, db):
+            with self.assertRaises(Conflict):
+                activate_transfer(Library(i, db), "biology", approval)
+
+        with open_installation(target_state) as (i, db):
+            lib = Library(i, db)
+            bio = local_collection_actor(db, "biology")
+            self.assertEqual(activate_transfer(lib, "biology", approval)["status"], "active")
+            self.assertEqual(activate_transfer(lib, "biology", approval)["status"], "active")
+            self.assertEqual(db.execute("SELECT count(*) FROM collection_lineage").fetchone()[0], 1)
+            # Reissue a new token for the historical capture actor only by
+            # explicit local owner action; exact old requests can replay.
+            credentials = Credentials(db)
+            rebound = credentials.create("capture", "migrated", collection="biology",
+                                         rebind_principal=old_actor.id)
+            self.assertNotEqual(rebound["token"], old["token"])
+            actor = credentials.authenticate(rebound["token"]).actor
+            self.assertEqual(actor.id, old_actor.id)
+            self.assertEqual(submit(lib, actor, raw), captured)
+            with self.assertRaises(CoreError):
+                lib.save(bio, command("gone", "delete me", request="new-gone"))
+            self.assertEqual(lib.save(bio, command("after", "new authority")).status, "saved")
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_stale_plan_corruption_and_abort(self) -> None:
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            bio = local_collection_actor(db, "biology")
+            receipt = lib.save(bio, command("paper", "first"))
+            before = plan_transfer(lib, "biology")
+            lib.save(bio, command("second", "second"))
+            with self.assertRaises(Conflict):
+                export_transfer(lib, "biology", self.bundle, before["snapshot_digest"])
+            self.assertFalse(self.bundle.exists())
+            plan = plan_transfer(lib, "biology")
+            exported = export_transfer(lib, "biology", self.bundle, plan["snapshot_digest"])
+            self.assertEqual(abort_transfer(lib, "biology", exported["transfer_id"])["status"], "active")
+            lib.save(bio, command("third", "third"))
+            with self.assertRaises(Conflict):
+                commit_transfer(lib, "biology", {})
+        (self.bundle / "library" / receipt.markdown_path).write_bytes(b"corrupt")
+        with self.assertRaises(CoreError):
+            import_transfer(self.bundle, self.target)
+        self.assertFalse(self.target.exists())
+
+    def test_cli_roundtrip_and_connector_blocker(self) -> None:
+        def cli(state: Path, *args: str, ok: bool = True):
+            result = subprocess.run([sys.executable, "-m", "docsrc", "--installation", str(state), *args],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode == 0, ok, result.stderr)
+            return json.loads(result.stdout) if result.stdout else None
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            bio = local_collection_actor(db, "biology")
+            scheduler = Scheduler(lib)
+            config = scheduler.configure(bio, ScheduleDefinition(id="rss", collection="biology",
+                kind="rss", settings={"endpoint": "https://example.org/feed"}))
+            scheduler.control(bio, "rss", config["revision"], enabled=True)
+            self.assertFalse(plan_transfer(lib, "biology")["can_export"])
+            scheduler.control(bio, "rss", config["revision"]+1, enabled=False)
+        plan = cli(self.state, "--collection", "biology", "transfer", "plan")
+        cli(self.state, "--collection", "biology", "transfer", "export", str(self.bundle), "--confirm", plan["snapshot_digest"])
+        imported = cli(self.state, "transfer", "import", str(self.bundle), str(self.target))
+        handoff = self.root / "handoff.json"
+        handoff.write_text(json.dumps(imported))
+        approval = cli(self.state, "--collection", "biology", "transfer", "commit", str(handoff))
+        proof = self.root / "approval.json"
+        proof.write_text(json.dumps(approval))
+        self.assertEqual(cli(Path(imported["state"]), "transfer", "activate", str(proof))["status"], "active")
+        self.assertEqual(cli(Path(imported["state"]), "collections", "list")["items"], ["biology"])
+        self.assertEqual(cli(Path(imported["state"]), "library", "list"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
