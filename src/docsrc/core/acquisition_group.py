@@ -16,7 +16,8 @@ from .commands import Actor, CoreError, IntegrityError, IntakeRequest, MultiRece
 from .filesystem import checked_dir, fsync_dir, write_new
 from .library import Library
 from .prepared import encode_packets, decode_packet
-from .retention import require_identity, require_request
+from .retention import require_identity, require_request, require_active
+from .tweet_reconciliation import choose_source
 from .models import DocumentPacket, SourceIdentity, fingerprint
 
 
@@ -73,6 +74,10 @@ def create_group(library: Library, actor: Actor, command: IntakeRequest, binding
     if packets is not None:
         for packet in packets:
             require_identity(library.db,command.collection,packet.identity)
+            source=library._source(command.collection,packet.identity)
+            source,_,_=choose_source(library,command.collection,packet,source)
+            if source is not None:
+                require_active(library.db,source["id"],command.collection)
     work_id, plan = _store_packets(library, packets) if packets is not None else (None, cached)
     assert plan
     args = (actor.id, command.collection, command.request_id)

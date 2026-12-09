@@ -15,6 +15,7 @@ from .acquisition.dispatch import UnsupportedProfile, produce, url_profile
 from .core.intake import acquire
 from .core.commands import CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand
 from .core.staging import Staging
+from .core.deletion import plan_delete, delete, withdraw, withdrawn
 from .core.installation import default_state, initialize, open_installation
 from .core.library import Library
 from .core.models import AcquisitionRequest, AdmissionPolicy, Artifact, SourceIdentity, fingerprint
@@ -95,9 +96,18 @@ def parser() -> argparse.ArgumentParser:
     inspect.add_argument("--transcription-model")
     inspect.add_argument("--continuous-context", action="store_true")
     commands.add_parser("status", help="inspect registry counts and pending recovery without executing it")
+    withdraw_command=commands.add_parser("withdraw",help="block normal reads/exports while retaining managed bytes")
+    withdraw_command.add_argument("source_id")
+    withdraw_command.add_argument("--version",required=True,help="expected current version")
+    deletion=commands.add_parser("delete",help="plan or explicitly confirm permanent managed-source deletion")
+    deletion.add_argument("source_id")
+    mode=deletion.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--plan",action="store_true")
+    mode.add_argument("--confirm",metavar="PLAN_DIGEST")
     library = commands.add_parser("library")
     actions = library.add_subparsers(dest="action", required=True)
     actions.add_parser("list")
+    actions.add_parser("withdrawn",help="list withdrawn IDs without normal content access")
     search = actions.add_parser("search",help="search the rebuildable keyword/metadata index")
     filters(search)
     search.add_argument("query",nargs="?")
@@ -339,8 +349,20 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         with open_installation(args.installation) as (installation, db):
             library = Library(installation, db)
+            # Planning must not execute existing recovery or modify the registry.
+            if args.command == "delete":
+                if args.plan:
+                    result=plan_delete(library,LOCAL_OWNER,args.source_id)
+                    emit(result)
+                    return int(not result["can_delete"])
+                emit(delete(library,LOCAL_OWNER,args.source_id,args.confirm))
+                return 0
+            if args.command == "withdraw":
+                emit(withdraw(library,LOCAL_OWNER,args.source_id,args.version))
+                return 0
             if args.command == "status":
                 pending = db.execute("SELECT count(*) FROM save_intents").fetchone()[0]
+                deletions = db.execute("SELECT count(*) FROM deletion_operations WHERE status='pending'").fetchone()[0]
                 cleanup = db.execute("SELECT count(*) FROM requests WHERE status IN ('saved','duplicate') AND operation_id IS NOT NULL").fetchone()[0]
                 groups = db.execute("SELECT count(*) FROM acquisition_groups WHERE completed_at IS NULL").fetchone()[0]
                 uncertain_vision = db.execute(
@@ -349,14 +371,16 @@ def main(argv: list[str] | None = None) -> int:
                        WHERE (g.actor,g.collection,g.id)=(a.actor,a.collection,a.id))"""
                 ).fetchone()[0]
                 emit({"installation_id": installation.id, "library": str(installation.library),
-                      "sources": db.execute("SELECT count(*) FROM sources").fetchone()[0],
+                      "sources": db.execute("SELECT count(*) FROM sources WHERE visibility='active'").fetchone()[0],
+                      "withdrawn_sources": db.execute("SELECT count(*) FROM sources WHERE visibility='withdrawn'").fetchone()[0],
+                      "pending_deletions": deletions,
                       "versions": db.execute("SELECT count(*) FROM versions").fetchone()[0],
                       "pending_saves": pending, "pending_save_cleanup": cleanup, "pending_acquisition_groups": groups,
                       "uncertain_vision_attempts": uncertain_vision,
                       "staging": Staging(library).capacity(LOCAL_OWNER),
                       "pending_stage_payload_cleanup": db.execute("SELECT count(*) FROM stage_payloads WHERE status IN ('writing','cleanup')").fetchone()[0],
                       "pending_reviews": db.execute("SELECT count(*) FROM review_requests WHERE status='pending'").fetchone()[0],
-                      "recovery_required": pending + cleanup + groups > 0 or bool(db.execute("SELECT 1 FROM review_requests WHERE status='pending' LIMIT 1").fetchone()) or bool(db.execute("SELECT 1 FROM stage_payloads WHERE status IN ('writing','cleanup') LIMIT 1").fetchone())})
+                      "recovery_required": pending + cleanup + groups + deletions > 0 or bool(db.execute("SELECT 1 FROM review_requests WHERE status='pending' LIMIT 1").fetchone()) or bool(db.execute("SELECT 1 FROM stage_payloads WHERE status IN ('writing','cleanup') LIMIT 1").fetchone())})
                 return 0
             library.recover()
             if args.command in {"save","stage"}:
@@ -373,6 +397,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({k:v for k,v in asdict(result).items() if k!="markdown"}),file=sys.stderr)
             elif args.action == "list":
                 emit(library.list(LOCAL_OWNER))
+            elif args.action == "withdrawn":
+                emit(withdrawn(library,LOCAL_OWNER))
             elif args.action == "search":
                 emit(Catalog(library).search(LOCAL_OWNER,selection(args),query=args.query,limit=args.limit,offset=args.offset))
             elif args.action == "authors":

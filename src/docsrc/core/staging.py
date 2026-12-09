@@ -268,7 +268,8 @@ class Staging:
             if row["state"] == "promoted":
                 result["outputs"] = [dict(r) for r in self.db.execute("""SELECT r.version_id,v.source_id
                     FROM acquisition_requests a JOIN requests r ON (r.actor,r.collection,r.id)=(a.actor,a.collection,a.id)
-                    JOIN versions v ON v.id=r.version_id WHERE a.actor=? AND a.collection=? AND a.parent_id=?
+                    JOIN versions v ON v.id=r.version_id JOIN sources s ON s.id=v.source_id
+                    WHERE a.actor=? AND a.collection=? AND a.parent_id=? AND s.visibility='active'
                     ORDER BY a.ordinal""", (row["promotion_actor"], row["collection"], row["promotion_id"]))]
             return result
         result["submissions"] = [dict(r) for r in self.db.execute("""SELECT actor,admission FROM stage_requests

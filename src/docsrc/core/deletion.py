@@ -19,7 +19,7 @@ from .catalog import clear_projection
 from .commands import Actor, Conflict, CoreError, IntegrityError
 from .deletion_io import directory, exists, inspect_file, path_parts, quarantine, remove_empty, verify_at
 from .models import SourceIdentity, fingerprint
-from .prepared import decode_request, decode_packet
+from .prepared import decode_request
 from .retention import identity_digest
 
 if TYPE_CHECKING:
@@ -221,8 +221,18 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
         files.append(entry)
         if any((r["sha256"],r["size"],r["collection"])!=(first["sha256"],first["size"],collection) for r in refs):
             blockers.append("conflicting ownership: "+path)
-        if any(r["role"]=="markdown" for r in refs) and (not exclusive or len(refs)!=1):
-            blockers.append("canonical Markdown has conflicting owners: "+path)
+        if any(r["role"]=="markdown" for r in refs):
+            if not exclusive or len(refs)!=1:
+                blockers.append("canonical Markdown has conflicting owners: "+path)
+            parts=path_parts(path)
+            if (len(parts)!=4 or parts[0]!=collection or parts[2]!=source_id or
+                    parts[3] not in {"document.md",".version-"+first["owner"]+".md"}):
+                blockers.append("unexpected canonical Markdown path: "+path)
+        else:
+            parts=path_parts(path)
+            if len(parts)!=4 or parts[:3]!=(".docsrc","assets",collection) or not re.fullmatch(
+                    re.escape(first["sha256"])+r"(?:\.[a-z0-9]+)?",parts[3]):
+                blockers.append("unexpected content-addressed artifact path: "+path)
     groups=[]
     group_keys=sorted({(r["actor"],r["parent_id"]) for r in requests if r["parent_id"]})
     for actor_id,parent in group_keys:
@@ -323,6 +333,16 @@ def _remove_file(library: Library, operation: str, row, qparts: tuple[str,...]) 
         with db:
             db.execute("UPDATE deletion_files SET phase=? WHERE operation_id=? AND ordinal=?",
                        (value,operation,row["ordinal"]))
+    # A crash after removing an empty private staging directory but before
+    # committing the final registry purge is safe to resume.
+    if row["root"]=="state" and phase=="done" and len(parts)==3 and parts[0]=="staging":
+        with directory(root,("staging",)) as staging_fd:
+            absent=not exists(staging_fd,parts[1])
+        if absent:
+            with directory(root,qparts) as qfd:
+                if exists(qfd,target):
+                    raise IntegrityError("completed private deletion still has quarantine bytes")
+            return
     with directory(root,parts[:-1]) as parent,directory(root,qparts) as qfd:
         if phase=="pending":
             if exists(qfd,target):
@@ -349,7 +369,7 @@ def _remove_file(library: Library, operation: str, row, qparts: tuple[str,...]) 
             if exists(qfd,target):
                 verify_at(qfd,target,row["sha256"],row["size"],exclusive=True)
                 os.unlink(target,dir_fd=qfd)
-                os.fsync(qfd)
+            os.fsync(qfd)
             transition("done")
         elif phase=="done" and exists(qfd,target):
             raise IntegrityError("completed deletion quarantine unexpectedly occupied")
