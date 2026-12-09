@@ -118,7 +118,7 @@ const assert = require("node:assert/strict");
     await page.locator("#collection-select").selectOption("reference");
     await page.waitForFunction(()=>document.getElementById("collection-select").value==="reference");
     await page.getByRole("button",{name:"Library",exact:true}).click();
-    await page.locator("#library-results").filter({hasText:/No (matching |saved )?documents|No sources|No results/}).waitFor();
+    await page.locator("#library-results").filter({hasText:"No matching saved sources."}).waitFor();
     await page.getByRole("button",{name:"Sign out",exact:true}).click();
     await page.getByLabel("Access token").waitFor();
     assert.deepEqual(errors,[]);
