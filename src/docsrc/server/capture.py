@@ -1,0 +1,383 @@
+"""Thin CaptureRequest/v2 adapter. Receipts derive from the shared registry.
+
+Only exact supplied bytes and authorized retrieval enter the core. The
+capture row binds wire bytes and keeps human notes outside portable Markdown.
+"""
+from __future__ import annotations
+
+import base64
+from dataclasses import asdict, replace
+from datetime import datetime, timezone
+import json
+import re
+from typing import Annotated, Literal
+from uuid import UUID, uuid5, NAMESPACE_URL
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+
+from docsrc.acquisition.dispatch import resolve_profile, validate_request
+from docsrc.acquisition.images import validate_image
+from docsrc.acquisition.network import clean_url
+from docsrc.acquisition.render import markdown_text
+from docsrc.acquisition.tweet_identity import live_status_id
+from docsrc.acquisition.media_native import video_id
+from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest
+from docsrc.core.intake import acquire
+from docsrc.core.library import Library
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint, sha256
+from docsrc.core.retention import require_active, require_request
+from .auth import AuthorizationError
+
+MAX_REQUEST=2*1024**2
+MAX_IMAGE=8*1024**2
+MAX_IMAGE_REQUEST=12*1024**2
+ID=Annotated[str,StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$")]
+Confidence=Literal["unassessed","low","medium","high"]
+
+
+class Strict(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+
+
+class Assessment(Strict):
+    confidence: Confidence="unassessed"
+    rationale: str | None=Field(default=None,max_length=2000)
+
+
+class Context(Strict):
+    user_note: str | None=Field(default=None,max_length=2000)
+    tags: list[ID]=Field(default_factory=list,max_length=20)
+
+
+class Snapshot(Strict):
+    scope: Literal["selection","article_extract","visible_post","visible_thread_excerpt"]
+    format: Literal["text","markdown"]
+    content: str=Field(min_length=1,max_length=1048576)
+    extractor: ID
+    extractor_version: str=Field(min_length=1,max_length=100)
+    truncated: bool=False
+    warnings: list[ID]=Field(default_factory=list,max_length=20)
+
+
+class Item(Strict):
+    item_id: ID
+    kind: Literal["web_capture"] | None=None
+    locator: str | None=Field(default=None,max_length=2048)
+    text: str | None=Field(default=None,min_length=1,max_length=16384)
+    snapshot: Snapshot | None=None
+    capture_intent: Literal["auto","link_only","url_only","bookmark","page","selection","content_only"] | None=None
+    acquisition_policy: Literal["none","server_if_allowed"] | None=None
+    profile_hint: Literal["article","tweet","youtube","pdf","generic"] | None=None
+    metadata: dict[str,str]=Field(default_factory=dict,max_length=20)
+    handling_intent: Literal["retain","stage"]="retain"
+    user_assessment: Assessment | None=None
+    observed_at: str | None=Field(default=None,max_length=80)
+
+
+class Capture(Strict):
+    schema_version: Literal[2]
+    capture_id: str=Field(max_length=36)
+    source_channel: ID
+    requested_destination: ID
+    sensitivity: Literal["public","unknown","restricted"]
+    submitted_at: str | None=Field(default=None,max_length=80)
+    context: Context | None=None
+    items: list[Item]=Field(min_length=1,max_length=1)
+
+
+class ImageCapture(Strict):
+    capture_id: str=Field(max_length=36)
+    requested_destination: ID
+    sensitivity: Literal["public","unknown","restricted"]
+    filename: str=Field(max_length=180)
+    media_type: Literal["image/png","image/jpeg"]
+    content_base64: str=Field(max_length=11*1024**2)
+    handling_intent: Literal["retain","stage"]="stage"
+    profile: Literal["image","tweet-screenshot","clipping"]="image"
+    vision_model: str | None=Field(default=None,max_length=150)
+
+
+def _uuid(value: str) -> str:
+    try:
+        result=str(UUID(value))
+    except (ValueError,AttributeError) as exc:
+        raise ValueError("invalid capture UUID") from exc
+    if result!=value.lower() or len(value)!=36:
+        raise ValueError("capture ID must be a canonical UUID")
+    return result
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _timestamp(value: str | None) -> datetime:
+    if value is None:
+        return datetime.now(timezone.utc)
+    dt=datetime.fromisoformat(value.replace("Z","+00:00"))
+    if dt.utcoffset() is None:
+        raise ValueError("capture timestamp must include a timezone")
+    return dt
+
+
+def _bounded(value: str | None,limit: int) -> str | None:
+    if value is not None and (len(value.encode("utf-8"))>limit or "\x00" in value):
+        raise ValueError("capture field exceeds byte budget or contains NUL")
+    return value
+
+
+def _validate_destination(actor: Actor,collection: str) -> None:
+    if collection!="reference" or collection not in actor.collections or not (actor.can_save or actor.can_stage):
+        raise AuthorizationError("capture destination is not authorized")
+
+
+def capabilities(actor: Actor, *, capture_only: bool) -> dict:
+    profiles=["explicit_bookmark","browser_snapshot","https_plain_text","https_html","https_pdf",
+              "public_focal_post","public_caption_track"]
+    destinations=[c for c in sorted(actor.collections) if c=="reference"]
+    return {"schema":"CaptureCapabilities/v2","status":"CaptureStatus/v2","protocol_versions":[2],
+            "capture_only":capture_only,"destinations":destinations,"destination_profiles":[
+                {"id":c,"kind":"reference","profiles":profiles,"acquisition_policies":["none","server_if_allowed"],
+                 "sensitivity":["public","unknown","restricted"]} for c in destinations],
+            "inputs":["text","explicit_bookmark","browser_snapshot"],
+            "acquisition_policies":["none","server_if_allowed"],"retrieval_profiles":profiles[2:],
+            "processing_states":["queued","leased","registered","needs_review","needs_reconciliation","failed","dismissed","blocked_clinical"],
+            "stage":True,"assessment":"SourceAssessment/v1","dashboard_path":"/",
+            "limits":{"selection_bytes":65536,"snapshot_bytes":1048576,"request_bytes":MAX_REQUEST,
+                      "metadata_fields":20,"image_bytes":MAX_IMAGE}}
+
+
+def _packet(item: Item, locator: str | None, scope: str, tags: tuple[str,...],
+            observed: datetime, provenance: Artifact) -> DocumentPacket:
+    snapshot=item.snapshot
+    text=snapshot.content if snapshot else item.text
+    if text is None or not text.strip():
+        raise ValueError("capture has no supplied text")
+    limit=65536 if scope=="selection" else (1048576 if snapshot else 16384)
+    text=_bounded(text,limit)
+    assert text is not None
+    data=text.encode()
+    # Supplied snapshots are observations, not independently verified full
+    # provider records. A partial browser snapshot must not replace a complete
+    # native tweet or transcript. Later identity reconciliation is explicit.
+    identity=SourceIdentity("browser_snapshot",fingerprint({"locator":locator,"scope":scope,"sha256":sha256(data)}))
+    name="browser.md" if snapshot and snapshot.format=="markdown" else "browser.txt"
+    title=item.metadata.get("title") or ("Browser capture" if locator else "Supplied text")
+    author=item.metadata.get("author")
+    coverage="excerpt" if scope=="selection" else ("full_text" if locator is None else "partial")
+    return DocumentPacket(identity,DocumentMetadata(title,locator,(author,) if author else (),item.metadata.get("published_at"),tags),
+                          (markdown_text(text)+"\n").encode(),
+                          (Artifact("original",name,"text/markdown" if name.endswith(".md") else "text/plain",data),),
+                          coverage,Provenance("browser-supplied",observed,"unverified supplied representation"),(provenance,))
+
+
+def _prepare(capture: Capture,actor: Actor) -> tuple[IntakeRequest,dict]:
+    collection=capture.requested_destination
+    _validate_destination(actor,collection)
+    capture_id=_uuid(capture.capture_id)
+    _timestamp(capture.submitted_at)
+    item=capture.items[0]
+    context=capture.context or Context()
+    assessment=item.user_assessment or Assessment()
+    _bounded(context.user_note,2000)
+    _bounded(assessment.rationale,2000)
+    observed=_timestamp(item.observed_at)
+    if any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}",k) or len(v.encode())>512 or "\x00" in v
+           for k,v in item.metadata.items()):
+        raise ValueError("invalid capture metadata")
+    locator=clean_url(item.locator) if item.locator else None
+    if "canonical_url" in item.metadata:
+        clean_url(item.metadata["canonical_url"])
+    if item.profile_hint=="tweet":
+        if not locator or item.metadata.get("status_id",live_status_id(locator))!=live_status_id(locator):
+            raise ValueError("tweet observation identity mismatch")
+    if item.profile_hint=="youtube":
+        if not locator or item.metadata.get("video_id",video_id(locator))!=video_id(locator):
+            raise ValueError("video observation identity mismatch")
+    if item.text is not None and item.snapshot is not None:
+        raise ValueError("select one supplied representation")
+    has_content=item.text is not None or item.snapshot is not None
+    intent=item.capture_intent or ("auto" if locator and has_content else "content_only" if has_content else "link_only")
+    retrieval=item.acquisition_policy=="server_if_allowed"
+    if item.acquisition_policy is None and intent=="url_only":
+        retrieval=True
+    if intent=="bookmark" and (retrieval or has_content):
+        raise ValueError("bookmark never retrieves or accepts a snapshot")
+    if intent in {"link_only","url_only","bookmark"} and (not locator or has_content):
+        raise ValueError("locator-only capture cannot contain content")
+    if intent=="url_only" and not retrieval:
+        raise ValueError("URL-only requests retrieval")
+    if intent=="content_only" and (locator or retrieval or item.text is None):
+        raise ValueError("content-only requires standalone supplied text")
+    if intent in {"page","selection"} and (not locator or item.snapshot is None):
+        raise ValueError("page or selection requires a supplied snapshot and locator")
+    if not locator and not has_content:
+        raise ValueError("capture requires URL or supplied text")
+    if intent=="selection" and (item.snapshot.scope!="selection" or item.snapshot.format!="text" or item.snapshot.truncated or retrieval):
+        raise ValueError("selection must be exact, untruncated and not replaced by retrieval")
+    if item.snapshot and item.snapshot.scope=="selection" and intent!="selection":
+        raise ValueError("selection requires explicit selection intent")
+    if retrieval and (not locator or (has_content and capture.sensitivity!="public")):
+        raise ValueError("restricted/unknown snapshots cannot authorize server retrieval")
+    if intent=="auto" and capture.sensitivity!="public":
+        raise ValueError("unknown or restricted capture requires an explicit intent")
+    if intent=="auto" and not has_content and not retrieval:
+        raise ValueError("auto capture needs content or authorized retrieval")
+    scope=item.snapshot.scope if item.snapshot else "supplied_text" if has_content else "retrieved" if retrieval else "bookmark"
+    tags=tuple(context.tags)
+    evidence={"source_channel":capture.source_channel,"observed_at":observed.isoformat(),
+              "scope":scope,"metadata":item.metadata,"sensitivity":capture.sensitivity}
+    if item.snapshot:
+        evidence["snapshot"]={k:v for k,v in item.snapshot.model_dump().items() if k!="content"}
+    artifact=Artifact("capture_observation","capture.json","application/json",json.dumps(evidence,ensure_ascii=True,sort_keys=True).encode())
+    admission=AdmissionPolicy.STAGE if item.handling_intent=="stage" else AdmissionPolicy.AUTO_SAVE
+    if retrieval:
+        extras=[artifact]
+        if has_content:
+            p=_packet(item,locator,scope,tags,observed,artifact)
+            extras.extend(p.assets)
+        value=AcquisitionRequest(locator,profile="auto",tags=tags,observation_assets=tuple(extras))
+        # Do not grant hosted model access or arbitrary provider profiles
+        # through a browser capture. Shared URL dispatch owns retrieval.
+        if resolve_profile(value) not in {"website","tweet","youtube"}:
+            raise ValueError("browser capture retrieval profile not enabled")
+        validate_request(value)
+    elif has_content:
+        value=_packet(item,locator,scope,tags,observed,artifact)
+    else:
+        value=AcquisitionRequest(locator,profile="bookmark",tags=tags,observation_assets=(artifact,))
+        validate_request(value)
+    request=IntakeRequest("capture-"+capture_id,collection,admission,value)
+    return request,{"capture_id":capture_id,"client_item_id":item.item_id,"handling":item.handling_intent,
+                    "scope":scope,"retrieval":retrieval,"confidence":assessment.confidence,
+                    "note":context.user_note,"rationale":assessment.rationale}
+
+
+def _prepare_image(capture: ImageCapture,actor: Actor) -> tuple[IntakeRequest,dict]:
+    _validate_destination(actor,capture.requested_destination)
+    cid=_uuid(capture.capture_id)
+    if capture.profile!="image" and capture.handling_intent!="stage":
+        raise ValueError("semantic image submission requires private staging and explicit reviewer approval")
+    if capture.vision_model is not None and capture.profile=="image":
+        raise ValueError("local OCR does not accept a hosted model")
+    try:
+        data=base64.b64decode(capture.content_base64,validate=True)
+    except ValueError as exc:
+        raise ValueError("invalid image encoding") from exc
+    if not data or len(data)>MAX_IMAGE:
+        raise ValueError("image exceeds byte budget")
+    artifact=Artifact("original",capture.filename,capture.media_type,data)
+    validate_image(artifact)
+    value=AcquisitionRequest(profile=capture.profile,file=artifact,vision_model=capture.vision_model)
+    validate_request(value)
+    admission=AdmissionPolicy.STAGE if capture.handling_intent=="stage" else AdmissionPolicy.AUTO_SAVE
+    return IntakeRequest("capture-"+cid,capture.requested_destination,admission,value),{
+        "capture_id":cid,"client_item_id":"1","handling":capture.handling_intent,
+        "scope":"image","retrieval":False,"confidence":"unassessed","note":None,"rationale":None}
+
+
+def _capture_row(library: Library,actor: Actor,cid: str):
+    return library.db.execute("SELECT * FROM capture_requests WHERE actor=? AND collection='reference' AND capture_id=?",
+                              (actor.id,cid)).fetchone()
+
+
+def capture_status(library: Library,actor: Actor,capture_id: str) -> dict | None:
+    actor.require("reference")
+    cid=_uuid(capture_id)
+    row=_capture_row(library,actor,cid)
+    if row is None:
+        return None
+    db=library.db
+    args=(actor.id,row["collection"],row["core_id"])
+    result={"item_id":str(uuid5(NAMESPACE_URL,actor.id+":"+cid)),"client_item_id":row["client_item_id"],
+            "processing_state":"needs_reconciliation","handling_intent":row["handling"],
+            "disposition":"staged" if row["handling"]=="stage" else "retained","reference_state":"unknown",
+            "already_saved":False,"publication_state":"unknown","accepted_scope":row["accepted_scope"],
+            "assessment":{"confidence":row["confidence"]},"retrieval_state":"requested" if row["retrieval"] else "not_requested",
+            "coverage":None,"reason_code":"not_finalized","native_commit_verified":False,"retryable":False,
+            "source_version_id":None,"delivery_state":"not_released","updated_at":row["received_at"],
+            "payload_available":False,"retention":"unavailable","revision":None}
+    if db.execute("SELECT 1 FROM revoked_requests WHERE actor=? AND collection=? AND id=?",args).fetchone():
+        result.update(processing_state="dismissed",reference_state="unavailable",retention="deleted",
+                      reason_code="deleted",delivery_state="revoked",assessment={"confidence":"unassessed"})
+    else:
+        stage=db.execute("""SELECT c.* FROM stage_requests r JOIN stage_candidates c ON c.id=r.candidate_id
+            WHERE r.actor=? AND r.collection=? AND r.id=?""",args).fetchone()
+        receipt_args=args
+        if stage is not None:
+            state=stage["state"]
+            result.update(updated_at=stage["updated_at"],revision=stage["revision"],
+                          disposition="filtered" if state=="filtered" else "staged")
+            if state in {"discarded","discarding"}:
+                result.update(processing_state="dismissed",reference_state="not_saved",retention="deleted",
+                              reason_code="discarded",assessment={"confidence":"unassessed"})
+                receipt_args=None
+            elif state=="promoted":
+                receipt_args=(stage["promotion_actor"],row["collection"],stage["promotion_id"])
+            else:
+                result.update(processing_state="needs_review",reference_state="staged",retention="available",
+                              payload_available=True,reason_code=None,
+                              retrieval_state="complete" if stage["retrieval"]=="ready" else
+                              "failed" if stage["retrieval"] in {"failed","uncertain"} else result["retrieval_state"])
+                receipt_args=None
+        if receipt_args:
+            records=db.execute("""SELECT r.id,r.status,v.id AS version_id,v.coverage,s.visibility
+                FROM requests r JOIN versions v ON v.id=r.version_id JOIN sources s ON s.id=v.source_id
+                WHERE r.actor=? AND r.collection=? AND r.id=?""",receipt_args).fetchall()
+            if not records and db.execute("""SELECT 1 FROM acquisition_groups
+                WHERE actor=? AND collection=? AND id=? AND completed_at IS NOT NULL""",receipt_args).fetchone():
+                records=db.execute("""SELECT r.id,r.status,v.id AS version_id,v.coverage,s.visibility
+                    FROM acquisition_requests a JOIN requests r ON (a.actor,a.collection,a.id)=(r.actor,r.collection,r.id)
+                    JOIN versions v ON v.id=r.version_id JOIN sources s ON s.id=v.source_id
+                    WHERE a.actor=? AND a.collection=? AND a.parent_id=? ORDER BY a.ordinal""",receipt_args).fetchall()
+            if records and any(r["visibility"]!="active" for r in records):
+                result.update(processing_state="dismissed",reference_state="withdrawn",retention="unavailable",
+                              reason_code="withdrawn",delivery_state="revoked")
+            elif records:
+                # Verify exact version manifests before asserting acceptance.
+                try:
+                    for r in records:
+                        library._verify_version(r["version_id"])
+                except (CoreError,OSError):
+                    result.update(reason_code="integrity_conflict")
+                else:
+                    result.update(processing_state="registered",reference_state="saved",disposition="retained",
+                                  native_commit_verified=True,already_saved=all(r["status"]=="duplicate" for r in records),
+                                  coverage=records[0]["coverage"] if len(records)==1 else None,
+                                  source_version_id=str(UUID(records[0]["version_id"])) if len(records)==1 else None,
+                                  retrieval_state="complete" if row["retrieval"] else "not_requested",
+                                  delivery_state="not_configured",reason_code=None,payload_available=True,retention="available")
+    return {"schema":"CaptureStatus/v2","capture_id":cid,"request_key":cid,"destination":row["collection"],
+            "received_at":row["received_at"],"items":[result]}
+
+
+def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict:
+    try:
+        model=(ImageCapture if image else Capture).model_validate_json(raw)
+    except ValidationError as exc:
+        raise ValueError("invalid capture contract") from exc
+    command,meta=_prepare_image(model,actor) if image else _prepare(model,actor)
+    db=library.db
+    row=_capture_row(library,actor,meta["capture_id"])
+    binding=sha256(raw)
+    if row is not None and row["binding"]!=binding:
+        raise Conflict("capture ID already binds different serialized bytes")
+    if row is None:
+        args=(actor.id,command.collection,command.request_id)
+        if any(db.execute(f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?",args).fetchone()
+               for table in ("requests","acquisition_requests","stage_requests","review_requests","revoked_requests")):
+            raise Conflict("capture request ID already reserved")
+        with db:
+            db.execute("INSERT INTO capture_requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (actor.id,command.collection,meta["capture_id"],command.request_id,binding,
+                        meta["client_item_id"],meta["handling"],meta["scope"],int(meta["retrieval"]),
+                        meta["confidence"],meta["note"],meta["rationale"],_now()))
+    else:
+        status=capture_status(library,actor,meta["capture_id"])
+        if status["items"][0]["processing_state"] in {"registered","needs_review","dismissed"}:
+            return status
+    acquire(library,actor,command)
+    status=capture_status(library,actor,meta["capture_id"])
+    if status is None or status["items"][0]["processing_state"]=="needs_reconciliation":
+        raise IntegrityError("capture outcome requires reconciliation")
+    return status
