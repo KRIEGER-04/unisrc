@@ -225,10 +225,30 @@ def run(cmd, *, capture=False):
     return subprocess.run(cmd, **kw)
 
 
+def library_root_valid(root: Path, vault_id: str | None = None) -> bool:
+    """A deliberately bound plain library or an existing Obsidian vault."""
+    marker = root / ".docsrc-library"
+    if marker.is_symlink():
+        return False
+    if marker.exists():
+        try:
+            if not marker.is_file() or marker.stat().st_size > 4096:
+                return False
+            data = json.loads(marker.read_bytes())
+            return (data.get("schema") == "DocsrcLibrary/v1"
+                    and bool(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}", data["vault_id"]))
+                    and bool(re.fullmatch(r"[a-f0-9]{32}", data["library_id"]))
+                    and (vault_id is None or data["vault_id"] == vault_id))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False
+    obsidian = root / ".obsidian"
+    return obsidian.is_dir() and not obsidian.is_symlink()
+
+
 def vault_root() -> Path:
     root = Path.cwd().resolve()
-    if not (root / ".obsidian").exists():
-        die("run from the Obsidian vault root")
+    if not library_root_valid(root):
+        die("run from the Obsidian vault or explicitly initialized Docsrc library root")
     return root
 
 
@@ -1923,11 +1943,8 @@ def get_vision_base_url() -> str:
 
 def current_vault_config_path() -> Path:
     root = Path.cwd().resolve()
-    if not (root / ".obsidian").exists():
-        die(
-            "vision provider chain is vault-local; run this command from the "
-            "Obsidian vault root"
-        )
+    if not library_root_valid(root):
+        die("vision provider chain is library-local; run from the configured library root")
     state = root / "reference" / ".ingest"
     state.mkdir(parents=True, exist_ok=True)
     return state / "config.json"
@@ -2408,7 +2425,7 @@ esac
 def completion_vault_root() -> Path | None:
     """Return cwd only when it is a valid vault root; never emit errors."""
     root = Path.cwd().resolve()
-    return root if (root / ".obsidian").exists() else None
+    return root if library_root_valid(root) else None
 
 
 def completion_book_roots() -> list[dict]:
@@ -2794,7 +2811,7 @@ def config_command(argv) -> None:
             marker = " (default)" if item.get("name") == section.get("default_root") else ""
             print(f"  {item.get('name')}: {item.get('path')}{marker}")
         root = Path.cwd().resolve()
-        if (root / ".obsidian").exists():
+        if library_root_valid(root):
             cfg_path = root / "reference" / ".ingest" / "config.json"
             try:
                 vcfg = json.loads(cfg_path.read_text())
@@ -14435,8 +14452,8 @@ def sx_line(value):
 
 def sx_root(value):
     root = Path(value).expanduser().resolve()
-    if not (root/'.obsidian').is_dir():
-        raise ValueError('Run from the Obsidian vault root, or specify --vault PATH')
+    if not library_root_valid(root):
+        raise ValueError('Run from the Obsidian vault or initialized Docsrc library root, or specify --vault PATH')
     return root
 
 

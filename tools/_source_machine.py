@@ -278,7 +278,7 @@ def capture(ingestor: ModuleType, args, base: dict) -> dict:
 
 def locked(ingestor,args,base,data,operation):
     root = Path.cwd().resolve()
-    if (root / ".obsidian").is_symlink() or not (root / ".obsidian").is_dir():
+    if not ingestor.library_root_valid(root, args.vault_id):
         raise MachineError("rejected", "invalid_vault_root")
     paths = ingestor.vault_paths(root)
     for directory in (root / "reference", paths["state"], paths["documents"], paths["doc_raw"]):
@@ -308,6 +308,8 @@ def run(argv: list[str], ingestor: ModuleType) -> int:
     parser = argparse.ArgumentParser(prog=f"{command} machine")
     commands = parser.add_subparsers(dest="kind", required=True)
     commands.add_parser("capabilities", help="List qualified local machine operations")
+    initialize = commands.add_parser("init-library", help="Bind this directory as an ordinary Docsrc library")
+    initialize.add_argument("--vault-id", required=True)
     document = commands.add_parser("document", help="Capture one local UTF-8 .txt file")
     document.add_argument("--vault-id", required=True)
     document.add_argument("--request-id", required=True)
@@ -358,10 +360,36 @@ def run(argv: list[str], ingestor: ModuleType) -> int:
         from _source_profiles import capabilities
         print(json_bytes({
             "bundle":capabilities(), "type": "SourceCapabilities/v1", "receipt": "IngestResult/v1",
-            "commands": ["document", "inventory", "observe","bundle","receipt","document-receipt","web-check","provider-plan","provider-fetch","screenshot-notes"],
+            "commands": ["document", "inventory", "observe","bundle","receipt","document-receipt","web-check","provider-plan","provider-fetch","screenshot-notes","init-library"],
             "document": {"suffixes": [".txt"], "encoding": "utf-8", "max_bytes": MAX_SOURCE_BYTES},
         }).decode(), end="")
         return 0
+    if args.kind == "init-library":
+        from uuid import uuid4
+        root = Path.cwd().resolve()
+        marker = root / ".docsrc-library"
+        try:
+            if not OPAQUE_ID.fullmatch(args.vault_id) or marker.is_symlink():
+                raise ValueError("invalid library binding")
+            if not marker.exists():
+                if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+                    raise ValueError("library root must be private and owner-controlled")
+                value = {"schema": "DocsrcLibrary/v1", "vault_id": args.vault_id, "library_id": uuid4().hex}
+                with tempfile.TemporaryDirectory(dir=root) as work:
+                    staged = Path(work) / "marker"
+                    write_file(staged, json_bytes(value))
+                    try:
+                        os.link(staged, marker)
+                    except FileExistsError:
+                        pass
+                fsync_dir(root)
+            if not ingestor.library_root_valid(root, args.vault_id):
+                raise ValueError("existing library assignment differs")
+            print(json_bytes(read_json(marker)).decode(), end="")
+            return 0
+        except (OSError, ValueError, KeyError, TypeError):
+            print('{"error":{"code":"library_binding_conflict"}}')
+            return 2
     if args.kind == "provider-fetch":
         from _source_web import acquire, NoCaptionTrack
         import subprocess

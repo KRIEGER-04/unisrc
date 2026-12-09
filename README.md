@@ -63,3 +63,7 @@ YouTube transcript notes require a retrieved caption track with readable, timed 
 - `docget`: acquire, convert, register, maintain and diagnose library content; the machine acquisition/receipt protocol remains unchanged.
 - `docexport author HANDLE`, `docexport --query TEXT`, `docexport timeline HANDLE`: export the same canonical Markdown from the vault. Machine readers can use `docexport machine inventory` and `docexport machine observe`. The export path does not initialize or update the vault database; an explicit export checkpoint may write checkpoint metadata.
 - `docget completion zsh` and `docexport completion zsh` emit completions. Keep the entire tools directory on PATH. Old commands remain compatible with existing automations and plugin configurations. Existing vault layout, generator/provenance labels and `~/.config/ingest-source/config.json` are deliberately unchanged.
+
+## Headless Markdown libraries
+
+For an ordinary directory with no Obsidian installation or configuration, create a private directory, enter it and run `docget machine init-library --vault-id LIBRARY_ID`. This creates a bound `.docsrc-library` marker, never an Obsidian profile. Existing Obsidian roots still work. The marker preserves the assignment across moves and rejects mismatched machine vault IDs. `docget` and `docexport` use the same reference tree and native ledger. Preserve the marker, ledger and immutable machine receipts during backup. Docbroker can bind this same root for exact-version storage; do not create another library just for the broker.

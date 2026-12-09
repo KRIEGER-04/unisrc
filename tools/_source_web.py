@@ -187,8 +187,8 @@ def acquire(core, profile, locator, language, directory):
     if profile == "public_focal_post":
         expected = core.live_status_id(locator)
         root = Path.cwd()
-        if (root / ".obsidian").is_symlink() or not (root / ".obsidian").is_dir():
-            raise ValueError("tweet acquisition requires an existing vault")
+        if not core.library_root_valid(root):
+            raise ValueError("tweet acquisition requires an existing library")
         settings = core.live_tweet_settings(root)
         fetched = core.LiveTweetFetcher(root, settings).fetch(locator)
         if core.live_status_id(fetched["url"]) != expected:

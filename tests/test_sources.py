@@ -71,6 +71,27 @@ class SourcesTest(unittest.TestCase):
         self.assertEqual(len(data), output["bytes"])
         return data
 
+    def test_plain_library_requires_explicit_binding(self):
+        plain = self.workspace / "plain"
+        plain.mkdir(mode=0o700)
+        result, rejected = self.capture(cwd=plain)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(rejected["error"]["code"], "invalid_vault_root")
+        initialized = self.invoke("machine", "init-library", "--vault-id", "test-vault", cwd=plain)
+        self.assertEqual(initialized.returncode, 0, initialized.stderr)
+        self.assertFalse((plain / ".obsidian").exists())
+        result, receipt = self.capture(cwd=plain)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(receipt["status"], "created")
+        observed = self.invoke("machine", "observe", receipt["outputs"][1]["vault_relative_path"], cwd=plain, executable="docexport")
+        self.assertEqual(observed.returncode, 0, observed.stderr)
+        conflict = self.invoke("machine", "init-library", "--vault-id", "other-vault", cwd=plain)
+        self.assertNotEqual(conflict.returncode, 0)
+        (plain / ".docsrc-library").write_text("{}")
+        result, rejected = self.capture(cwd=plain)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(rejected["error"]["code"], "invalid_vault_root")
+
     def test_create_replay_duplicate_and_immutable_note_after_edit(self):
         result, first = self.capture(env={**self.env, "INGEST_VISION_MODEL": "forbidden-model"})
         self.assertEqual(result.returncode, 0, result.stderr)
