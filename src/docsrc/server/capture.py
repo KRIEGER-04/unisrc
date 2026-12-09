@@ -22,7 +22,7 @@ from docsrc.acquisition.render import markdown_text
 from docsrc.acquisition.tweet_identity import live_status_id
 from docsrc.acquisition.media_native import video_id
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest
-from docsrc.core.collections import select_collection
+from docsrc.core.collections import select_collection, require_collection_writable
 from docsrc.core.intake import acquire
 from docsrc.core.library import Library
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint, sha256
@@ -384,6 +384,7 @@ def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict
         _validate_destination(actor,model.requested_destination)
     collection=select_collection(actor.collections,model.requested_destination)
     _validate_destination(actor,collection)
+    require_collection_writable(library.db,collection)
     model=model.model_copy(update={"requested_destination":collection})
     cid=_uuid(model.capture_id)
     db=library.db
