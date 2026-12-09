@@ -114,6 +114,10 @@ def validate_request(request: AcquisitionRequest) -> str:
         reddit_id(request.locator)
     if profile in {"feed", "podcast"}:
         feed_endpoint(request.locator)
+    if any(a.role == "feed_response" for a in request.evidence) and profile not in {"feed", "podcast"}:
+        raise ValueError("supplied feed response requires a feed or podcast profile")
+    if profile == "feed" and any(a.role == "transcript" for a in request.evidence):
+        raise ValueError("supplied episode transcript requires a podcast profile")
     if profile == "podcast" and request.episode is None:
         raise ValueError("podcast requires --episode GUID or permalink")
     if profile != "podcast" and (request.episode is not None or request.podcast_transcript):
@@ -233,5 +237,7 @@ def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacke
                               page_markers=request.page_markers, sections=request.sections)
     consumed = {"youtube": {"caption"}, "publication": {"provider_record"}, "reddit": {"provider_record"}}.get(profile, set())
     evidence = tuple(a for a in request.evidence if a.role not in consumed)
+    observations = tuple(a for a in evidence if a.role == "provider_response" and a.name == "feed.xml")
+    assets = tuple(a for a in evidence if a not in observations)
     return replace(packet, metadata=replace(packet.metadata, tags=request.tags),
-                   assets=(*packet.assets, *evidence))
+                   assets=(*packet.assets, *assets), observation_assets=(*packet.observation_assets, *observations))

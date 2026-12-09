@@ -10,7 +10,6 @@ import json
 import re
 import time
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
-import xml.etree.ElementTree as ET
 
 from docsrc.connectors.base import PollContext, PollLimits, scoped_fetch
 from docsrc.connectors.pubmed import HOST as PUBMED_HOST, bookmark_identifier, checked_pmid, fetch_record, normalized_doi, parse_record
@@ -76,7 +75,10 @@ def _crossref(doi: str, raw: bytes, now: datetime) -> DocumentPacket:
     title = _safe(titles[0]) if isinstance(titles, list) and titles else ""
     title = title or f"DOI {doi}"
     authors = []
-    for author in (message.get("author") or [])[:256]:
+    entries = message.get("author") or []
+    if not isinstance(entries, list):
+        raise ValueError("invalid bibliographic authors")
+    for author in entries[:256]:
         if not isinstance(author, dict):
             raise ValueError("invalid bibliographic author")
         name = _safe(author.get("name")) or " ".join(filter(None, (_safe(author.get("given")), _safe(author.get("family")))))
@@ -143,7 +145,10 @@ def publication(request: AcquisitionRequest) -> DocumentPacket:
     obj = _record_json(search).get("esearchresult")
     if not isinstance(obj, dict) or not isinstance(obj.get("idlist"), list):
         raise ValueError("invalid PubMed DOI lookup result")
-    count = int(obj.get("count", -1))
+    try:
+        count = int(obj.get("count", -1))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid PubMed DOI lookup count") from exc
     ids = obj["idlist"]
     lookup = Artifact("provider_response", "doi-search.json", "application/json", search)
     if count == 1 and len(ids) == 1:
@@ -207,6 +212,8 @@ def feed(request: AcquisitionRequest, *, podcast: bool = False) -> tuple[Documen
     if len(supplied) > 1:
         raise ValueError("provide at most one supplied podcast transcript")
     transcript = None
+    transcript_url = None
+    transcript_language = request.language
     origin = "feed only"
     if supplied:
         transcript = supplied[0]
@@ -217,7 +224,8 @@ def feed(request: AcquisitionRequest, *, podcast: bool = False) -> tuple[Documen
         selected = [link for link in links if not request.language or link[2] == request.language]
         if len(selected) != 1:
             raise CoreError("no unique matching published podcast transcript")
-        url, media, _ = selected[0]
+        url, media, transcript_language = selected[0]
+        transcript_url = url
         fetched = fetch(url, 2 * MAX_RECORD, urlsplit(url).hostname or "", content_type=media)
         transcript = Artifact("transcript", "episode.vtt" if media == "text/vtt" else "episode.txt", media, fetched)
         origin = "publisher-declared transcript"
@@ -231,9 +239,13 @@ def feed(request: AcquisitionRequest, *, podcast: bool = False) -> tuple[Documen
         raise ValueError("unsupported podcast transcript type")
     if not body.strip():
         raise CoreError("published transcript is empty")
+    info = Artifact("provenance", "episode-transcript.json", "application/json",
+                    json.dumps({"origin": origin, "source_url": transcript_url,
+                                "language": transcript_language or None, "sha256": transcript.digest},
+                               sort_keys=True).encode())
     return (replace(packet, markdown=(packet.markdown.decode() + "\n\n## Episode transcript\n\n"
                                      + markdown_text(origin) + ". Audio was not downloaded.\n\n" + body).encode(),
-                    assets=(*packet.assets, transcript), coverage="transcript",
+                    assets=(*packet.assets, transcript, info), coverage="transcript",
                     provenance=Provenance("native-podcast-transcript", now, origin)),)
 
 
@@ -295,7 +307,7 @@ def reddit(request: AcquisitionRequest) -> DocumentPacket:
         raise CoreError("restricted Reddit post requires a separately authorized supplied capture")
     author = _safe(data.get("author"), 512)
     text = data.get("selftext")
-    if text in {"[removed]", "[deleted]"}:
+    if isinstance(text, str) and text in {"[removed]", "[deleted]"}:
         raise CoreError("focal Reddit post text is unavailable")
     if not isinstance(text, str):
         text = ""
@@ -311,7 +323,7 @@ def reddit(request: AcquisitionRequest) -> DocumentPacket:
             omitted = True
             return
         for child in children:
-            if len(comments) >= MAX_COMMENTS:
+            if len(seen) >= MAX_COMMENTS:
                 omitted = True
                 return
             if not isinstance(child, dict) or child.get("kind") != "t1":

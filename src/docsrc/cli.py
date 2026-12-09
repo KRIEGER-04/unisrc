@@ -11,7 +11,7 @@ import sys
 from uuid import uuid4
 
 from .acquisition.batch import discover, file_request
-from .acquisition.dispatch import UnsupportedProfile, produce
+from .acquisition.dispatch import UnsupportedProfile, produce, url_profile
 from .core.intake import acquire
 from .core.commands import CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER
 from .core.installation import default_state, initialize, open_installation
@@ -45,6 +45,8 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--continuous-context", action="store_true", help="condition Whisper windows on previous text")
     save.add_argument("--caption-file", type=Path, help="explicitly supplied WebVTT for one YouTube URL; no retrieval")
     save.add_argument("--caption-kind", choices=("creator", "automatic"), help="provenance of a supplied WebVTT track")
+    save.add_argument("--record-file", type=Path, help="authorized supplied PubMed XML, DOI/Reddit JSON or feed XML; do not retrieve it")
+    save.add_argument("--transcript-file", type=Path, help="authorized supplied podcast text or WebVTT transcript")
     save.add_argument("--episode", help="podcast episode GUID or permalink in the selected feed")
     save.add_argument("--podcast-transcript", action="store_true", help="retrieve a unique publisher-declared text transcript, never audio")
     inspect = commands.add_parser("inspect", help="inspect local document structure without saving")
@@ -90,6 +92,41 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
     )
     outcomes = []
     supplied: tuple[Artifact, ...] = ()
+
+    def read_external(path: Path, limit: int) -> bytes:
+        path = path.expanduser().absolute()
+        if path.resolve() != path or any(path == root or root in path.parents for root in excluded):
+            raise ValueError("select a regular external file, not a managed path or symlink")
+        return read_regular(path, limit)
+
+    if args.record_file is not None or args.transcript_file is not None:
+        if len(args.inputs) != 1 or not args.inputs[0].lower().startswith(("https://", "http://")):
+            raise ValueError("supplied provider evidence requires one source URL")
+        selected_profile = url_profile(args.inputs[0]) if profile == "auto" else profile
+        if args.record_file is not None:
+            suffix = args.record_file.suffix.lower()
+            if selected_profile not in {"publication", "reddit", "feed", "podcast"}:
+                raise ValueError("record file requires a publication, Reddit, feed or podcast profile")
+            if selected_profile in {"feed", "podcast"}:
+                if suffix not in {".xml", ".rss", ".atom"}:
+                    raise ValueError("expected feed XML")
+                supplied += (Artifact("feed_response", "feed.xml", "application/xml",
+                                      read_external(args.record_file, 1024*1024)),)
+            else:
+                if suffix not in {".xml", ".json"}:
+                    raise ValueError("expected XML or JSON provider record")
+                supplied += (Artifact("provider_record", "record"+suffix,
+                                      "application/xml" if suffix == ".xml" else "application/json",
+                                      read_external(args.record_file, 2*1024*1024)),)
+        if args.transcript_file is not None:
+            suffix = args.transcript_file.suffix.lower()
+            if selected_profile != "podcast" or suffix not in {".txt", ".vtt"}:
+                raise ValueError("transcript file requires the podcast profile and TXT or VTT")
+            if args.podcast_transcript:
+                raise ValueError("select supplied or published transcript, not both")
+            supplied += (Artifact("transcript", "episode"+suffix,
+                                  "text/vtt" if suffix == ".vtt" else "text/plain",
+                                  read_external(args.transcript_file, 2*1024*1024)),)
     if args.caption_file is not None:
         if len(args.inputs) != 1 or not args.inputs[0].lower().startswith(("https://", "http://")):
             raise ValueError("a supplied caption file requires one YouTube URL")
@@ -98,7 +135,7 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
         path = args.caption_file.expanduser().absolute()
         if path.suffix.lower() != ".vtt" or path.resolve() != path or any(path == root or root in path.parents for root in excluded):
             raise ValueError("select a regular external WebVTT file, not a managed path or symlink")
-        supplied = (Artifact("caption", args.caption_kind + ".vtt", "text/vtt",
+        supplied += (Artifact("caption", args.caption_kind + ".vtt", "text/vtt",
                              read_regular(path, MAX_CAPTION_BYTES)),)
     elif args.caption_kind is not None:
         raise ValueError("--caption-kind requires --caption-file")

@@ -64,7 +64,10 @@ def parse_record(pmid: str, raw: bytes, observed_at: datetime, *, expected_doi: 
     text = raw.decode("utf-8-sig")
     if "<!ENTITY" in text:
         raise ValueError("embedded XML entities are unsupported")
-    root = ET.fromstring(text)
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise ValueError("invalid PubMed XML") from exc
     entries = root.findall("PubmedArticle")
     if root.tag != "PubmedArticleSet" or len(entries) != 1 or len(root) != 1:
         raise ValueError("expected exactly one PubMed journal record")
