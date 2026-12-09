@@ -181,6 +181,10 @@ class ServiceTest(unittest.TestCase):
         code,_,raw=self.http("POST",event_route+"/ack",body,auth1|pin)
         self.assertEqual(code,200,raw)
         self.assertEqual(self.http("POST",event_route+"/ack",body,auth1|pin)[2],raw)
+        code,_,raw=self.http("GET",event_route,headers=auth1|pin)
+        self.assertEqual(code,200,raw)
+        self.assertEqual(json.loads(raw)["access_state"],"available")
+        self.assertEqual(json.loads(raw)["delivery_state"],"acked")
         self.assertEqual(json.loads(self.http("GET","/api/v2/captures/"+capture["capture_id"],headers=self.bearer())[2])["items"][0]["delivery_state"],"pending")
         body={**body,"lease_id":other["lease_id"],"ack_id":uuid4().hex}
         code,_,raw=self.http("POST",base2+"/events/"+event["id"]+"/ack",body,auth2|pin)
