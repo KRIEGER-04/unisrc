@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from .commands import Actor, CoreError, LOCAL_OWNER
+from .commands import Actor, Conflict, CoreError, LOCAL_OWNER
 from .filesystem import checked_dir
 
 # Collection IDs are also managed path components and portable identifiers.
@@ -71,3 +71,8 @@ def local_collection_actor(db: sqlite3.Connection, collection: str) -> Actor:
     ).fetchone():
         raise CoreError("unknown or invalid collection")
     return replace(LOCAL_OWNER, collections=frozenset({collection}))
+
+def require_collection_writable(db: sqlite3.Connection, collection: str) -> None:
+    """Fail before provider calls, file writes or lifecycle changes."""
+    if db.execute("SELECT 1 FROM collection_transfers WHERE collection=?", (collection,)).fetchone():
+        raise Conflict("collection is read-only during or after transfer")
