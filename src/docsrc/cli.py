@@ -415,6 +415,8 @@ def execute(library: Library, args: argparse.Namespace) -> int:
     if args.command == "auth":
         from .server.auth import Credentials
         credentials=Credentials(db)
+        if args.collection is not None and (args.auth_action!="create" or args.role!="capture"):
+            raise CoreError("--collection applies only to capture credential creation")
         if args.auth_action=="create":
             emit(credentials.create(args.role,args.label,collection=(
                 select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
