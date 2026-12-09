@@ -246,6 +246,43 @@ class ServiceTest(unittest.TestCase):
         self.owner_call("POST","/api/v2/settings/credentials/"+self.other["credential_id"]+"/revoke",{})
         self.assertEqual(self.http("GET","/api/v2/capabilities",headers=self.bearer(self.other))[0],401)
 
+    def test_multiple_collections_and_implicit_scoped_capture(self):
+        self.start()
+        self.assertEqual(self.cli("collections","create","biology").returncode,0)
+        self.assertEqual(self.cli("collections","create","finance").returncode,0)
+        bio=json.loads(self.cli("--collection","biology","auth","create","--role","capture","--label","biology").stdout)
+        fin=json.loads(self.cli("--collection","finance","auth","create","--role","capture","--label","finance").stdout)
+        code,_,raw=self.http("GET","/api/v2/capabilities",headers=self.bearer(bio))
+        self.assertEqual(code,200)
+        self.assertEqual(json.loads(raw)["destinations"],["biology"])
+        value=envelope("Protein fixture")
+        value.pop("requested_destination")
+        code,_,raw=self.http("POST","/api/v2/captures",value,self.bearer(bio))
+        self.assertEqual(code,202,raw)
+        receipt=json.loads(raw)
+        self.assertEqual(receipt["destination"],"biology")
+        cid=value["capture_id"]
+        self.assertEqual(self.http("GET","/api/v2/captures/"+cid,headers=self.bearer(bio))[0],200)
+        self.assertEqual(self.http("GET","/api/v2/captures/"+cid,headers=self.bearer(fin))[0],404)
+        self.assertEqual(self.http("GET","/api/v2/collections/biology/captures/"+cid,headers=self.bearer(fin))[0],403)
+        rejected={**value,"requested_destination":"finance"}
+        self.assertEqual(self.http("POST","/api/v2/captures",rejected,self.bearer(bio))[0],403)
+        self.assertEqual(self.http("GET","/api/v2/collections/biology/library",headers=self.bearer(bio))[0],403)
+        self.login()
+        self.assertEqual(self.owner_call("GET","/api/v2/collections")["items"],["biology","finance","reference"])
+        self.assertEqual(self.http("GET","/api/v2/library",headers={"Cookie":self.cookie})[0],422)
+        data=self.owner_call("GET","/api/v2/collections/biology/library")
+        self.assertEqual(len(data["items"]),1)
+        self.assertEqual(self.owner_call("GET","/api/v2/collections/finance/library")["items"],[])
+        self.assertEqual(self.owner_call("GET","/api/v2/collections/biology/overview")["sources"],1)
+        self.assertEqual(self.owner_call("GET","/api/v2/collections/finance/overview")["sources"],0)
+        # The local socket uses the requesting CLI's actual working directory.
+        note=self.notes/data["items"][0]["markdown_path"]
+        result=self.cli("library","list",cwd=note.parent)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(len(json.loads(result.stdout)),1)
+        self.assertNotEqual(self.cli("library","list",cwd=self.notes).returncode,0)
+
     def test_scope_sessions_csrf_and_token_revocation(self):
         self.start()
         code,headers,raw=self.http("GET","/api/v2/overview")
