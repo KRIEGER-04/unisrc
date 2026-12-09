@@ -1,7 +1,7 @@
 """Bounded local/explicit private LAN HTTP adapter; no arbitrary filesystem paths or commands."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict,replace
 from http.cookies import SimpleCookie,CookieError
 from http.server import BaseHTTPRequestHandler,HTTPServer
 import json
@@ -15,6 +15,7 @@ from urllib.parse import parse_qs,urlsplit
 from pydantic import BaseModel,ConfigDict,Field,ValidationError
 from docsrc.core.catalog import Catalog,Selection
 from docsrc.core.commands import Actor,CoreError,Conflict,IntegrityError,ReviewCommand
+from docsrc.core.collections import create_collection,select_collection
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn
 from docsrc.core.staging import Staging
 from docsrc.core.status import status,operations,recover_operations
@@ -78,6 +79,10 @@ class MetadataInput(Strict):
     tags: list[str] | None=Field(default=None,max_length=100)
     published_at: str | None=Field(default=None,max_length=128)
     clear_date: bool=False
+
+
+class CollectionInput(Strict):
+    id: str=Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
 class ConnectorConfigInput(Strict):
@@ -254,11 +259,11 @@ class Handler(BaseHTTPRequestHandler):
                 token,session=app.sessions.start(principal)
                 # Replace any old session, but never persist a bearer token.
                 app.sessions.logout(self._cookie())
-                self._json(200,{"csrf":session.csrf,"expires_in":SESSION_SECONDS},
+                self._json(200,{"csrf":session.csrf,"expires_in":SESSION_SECONDS,"collections":sorted(principal.actor.collections),"installation_id":lib.installation.id},
                            {"Set-Cookie":f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"})
             else:
                 principal,session=app.sessions.authenticate(self._cookie())
-                self._json(200,{"csrf":session.csrf,"expires_in":max(0,int(session.expires-time.monotonic()))})
+                self._json(200,{"csrf":session.csrf,"expires_in":max(0,int(session.expires-time.monotonic())),"collections":sorted(principal.actor.collections),"installation_id":lib.installation.id})
             return
         if path=="/api/v2/session/logout" and post:
             self._auth(owner=True)
@@ -268,8 +273,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         principal=self._auth()
         actor=principal.actor
+        # Explicit collection paths also bind download links. Unprefixed
+        # collection-specific endpoints infer only a single authorized grant.
+        scoped=re.fullmatch(r"/api/v2/collections/([a-z0-9][a-z0-9_-]{0,63})(/.*)",path)
+        if scoped:
+            if scoped[1] not in actor.collections:
+                raise AuthorizationError("collection not authorized")
+            actor=replace(actor,collections=frozenset({scoped[1]}))
+            path="/api/v2"+scoped[2]
         if path=="/api/v2/capabilities" and not post:
-            self._json(200,capabilities(actor,capture_only=principal.role=="capture"))
+            self._json(200,{**capabilities(actor,capture_only=principal.role=="capture"),"installation_id":lib.installation.id})
             return
         if path in {"/api/v2/captures","/api/v2/images"} and post:
             body=self._body(MAX_IMAGE_REQUEST if path.endswith("/images") else MAX_REQUEST)
@@ -285,6 +298,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if principal.role!="owner":
             raise AuthorizationError("owner access required")
+        # Installation-level collection administration is owner-only.
+        if path=="/api/v2/collections" and not scoped:
+            if post:
+                self._json(200,{"id":create_collection(lib.db,self._model(CollectionInput).id)})
+            else:
+                self._json(200,{"items":sorted(actor.collections)})
+            return
+        collection=select_collection(actor.collections)
+        actor=replace(actor,collections=frozenset({collection}))
         # Owner endpoints are typed commands, not access to paths or shell.
         if path=="/api/v2/captures" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
@@ -293,9 +315,9 @@ class Handler(BaseHTTPRequestHandler):
             limit=int(q.get("limit",["25"])[0]);offset=int(q.get("offset",["0"])[0])
             if not 1<=limit<=50 or not 0<=offset<=1000000:
                 raise ValueError("invalid capture page")
-            rows=lib.db.execute("""SELECT actor,capture_id FROM capture_requests WHERE collection='reference'
-                ORDER BY received_at DESC,capture_id LIMIT ? OFFSET ?""",(limit+1,offset)).fetchall()
-            self._json(200,{"items":[capture_status(lib,Actor(r["actor"],frozenset({"reference"})),r["capture_id"]) for r in rows[:limit]],
+            rows=lib.db.execute("""SELECT actor,capture_id FROM capture_requests WHERE collection=?
+                ORDER BY received_at DESC,capture_id LIMIT ? OFFSET ?""",(collection,limit+1,offset)).fetchall()
+            self._json(200,{"items":[capture_status(lib,Actor(r["actor"],frozenset({collection})),r["capture_id"],collection) for r in rows[:limit]],
                             "next_offset":offset+limit if len(rows)>limit else None})
             return
         scheduler=Scheduler(lib)
@@ -304,7 +326,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/connectors/configure" and post:
             m=self._model(ConnectorConfigInput)
-            self._json(200,scheduler.configure(actor,m.definition,expected_revision=m.revision))
+            if "collection" in m.definition.model_fields_set and m.definition.collection!=collection:
+                raise AuthorizationError("connector destination conflicts with scope")
+            definition=m.definition.model_copy(update={"collection":collection})
+            self._json(200,scheduler.configure(actor,definition,expected_revision=m.revision))
             return
         match=re.fullmatch(r"/api/v2/connectors/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127})/actions",path)
         if match and post:
@@ -320,29 +345,29 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,result)
             return
         if path=="/api/v2/overview" and not post:
-            health=status(lib,actor)
+            health=status(lib,actor,collection)
             self._json(200,{**health,"scheduler":"enabled" if health["enabled_connectors"] else "idle","delivery":"not_configured"})
             return
         if path=="/api/v2/operations" and not post:
-            self._json(200,operations(lib,actor))
+            self._json(200,operations(lib,actor,collection))
             return
         if path=="/api/v2/operations/recover" and post:
             self._model(EmptyInput)
-            self._json(200,recover_operations(lib,actor))
+            self._json(200,recover_operations(lib,actor,collection))
             return
         if path=="/api/v2/settings" and not post:
             self._json(200,{"installation_id":lib.installation.id,"library":str(lib.installation.library),
                             "origin":self.request_origin,"lan_http":self.server.bind!="127.0.0.1",
-                            "staging":Staging(lib).capacity(actor),"tag_vocabulary":Catalog(lib).vocabulary(actor),
+                            "staging":Staging(lib).capacity(actor,collection),"tag_vocabulary":Catalog(lib).vocabulary(actor,collection),
                             "credentials":app.credentials.list()})
             return
         if path=="/api/v2/settings/staging-limits" and post:
             m=self._model(LimitsInput)
-            self._json(200,Staging(lib).configure_limits(actor,"reference",max_items=m.max_items,max_bytes=m.max_bytes))
+            self._json(200,Staging(lib).configure_limits(actor,collection,max_items=m.max_items,max_bytes=m.max_bytes))
             return
         if path=="/api/v2/settings/tag-vocabulary" and post:
             m=self._model(VocabularyInput)
-            self._json(200,{"tags":Catalog(lib).configure_vocabulary(actor,tuple(m.tags),remove=m.remove)})
+            self._json(200,{"tags":Catalog(lib).configure_vocabulary(actor,tuple(m.tags),remove=m.remove,collection=collection)})
             return
         match=re.fullmatch(r"/api/v2/settings/credentials/("+HEX+r")/revoke",path)
         if match and post:
@@ -351,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/library/reconcile" and post:
             self._model(EmptyInput)
-            self._json(200,Catalog(lib).rebuild(actor))
+            self._json(200,Catalog(lib).rebuild(actor,collection))
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/metadata",path)
         if match and post:
@@ -360,30 +385,30 @@ class Handler(BaseHTTPRequestHandler):
                               authors=tuple(m.authors) if m.authors is not None else None,
                               tags=tuple(m.tags) if m.tags is not None else None,
                               published_at=m.published_at,clear_date=m.clear_date)
-            self._json(200,asdict(correct_metadata(lib,actor,edit)))
+            self._json(200,asdict(correct_metadata(lib,actor,edit,collection)))
             return
         if path=="/api/v2/library" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=8)
             if set(q)-{"limit","offset"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid library query")
-            self._json(200,Catalog(lib).search(actor,limit=int(q.get("limit",["25"])[0]),
+            self._json(200,Catalog(lib).search(actor,collection=collection,limit=int(q.get("limit",["25"])[0]),
                                                offset=int(q.get("offset",["0"])[0])))
             return
         if path=="/api/v2/library/search" and post:
             m=self._model(SearchInput)
-            self._json(200,Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until),
+            self._json(200,Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until),collection,
                                                query=m.query,limit=m.limit,offset=m.offset))
             return
         if path=="/api/v2/library/withdrawn" and not post:
-            self._json(200,{"items":withdrawn(lib,actor)})
+            self._json(200,{"items":withdrawn(lib,actor,collection)})
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions",path)
         if match and not post:
-            self._json(200,{"items":lib.versions(actor,match[1])})
+            self._json(200,{"items":lib.versions(actor,match[1],collection)})
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/(markdown|preview)",path)
         if match and not post:
-            data=lib.read_markdown(actor,match[1],version_id=match[2])
+            data=lib.read_markdown(actor,match[1],collection,version_id=match[2])
             if match[3]=="preview":
                 self._json(200,{"text":data[:65536].decode("utf-8","ignore"),"truncated":len(data)>65536})
             else:
@@ -391,7 +416,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/artifacts",path)
         if match and not post:
-            lib.read_markdown(actor,match[1],version_id=match[2])
+            lib.read_markdown(actor,match[1],collection,version_id=match[2])
             self._json(200,{"items":[{k:r[k] for k in ("role","name","media_type","sha256","size")}
                                      for r in lib._artifacts(match[2])]})
             return
@@ -400,7 +425,7 @@ class Handler(BaseHTTPRequestHandler):
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
             if set(q)!={"role","name"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid artifact selector")
-            data=lib.read_artifact(actor,match[1],match[2],q["role"][0],q["name"][0])
+            data=lib.read_artifact(actor,match[1],match[2],q["role"][0],q["name"][0],collection)
             # Never execute an original HTML, SVG or document in the app origin.
             self._send(200,data,"application/octet-stream",{"Content-Disposition":'attachment; filename="artifact.bin"'})
             return
@@ -408,20 +433,20 @@ class Handler(BaseHTTPRequestHandler):
         if match:
             source,action=match.groups()
             if action=="delete-plan" and not post:
-                self._json(200,plan_delete(lib,actor,source))
+                self._json(200,plan_delete(lib,actor,source,collection))
                 return
             if action=="withdraw" and post:
-                self._json(200,withdraw(lib,actor,source,self._model(WithdrawInput).version_id))
+                self._json(200,withdraw(lib,actor,source,self._model(WithdrawInput).version_id,collection))
                 return
             if action=="delete" and post:
-                self._json(200,delete(lib,actor,source,self._model(DeleteInput).digest))
+                self._json(200,delete(lib,actor,source,self._model(DeleteInput).digest,collection))
                 return
         staging=Staging(lib)
         if path=="/api/v2/staging" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=3)
             if set(q)-{"state","limit","offset"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid staging query")
-            self._json(200,staging.list(actor,state=q.get("state",["inbox"])[0],
+            self._json(200,staging.list(actor,collection,state=q.get("state",["inbox"])[0],
                                        limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0])))
             return
         match=re.fullmatch(r"/api/v2/staging/("+HEX+r")/artifact",path)
@@ -429,23 +454,23 @@ class Handler(BaseHTTPRequestHandler):
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=4)
             if not {"revision","role","name"}<=set(q) or set(q)-{"revision","role","name","output"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid staged artifact selector")
-            data=staging.read_artifact(actor,match[1],int(q["revision"][0]),q["role"][0],q["name"][0],
+            data=staging.read_artifact(actor,match[1],int(q["revision"][0]),q["role"][0],q["name"][0],collection,
                                        output=int(q.get("output",["1"])[0]))
             self._send(200,data,"application/octet-stream",{"Content-Disposition":'attachment; filename="staged-artifact.bin"'})
             return
         match=re.fullmatch(r"/api/v2/staging/("+HEX+r")(?:/(actions))?",path)
         if match:
             if not post and match[2] is None:
-                result=staging.show(actor,match[1])
+                result=staging.show(actor,match[1],collection)
                 if result["state"] in {"inbox","filtered"}:
                     result["capture_annotations"]=[dict(r) for r in lib.db.execute("""SELECT c.confidence,c.note,c.rationale FROM capture_requests c
                         JOIN stage_requests r ON (r.actor,r.collection,r.id)=(c.actor,c.collection,c.core_id)
-                        WHERE r.candidate_id=? AND r.collection='reference' ORDER BY c.received_at LIMIT 100""",(match[1],))]
+                        WHERE r.candidate_id=? AND r.collection=? ORDER BY c.received_at LIMIT 100""",(match[1],collection))]
                 self._json(200,result)
                 return
             if post and match[2]=="actions":
                 m=self._model(ReviewInput)
-                self._json(200,asdict(staging.review(actor,ReviewCommand(m.request_id,match[1],m.revision,m.action,m.allow_hosted_vision))))
+                self._json(200,asdict(staging.review(actor,ReviewCommand(m.request_id,match[1],m.revision,m.action,m.allow_hosted_vision),collection)))
                 return
         raise HttpError(404,"unknown route")
 
