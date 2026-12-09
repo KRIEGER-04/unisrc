@@ -1,0 +1,319 @@
+"""Private candidate lifecycle, permission fences and restart recovery."""
+from __future__ import annotations
+
+import base64
+from dataclasses import replace
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from docsrc.core.catalog import Catalog
+from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand, StageReceipt
+from docsrc.core.installation import initialize, open_installation
+from docsrc.core.intake import acquire
+from docsrc.core.library import Library
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.staging import Staging
+from docsrc.export.service import ExportOptions, prepare_export
+
+
+def packet(key: str, body: str = "Fixture body", *, title: str = "Fixture title") -> DocumentPacket:
+    return DocumentPacket(SourceIdentity("fixture",key),DocumentMetadata(title,authors=("Fixture Author",)),
+                          body.encode(),(Artifact("original","source.txt","text/plain",body.encode()),),
+                          "full_text",Provenance("fixture",datetime.now(timezone.utc)))
+
+
+def command(key, value, policy=AdmissionPolicy.STAGE, collection="reference"):
+    return IntakeRequest(key,collection,policy,value)
+
+
+def action(key, staged, operation, **options):
+    return ReviewCommand(key,staged.candidate_id,staged.revision,operation,**options)
+
+
+class StagingTest(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        self.state=self.root/"state"
+        self.notes=self.root/"notes"
+        initialize(self.state,self.notes)
+
+    def cli(self,*args):
+        return subprocess.run([sys.executable,"-m","docsrc","--installation",str(self.state),*args],
+                              capture_output=True,check=False)
+
+    def test_stage_is_private_and_replay_never_changes_policy(self):
+        submitter=Actor("capture",frozenset({"reference"}),can_stage=True)
+        value=packet("private","Private fixture text")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            with patch("docsrc.core.staging.produce",side_effect=AssertionError("Stage must not acquire")):
+                first=acquire(lib,submitter,command("first",value))
+                self.assertIsInstance(first,StageReceipt)
+                self.assertEqual((first.status,first.retrieval,first.revision),("staged","ready",1))
+                replay=acquire(lib,submitter,command("first",replace(value,provenance=Provenance("fixture",datetime.now(timezone.utc)))))
+                self.assertEqual(replay,first)
+                same=acquire(lib,LOCAL_OWNER,command("classify",value,AdmissionPolicy.CLASSIFY))
+                self.assertEqual(same.candidate_id,first.candidate_id)
+                self.assertEqual(db.execute("SELECT count(*) FROM stage_candidates").fetchone()[0],1)
+                self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],0)
+                self.assertEqual(lib.list(LOCAL_OWNER),[])
+                self.assertEqual(Catalog(lib).search(LOCAL_OWNER,query="private")["items"],[])
+                result,_=prepare_export(lib,LOCAL_OWNER,ExportOptions())
+                self.assertNotIn("Private fixture text",result.markdown)
+                self.assertEqual(list(i.library.rglob("*.md")),[])
+                self.assertEqual(len(list(i.staging.iterdir())),1)
+                with self.assertRaises(CoreError):
+                    stage.show(submitter,first.candidate_id)
+                with self.assertRaises(CoreError):
+                    acquire(lib,submitter,command("save",value,AdmissionPolicy.AUTO_SAVE))
+                with self.assertRaises(Conflict):
+                    acquire(lib,submitter,command("first",packet("private","Changed text")))
+                with self.assertRaises(Conflict):
+                    acquire(lib,submitter,command("first",value,AdmissionPolicy.CLASSIFY))
+                with self.assertRaises(Conflict):
+                    acquire(lib,LOCAL_OWNER,command("classify",value,AdmissionPolicy.AUTO_SAVE))
+                preview=stage.show(LOCAL_OWNER,first.candidate_id)
+                self.assertEqual(preview["outputs"][0]["preview"],"Private fixture text")
+                self.assertEqual(stage.read_artifact(LOCAL_OWNER,first.candidate_id,1,"original","source.txt"),value.assets[0].data)
+                self.assertEqual({s["admission"] for s in preview["submissions"]},{"stage","classify"})
+            # Review permission alone is not permission to accept a document.
+            reviewer=Actor("reviewer",frozenset({"reference"}),can_review=True)
+            with self.assertRaises(CoreError):
+                stage.review(reviewer,action("denied",first,"promote"))
+            approved=stage.review(LOCAL_OWNER,action("approve",first,"promote"))
+            self.assertEqual(approved.status,"promoted")
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
+            self.assertEqual(list(i.staging.iterdir()),[])
+            self.assertEqual(stage.show(LOCAL_OWNER,first.candidate_id)["outputs"][0]["source_id"],lib.list(LOCAL_OWNER)[0]["source_id"])
+            self.assertEqual(acquire(lib,submitter,command("first",value)).status,"promoted")
+            self.assertEqual(stage.review(LOCAL_OWNER,action("approve",first,"promote")),approved)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_locator_acquisition_freezes_bytes_and_requires_new_review(self):
+        locator=AcquisitionRequest("https://example.org/story")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            with patch("docsrc.core.staging.produce",return_value=packet("story","Frozen acquired content")) as producer:
+                staged=acquire(lib,LOCAL_OWNER,command("stage",locator))
+                self.assertEqual(staged.retrieval,"unacquired")
+                producer.assert_not_called()
+                with self.assertRaises(Conflict):
+                    stage.review(LOCAL_OWNER,action("early",staged,"promote"))
+                ready=stage.review(LOCAL_OWNER,action("acquire",staged,"acquire"))
+                producer.assert_called_once_with(locator)
+                self.assertEqual((ready.status,ready.retrieval,ready.revision),("staged","ready",2))
+                self.assertEqual(lib.list(LOCAL_OWNER),[])
+                self.assertEqual(stage.review(LOCAL_OWNER,action("acquire",staged,"acquire")),ready)
+                producer.assert_called_once()
+            with patch("docsrc.core.staging.produce",side_effect=AssertionError("promotion must use frozen bytes")):
+                with self.assertRaises(Conflict):
+                    stage.review(LOCAL_OWNER,action("stale",staged,"promote"))
+                promoted=stage.review(LOCAL_OWNER,action("promote",ready,"promote"))
+            self.assertEqual(promoted.status,"promoted")
+            self.assertIn(b"Frozen acquired content",lib.read_markdown(LOCAL_OWNER,lib.list(LOCAL_OWNER)[0]["source_id"]))
+            self.assertEqual(list(i.staging.iterdir()),[])
+
+    def test_changed_accepted_source_requires_refresh_before_promotion(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            original=acquire(lib,LOCAL_OWNER,command("base",packet("a","Base"),AdmissionPolicy.AUTO_SAVE))
+            staged=acquire(lib,LOCAL_OWNER,command("candidate",packet("a","Reviewed replacement")))
+            concurrent=acquire(lib,LOCAL_OWNER,command("other",packet("a","Changed since review"),AdmissionPolicy.AUTO_SAVE))
+            self.assertNotEqual(original.version_id,concurrent.version_id)
+            with self.assertRaisesRegex(Conflict,"refresh"):
+                stage.review(LOCAL_OWNER,action("stale",staged,"promote"))
+            self.assertIn(b"Changed since review",lib.read_markdown(LOCAL_OWNER,original.source_id))
+            refreshed=stage.review(LOCAL_OWNER,action("refresh",staged,"refresh"))
+            self.assertEqual(refreshed.revision,staged.revision+1)
+            self.assertEqual(stage.show(LOCAL_OWNER,staged.candidate_id)["baseline"],[[original.source_id,concurrent.version_id]])
+            stage.review(LOCAL_OWNER,action("promote",refreshed,"promote"))
+            self.assertIn(b"Reviewed replacement",lib.read_markdown(LOCAL_OWNER,original.source_id))
+            self.assertEqual(len(lib.versions(LOCAL_OWNER,original.source_id)),3)
+
+    def test_filter_restore_quota_discard_and_suppression(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024)
+            value=packet("first","Sensitive fixture")
+            first=acquire(lib,LOCAL_OWNER,command("stage",value))
+            filtered=stage.review(LOCAL_OWNER,action("filter",first,"filter"))
+            self.assertEqual(filtered.status,"filtered")
+            self.assertEqual(stage.list(LOCAL_OWNER)["items"],[])
+            self.assertEqual(stage.list(LOCAL_OWNER,state="filtered")["items"][0]["candidate_id"],first.candidate_id)
+            self.assertTrue(stage.capacity(LOCAL_OWNER)["backpressure"])
+            with self.assertRaisesRegex(CoreError,"capacity"):
+                acquire(lib,LOCAL_OWNER,command("other",packet("second")))
+            with self.assertRaises(Conflict):
+                stage.review(LOCAL_OWNER,action("filtered-promote",filtered,"promote"))
+            restored=stage.review(LOCAL_OWNER,action("restore",filtered,"restore"))
+            self.assertEqual(restored.status,"staged")
+            with self.assertRaises(Conflict):
+                stage.review(LOCAL_OWNER,action("stale-discard",first,"discard"))
+            discarded=stage.review(LOCAL_OWNER,action("discard",restored,"discard"))
+            self.assertEqual(discarded.status,"discarded")
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["bytes"],0)
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["items"],0)
+            self.assertEqual(list(i.staging.iterdir()),[])
+            self.assertEqual(db.execute("SELECT count(*) FROM stage_payloads").fetchone()[0],0)
+            retained=dict(db.execute("SELECT * FROM stage_candidates").fetchone())
+            for field in ("input_payload","prepared_payload","baseline"):
+                self.assertIsNone(retained[field])
+            self.assertNotIn("Sensitive fixture",json.dumps(retained))
+            self.assertNotIn("outputs",stage.show(LOCAL_OWNER,first.candidate_id))
+            self.assertEqual(acquire(lib,LOCAL_OWNER,command("again",value)).status,"discarded")
+            self.assertEqual(stage.review(LOCAL_OWNER,action("discard",restored,"discard")),discarded)
+            another=acquire(lib,LOCAL_OWNER,command("other",packet("second")))
+            self.assertEqual(another.status,"staged")
+
+    def test_multi_output_promotion_resumes_and_fences_competing_writes(self):
+        values=(packet("one","First frozen output"),packet("two","Second frozen output"))
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            staged=acquire(lib,LOCAL_OWNER,command("feed",AcquisitionRequest("https://example.org/feed")))
+            with patch("docsrc.core.staging.produce",return_value=values) as producer:
+                ready=stage.review(LOCAL_OWNER,action("acquire",staged,"acquire"))
+                producer.assert_called_once()
+            self.assertEqual(stage.show(LOCAL_OWNER,ready.candidate_id)["output_count"],2)
+            promote=action("promote",ready,"promote")
+            real_save=lib.save
+            calls=0
+            def interrupted(*args,**kw):
+                nonlocal calls
+                calls+=1
+                if calls==2:
+                    raise OSError("fixture interruption")
+                return real_save(*args,**kw)
+            with patch.object(lib,"save",side_effect=interrupted):
+                with self.assertRaisesRegex(IntegrityError,"1/2 outputs"):
+                    stage.review(LOCAL_OWNER,promote)
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
+            self.assertEqual(stage.show(LOCAL_OWNER,ready.candidate_id)["state"],"promoting")
+            with self.assertRaisesRegex(Conflict,"unfinished reviewed promotion"):
+                acquire(lib,LOCAL_OWNER,command("compete",packet("one","Competing write"),AdmissionPolicy.AUTO_SAVE))
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            with patch("docsrc.core.staging.produce",side_effect=AssertionError("must not reacquire")):
+                finished=stage.review(LOCAL_OWNER,promote)
+            self.assertEqual(finished.status,"promoted")
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),2)
+            self.assertEqual(len(stage.show(LOCAL_OWNER,ready.candidate_id)["outputs"]),2)
+            self.assertEqual(list(i.staging.iterdir()),[])
+            self.assertEqual(list(i.work.iterdir()),[])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+            acquire(lib,LOCAL_OWNER,command("after",packet("other"),AdmissionPolicy.AUTO_SAVE))
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),3)
+
+    def test_private_payload_interrupted_write_and_discard_cleanup(self):
+        value=packet("a","Exact private bytes")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            with patch("docsrc.core.staging.write_new",side_effect=OSError("interrupted payload")):
+                with self.assertRaises(OSError):
+                    acquire(lib,LOCAL_OWNER,command("stage",value))
+            self.assertEqual(db.execute("SELECT count(*) FROM stage_candidates").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM stage_payloads WHERE status='writing'").fetchone()[0],1)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            stage.recover()
+            self.assertEqual(list(i.staging.iterdir()),[])
+            staged=acquire(lib,LOCAL_OWNER,command("stage",value))
+            discard=action("discard",staged,"discard")
+            with patch("docsrc.core.staging.shutil.rmtree",side_effect=OSError("interrupted cleanup")):
+                with self.assertRaises(OSError):
+                    stage.review(LOCAL_OWNER,discard)
+            self.assertEqual(stage.show(LOCAL_OWNER,staged.candidate_id)["state"],"discarding")
+            with self.assertRaises(Conflict):
+                stage.read_artifact(LOCAL_OWNER,staged.candidate_id,staged.revision,"original","source.txt")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            self.assertEqual(stage.review(LOCAL_OWNER,discard).status,"discarded")
+            self.assertEqual(list(i.staging.iterdir()),[])
+            self.assertEqual(db.execute("SELECT count(*) FROM stage_payloads").fetchone()[0],0)
+
+    def test_hosted_approval_and_uncertain_acquisition_replay(self):
+        data=base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII=")
+        request=AcquisitionRequest(file=Artifact("original","fixture.png","image/png",data),
+                                   profile="tweet-screenshot",vision_model="fixture/model")
+        submitter=Actor("capture",frozenset({"reference"}),can_stage=True)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            with patch("docsrc.core.staging.produce",side_effect=KeyboardInterrupt) as producer:
+                staged=acquire(lib,submitter,command("stage",request))
+                producer.assert_not_called()
+                with self.assertRaisesRegex(CoreError,"explicit"):
+                    stage.review(LOCAL_OWNER,action("no-approval",staged,"acquire"))
+                producer.assert_not_called()
+                allowed=action("approved",staged,"acquire",allow_hosted_vision=True)
+                with self.assertRaises(KeyboardInterrupt):
+                    stage.review(LOCAL_OWNER,allowed)
+                producer.assert_called_once()
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            with patch("docsrc.core.staging.produce",side_effect=AssertionError("uncertain attempt must not repeat")):
+                stage.recover()
+                item=stage.show(LOCAL_OWNER,staged.candidate_id)
+                self.assertEqual(item["retrieval"],"uncertain")
+                with self.assertRaisesRegex(CoreError,"new request ID"):
+                    stage.review(LOCAL_OWNER,allowed)
+                self.assertEqual(lib.list(LOCAL_OWNER),[])
+                self.assertEqual(stage.read_artifact(LOCAL_OWNER,staged.candidate_id,item["revision"],"original","fixture.png"),data)
+
+    def test_bulk_review_collection_scope_and_stale_items(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            a=acquire(lib,LOCAL_OWNER,command("a",packet("a")))
+            b=acquire(lib,LOCAL_OWNER,command("b",packet("b")))
+            stage.review(LOCAL_OWNER,action("filter-b",b,"filter"))
+            results=stage.bulk(LOCAL_OWNER,(action("filter-a",a,"filter"),action("stale-b",b,"discard")))
+            self.assertEqual([r["status"] for r in results],["filtered","failed"])
+            with db:
+                db.execute("INSERT INTO collections VALUES ('isolated')")
+            other=Actor("other",frozenset({"isolated"}),can_stage=True,can_review=True)
+            hidden=acquire(lib,other,command("private",packet("a"),collection="isolated"))
+            self.assertNotEqual(hidden.candidate_id,a.candidate_id)
+            with self.assertRaises(CoreError):
+                stage.show(LOCAL_OWNER,hidden.candidate_id,"isolated")
+            self.assertEqual(len(stage.list(other,"isolated")["items"]),1)
+
+    def test_cli_stage_review_and_promote(self):
+        source=self.root/"input.txt"
+        source.write_bytes(b"CLI private fixture")
+        staged=self.cli("stage",str(source),"--request-id","cli-stage")
+        self.assertEqual(staged.returncode,0,staged.stderr)
+        receipt=json.loads(staged.stdout)
+        self.assertEqual(receipt["status"],"staged")
+        self.assertEqual(json.loads(self.cli("library","list").stdout),[])
+        ready=self.cli("review","acquire",receipt["candidate_id"],"--revision",str(receipt["revision"]),"--request-id","cli-acquire")
+        self.assertEqual(ready.returncode,0,ready.stderr)
+        frozen=json.loads(ready.stdout)
+        source.write_bytes(b"External original changed")
+        promoted=self.cli("review","promote",receipt["candidate_id"],"--revision",str(frozen["revision"]),"--request-id","cli-promote")
+        self.assertEqual(promoted.returncode,0,promoted.stderr)
+        self.assertEqual(json.loads(promoted.stdout)["status"],"promoted")
+        row=json.loads(self.cli("library","list").stdout)[0]
+        self.assertIn(b"CLI private fixture",self.cli("library","show",row["source_id"]).stdout)
+        self.assertEqual(source.read_bytes(),b"External original changed")
+
+
+if __name__=="__main__":
+    unittest.main()
