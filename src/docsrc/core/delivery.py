@@ -352,6 +352,7 @@ def read_artifact(library: Library, subscription: str, event: str, lease: str, i
 def acknowledge(library: Library, subscription: str, event: str, lease: str, ack: str,
                 digest: str, manifest_digest: str, *, now: datetime | None=None) -> dict:
     _active(library,subscription)
+    library.recover()
     if not isinstance(ack,str) or not HEX.fullmatch(ack):
         raise ValueError("invalid acknowledgment ID")
     db=library.db
@@ -389,3 +390,16 @@ def retry(library: Library, subscription: str, event: str, lease: str,
         db.execute("""UPDATE consumer_deliveries SET state='pending',lease_id=NULL,lease_until=NULL,due_at=?
             WHERE subscription_id=? AND event_id=?""",(due,subscription,event))
     return {"event_id":event,"status":"pending","due_at":due}
+
+def version_delivery_state(db: sqlite3.Connection, collection: str, versions: tuple[str,...]) -> str:
+    """Aggregate only delivery states for the exact accepted revisions."""
+    states=set()
+    for version in versions:
+        states.update(row[0] for row in db.execute("""SELECT d.state FROM consumer_deliveries d
+            JOIN delivery_events e ON e.id=d.event_id
+            WHERE e.collection=? AND e.version_id=? AND e.kind='accepted'""",(collection,version)))
+    if states & {"pending","leased"}:
+        return "pending"
+    if states and states=={"acked"}:
+        return "acknowledged"
+    return "revoked" if states else "not_configured"
