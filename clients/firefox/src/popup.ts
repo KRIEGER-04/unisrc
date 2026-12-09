@@ -76,12 +76,17 @@ function show(s: ViewState, showReceipt = false) {
 }
 select('profileSelect').addEventListener('change',async()=>{
     if(busy||state.pending) return;
+    busy=true;
+    select('profileSelect').disabled=true;
+    select('destination').disabled=true;
+    $<HTMLButtonElement>('submit').disabled=true;
     try {
         const s=await call<ViewState>('switchProfile',{id:val('profileSelect')});
         clientKey=crypto.randomUUID();
         show(s,false);
         notice(s.connected?'Server selected.':s.connectionError??'Reconnect this server in Settings.');
     } catch(e) { show(state,receiptOnly); notice((e as Error).message,true); }
+    finally {busy=false;select('profileSelect').disabled=!!state.pending;select('destination').disabled=!!state.pending;$<HTMLButtonElement>('submit').disabled=!state.viewBinding;}
 });
 select('destination').addEventListener('change',async()=>{
     if(busy||state.pending||!val('destination')) return;
