@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ from docsrc.core.library import Library
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy
 from docsrc.server.auth import Credentials, Sessions, AuthenticationError
 from docsrc.server.capture import submit
+from docsrc.server.address import listener_address,allowed_peer,private_ipv4
 
 
 PNG=base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII=")
@@ -54,8 +56,9 @@ class ServiceTest(unittest.TestCase):
         self.process=None
         self.addCleanup(self.stop)
 
-    def start(self):
-        self.process=subprocess.Popen([sys.executable,"-m","docsrc","--installation",str(self.state),"serve","--port","0"],
+    def start(self,lan=None):
+        extra=["--lan",lan] if lan is not None else []
+        self.process=subprocess.Popen([sys.executable,"-m","docsrc","--installation",str(self.state),"serve","--port","0",*extra],
                                       stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         deadline=time.monotonic()+15
         while time.monotonic()<deadline:
@@ -66,6 +69,7 @@ class ServiceTest(unittest.TestCase):
                 self.info=json.loads((self.state/"service.json").read_text())
                 # Ensure this is the listening server, not a stale descriptor.
                 self.port=urlsplit(self.info["http_origin"]).port
+                self.host=urlsplit(self.info["http_origin"]).hostname
                 code,_,_=self.http("GET","/")
                 if code==200:
                     self.origin=self.info["http_origin"]
@@ -96,7 +100,7 @@ class ServiceTest(unittest.TestCase):
             body=json.dumps(body,separators=(",",":")).encode()
         if body is not None:
             hdr.setdefault("Content-Type","application/json")
-        conn=http.client.HTTPConnection("127.0.0.1",self.port,timeout=10)
+        conn=http.client.HTTPConnection(self.host,self.port,timeout=10)
         try:
             conn.request(method,path,body=body,headers=hdr)
             response=conn.getresponse()
@@ -163,6 +167,69 @@ class ServiceTest(unittest.TestCase):
         self.stop()
         self.assertFalse(descriptor.exists())
         self.assertEqual(len(json.loads(self.cli("library","list").stdout)),2)
+
+    def test_local_and_lan_listener_policy(self):
+        self.assertEqual(listener_address(),"127.0.0.1")
+        for ip in ("10.1.2.3","172.16.0.2","172.31.1.2","192.168.1.50"):
+            self.assertEqual(listener_address(ip),ip)
+            self.assertTrue(allowed_peer(ip,"192.168.2.3"))
+            self.assertFalse(allowed_peer(ip,"8.8.8.8"))
+        for ip in ("0.0.0.0","127.0.0.1","8.8.8.8","172.32.0.1","192.169.0.1","169.254.1.2","::","server.local"):
+            with self.assertRaises(ValueError):
+                listener_address(ip)
+        self.start()
+        alias="localhost:"+str(self.port)
+        origin="http://"+alias
+        self.assertEqual(self.http("GET","/",headers={"Host":alias})[0],200)
+        self.assertEqual(self.http("POST","/api/v2/session",{},self.bearer(self.owner)|{"Host":alias,"Origin":origin})[0],200)
+        self.assertEqual(self.http("POST","/api/v2/session",{},self.bearer(self.owner)|{"Host":alias,"Origin":self.origin})[0],403)
+
+    def test_private_lan_capture_and_owner_session(self):
+        # CI fixture only: choose a local RFC1918 interface, without probing
+        # any external host or enabling an unrestricted wildcard listener.
+        try:
+            addresses=socket.gethostbyname_ex(socket.gethostname())[2]
+        except OSError:
+            addresses=[]
+        address=next((ip for ip in addresses if private_ipv4(ip)),None)
+        if not address:
+            self.skipTest("no private IPv4 fixture interface")
+        self.start(lan=address)
+        self.assertEqual(self.host,address)
+        self.assertEqual(self.http("GET","/",headers={"Host":"untrusted.example"})[0],400)
+        self.assertEqual(self.capture_call(envelope())["items"][0]["processing_state"],"registered")
+        self.login()
+        data=self.owner_call("GET","/api/v2/settings")
+        self.assertTrue(data["lan_http"])
+        self.assertEqual(data["origin"],self.origin)
+        self.assertEqual(len(json.loads(self.cli("library","list").stdout)),1)
+
+    def test_owner_settings_metadata_and_recovery_controls(self):
+        self.start()
+        for path in ("/api/v2/settings","/api/v2/operations"):
+            self.assertEqual(self.http("GET",path,headers=self.bearer())[0],403)
+        self.login()
+        settings=self.owner_call("GET","/api/v2/settings")
+        self.assertNotIn("token_digest",json.dumps(settings))
+        self.assertNotIn(self.capture["token"],json.dumps(settings))
+        self.assertFalse(settings["lan_http"])
+        self.owner_call("POST","/api/v2/settings/staging-limits",{"max_items":7,"max_bytes":1048576})
+        self.owner_call("POST","/api/v2/settings/tag-vocabulary",{"tags":["History/WW1"]})
+        self.assertEqual(self.owner_call("GET","/api/v2/settings")["tag_vocabulary"],["history/ww1"])
+        self.assertEqual(json.loads(self.cli("review","capacity").stdout)["max_items"],7)
+        self.capture_call(envelope())
+        row=self.owner_call("GET","/api/v2/library")["items"][0]
+        edit={"version_id":row["version_id"],"request_id":"metadata-fixture","title":"Corrected title","tags":["history/ww1"]}
+        url="/api/v2/library/"+row["source_id"]+"/metadata"
+        saved=self.owner_call("POST",url,edit)
+        self.assertNotEqual(saved["version_id"],row["version_id"])
+        self.assertEqual(self.owner_call("POST",url,edit),saved)
+        self.assertEqual(self.owner_call("GET","/api/v2/library")["items"][0]["metadata"]["title"],"Corrected title")
+        self.assertEqual(self.owner_call("POST","/api/v2/library/reconcile",{})["indexed"],1)
+        self.assertFalse(self.owner_call("POST","/api/v2/operations/recover",{})["recovery_required"])
+        self.assertIn("operations",json.loads(self.cli("operations").stdout))
+        self.owner_call("POST","/api/v2/settings/credentials/"+self.other["credential_id"]+"/revoke",{})
+        self.assertEqual(self.http("GET","/api/v2/capabilities",headers=self.bearer(self.other))[0],401)
 
     def test_scope_sessions_csrf_and_token_revocation(self):
         self.start()

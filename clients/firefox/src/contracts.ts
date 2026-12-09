@@ -166,9 +166,17 @@ export function uuid(v: unknown): string { if (typeof v !== 'string' || !UUID.te
     fail('Invalid receipt identifier.'); return v; }
 export function iso(v: unknown): string { const s = str(v, 64); if (!/^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(s) || !Number.isFinite(Date.parse(s)))
     fail('Invalid observation time.'); return s; }
+function localHttpHost(host: string): boolean {
+    if (host === 'localhost' || host === '127.0.0.1') return true;
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return false;
+    const octets=host.split('.').map(Number);
+    if (octets.some(v=>v>255)) return false;
+    const [first=-1,second=-1]=octets;
+    return first===10 || (first===172 && second>=16 && second<=31) || (first===192 && second===168);
+}
 export function baseUrl(raw: string, development: boolean): string {
     if (typeof raw !== 'string' || !raw || raw !== raw.trim() || !/^https?:\/\//i.test(raw) || /[\s\\?#%]/u.test(raw))
-        fail('Enter a clean HTTPS server base URL without query, fragment or escapes.');
+        fail('Enter a clean server base URL without query, fragment or escapes.');
     let u: URL;
     try {
         u = new URL(raw);
@@ -176,8 +184,8 @@ export function baseUrl(raw: string, development: boolean): string {
     catch {
         fail('Invalid server URL.');
     }
-    if (u.username || u.password || !u.hostname || !(u.protocol === 'https:' || development && u.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(u.hostname)))
-        fail('HTTPS is required; HTTP is only allowed on explicit loopback development.');
+    if (u.username || u.password || !u.hostname || !(u.protocol === 'https:' || development && u.protocol === 'http:' && localHttpHost(u.hostname)))
+        fail('HTTP requires explicit local/LAN consent and a loopback or private IPv4 server address.');
     if (/\/\.{1,2}(?:\/|$)/.test(raw) || !/^\/[A-Za-z0-9_./~-]*$/.test(u.pathname))
         fail('Invalid API base path.');
     return u.origin + u.pathname.replace(/\/+$/, '');

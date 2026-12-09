@@ -17,6 +17,7 @@ from docsrc.core.library import Library
 from .auth import Credentials,Sessions
 from .local import DESCRIPTOR,SOCKET,LocalServer,private_file
 from .http import HttpServer
+from .address import listener_address
 
 
 @dataclass
@@ -28,9 +29,10 @@ class Application:
     nonce: str
 
 
-def serve(state: Path,port: int=8765) -> None:
+def serve(state: Path,port: int=8765, *, lan: str | None=None) -> None:
+    bind=listener_address(lan)
     if not 0<=port<=65535:
-        raise ValueError("invalid loopback port")
+        raise ValueError("invalid service port")
     with open_installation(state) as (installation,db):
         lib=Library(installation,db)
         # No automatic acquisition/provider calls on startup. Incomplete
@@ -54,12 +56,14 @@ def serve(state: Path,port: int=8765) -> None:
             stop=True
         previous={sig:signal.signal(sig,shutdown) for sig in (signal.SIGTERM,signal.SIGINT)}
         try:
-            http=HttpServer(("127.0.0.1",port),app)
+            http=HttpServer((bind,port),app)
             local=LocalServer(socket_path,app)
             info={"protocol":1,"service_id":app.service_id,"installation_id":installation.id,
                   "http_origin":http.origin,"socket":SOCKET,"nonce":app.nonce}
             write_new(descriptor,json.dumps(info,sort_keys=True).encode())
             published=True
+            if lan is not None:
+                print("WARNING: LAN HTTP is unencrypted; use only a trusted private network. Do not forward this port.",flush=True)
             print("Docsrc service: "+http.origin,flush=True)
             with selectors.DefaultSelector() as selector:
                 selector.register(http,selectors.EVENT_READ)

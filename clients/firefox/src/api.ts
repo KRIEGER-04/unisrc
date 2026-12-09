@@ -1,4 +1,4 @@
-import { type Capabilities, type Options, type Receipt, legacyCapabilities, richCapabilities, receipt, permissionPattern, DATA_TYPES, fail, uuid, byteLength } from './contracts.js';
+import { type Capabilities, type Options, type Receipt, baseUrl, legacyCapabilities, richCapabilities, receipt, permissionPattern, DATA_TYPES, fail, uuid, byteLength } from './contracts.js';
 export class ApiError extends Error {
     constructor(message: string, public status = 0, public retryAfter = 0) { super(message); }
 }
@@ -16,6 +16,8 @@ export async function request(options: Options, token: string, path: string, bod
         fail('Disallowed API route.');
     if (body !== undefined && (![ROUTES.v1, ROUTES.v2].includes(path as typeof ROUTES.v1 | typeof ROUTES.v2) || byteLength(body) > 2097152))
         fail('Disallowed submission route or body limit.');
+    if (baseUrl(options.base,options.development)!==options.base)
+        fail("Invalid configured server origin.");
     await checkPermissions(options.base);
     const base = new URL(options.base);
     const url = new URL(options.base + path);

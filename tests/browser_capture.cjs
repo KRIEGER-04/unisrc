@@ -7,6 +7,12 @@ const { spawn, spawnSync } = require("node:child_process");
 const assert = require("node:assert/strict");
 
 (async () => {
+  const lan=process.argv.includes("--lan")?Object.values(os.networkInterfaces()).flat().find(x=>{
+    if(!x||x.family!=="IPv4"||x.internal)return false;
+    const [a,b]=x.address.split(".").map(Number);
+    return a===10||(a===172&&b>=16&&b<=31)||(a===192&&b===168);
+  })?.address:null;
+  if(process.argv.includes("--lan")&&!lan)throw Error("No private IPv4 CI fixture interface");
   const root=fs.mkdtempSync(path.join(os.tmpdir(),"docsrc-ui-"));
   const state=path.join(root,"state");
   const prefix=["-m","docsrc","--installation",state];
@@ -20,7 +26,7 @@ const assert = require("node:assert/strict");
   try {
     cli("init","--library",path.join(root,"library"));
     const owner=cli("auth","create","--role","owner","--label","browser fixture");
-    service=spawn(python,[...prefix,"serve","--port","0"],{stdio:"ignore"});
+    service=spawn(python,[...prefix,"serve","--port","0",...(lan?["--lan",lan]:[])],{stdio:"ignore"});
     let origin;
     const deadline=Date.now()+20000;
     while(Date.now()<deadline) {
@@ -34,13 +40,19 @@ const assert = require("node:assert/strict");
       await new Promise(resolve=>setTimeout(resolve,50));
     }
     if(!origin)throw Error("Fixture service not available");
-    browser=await chromium.launch({executablePath:process.env.CAPTURE_TEST_CHROMIUM,headless:true});
+    browser=await chromium.launch({executablePath:process.env.CAPTURE_TEST_CHROMIUM,headless:true,args:["--no-proxy-server"]});
     const page=await browser.newPage({acceptDownloads:true});
     const errors=[];
     page.on("pageerror",error=>errors.push(error.message));
     await page.goto(origin);
     await page.getByLabel("Access token").fill(owner.token);
     await page.getByRole("button",{name:"Connect",exact:true}).click();
+    if(lan){await page.locator("#lan-warning").waitFor({state:"visible"});assert.equal(await page.evaluate(()=>isSecureContext),false);}
+    await page.getByRole("button",{name:"Settings",exact:true}).click();
+    await page.locator("#max-items").fill("23");
+    await page.locator("#max-bytes").fill("1048576");
+    await page.getByRole("button",{name:"Save limits",exact:true}).click();
+    await page.locator("#status").filter({hasText:"Staging limits saved."}).waitFor();
     await page.getByRole("button",{name:"Capture",exact:true}).click();
     await page.locator("#content").fill("A staged browser input");
     await page.locator("#handling").selectOption("stage");
@@ -82,7 +94,7 @@ const assert = require("node:assert/strict");
     await page.getByRole("button",{name:"Sign out",exact:true}).click();
     await page.getByLabel("Access token").waitFor();
     assert.deepEqual(errors,[]);
-    console.log("Real Chromium dashboard capture/review/version/download/delete flow passed");
+    console.log("Real Chromium dashboard capture/review/version/download/delete flow passed ("+(lan?"LAN HTTP":"loopback HTTP")+")");
   }finally {
     if(browser)await browser.close();
     if(service&&service.exitCode===null) {

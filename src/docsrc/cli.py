@@ -48,6 +48,7 @@ def parser() -> argparse.ArgumentParser:
     init.add_argument("--library", type=Path)
     serve = commands.add_parser("serve",help="run the authenticated local service")
     serve.add_argument("--port",type=int,default=8765)
+    serve.add_argument("--lan",metavar="PRIVATE_IPV4",help="explicitly enable unencrypted HTTP on one trusted private LAN IPv4 interface (no wildcard binding)")
     auth = commands.add_parser("auth",help="manage local service credentials")
     auth_actions = auth.add_subparsers(dest="auth_action",required=True)
     issue = auth_actions.add_parser("create")
@@ -107,6 +108,8 @@ def parser() -> argparse.ArgumentParser:
     inspect.add_argument("--transcription-model")
     inspect.add_argument("--continuous-context", action="store_true")
     commands.add_parser("status", help="inspect registry counts and pending recovery without executing it")
+    ops=commands.add_parser("operations",help="inspect durable pending operations")
+    ops.add_argument("--recover",action="store_true",help="recover existing file intents and cleanup, never start retrieval")
     withdraw_command=commands.add_parser("withdraw",help="block normal reads/exports while retaining managed bytes")
     withdraw_command.add_argument("source_id")
     withdraw_command.add_argument("--version",required=True,help="expected current version")
@@ -367,6 +370,10 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         from .core.status import status
         emit(status(library,LOCAL_OWNER))
         return 0
+    if args.command == "operations":
+        from .core.status import operations,recover_operations
+        emit((recover_operations if args.recover else operations)(library,LOCAL_OWNER))
+        return 0
     library.recover()
     if args.command in {"save","stage"}:
         return save_inputs(library, args)
@@ -424,7 +431,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "serve":
             from .server.runtime import serve
-            serve(args.installation,args.port)
+            serve(args.installation,args.port,lan=args.lan)
             return 0
         if args.command == "inspect":
             packet = produce(file_request(args.input.expanduser().absolute(), args.profile, (), False,

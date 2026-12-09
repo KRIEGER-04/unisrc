@@ -1,4 +1,4 @@
-"""Bounded loopback HTTP adapter; no arbitrary filesystem paths or commands."""
+"""Bounded local/explicit private LAN HTTP adapter; no arbitrary filesystem paths or commands."""
 from __future__ import annotations
 
 from dataclasses import asdict
@@ -17,9 +17,11 @@ from docsrc.core.catalog import Catalog,Selection
 from docsrc.core.commands import Actor,CoreError,Conflict,IntegrityError,ReviewCommand
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn
 from docsrc.core.staging import Staging
-from docsrc.core.status import status
+from docsrc.core.status import status,operations,recover_operations
+from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from .auth import AuthenticationError,AuthorizationError,SESSION_SECONDS
 from .capture import MAX_REQUEST,MAX_IMAGE_REQUEST,capabilities,capture_status,submit
+from .address import allowed_peer,authority,listener_address
 
 SESSION_COOKIE="docsrc_session"
 STATIC=Path(__file__).parent/"static"
@@ -52,6 +54,30 @@ class DeleteInput(Strict):
     digest: str=Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class EmptyInput(Strict):
+    pass
+
+
+class LimitsInput(Strict):
+    max_items: int=Field(ge=1,le=10000)
+    max_bytes: int=Field(ge=1,le=2*1024**3)
+
+
+class VocabularyInput(Strict):
+    tags: list[str]=Field(min_length=1,max_length=32)
+    remove: bool=False
+
+
+class MetadataInput(Strict):
+    request_id: str=Field(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$")
+    version_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    title: str | None=Field(default=None,max_length=4096)
+    authors: list[str] | None=Field(default=None,max_length=256)
+    tags: list[str] | None=Field(default=None,max_length=100)
+    published_at: str | None=Field(default=None,max_length=128)
+    clear_date: bool=False
+
+
 class SearchInput(Strict):
     query: str | None=Field(default=None,max_length=4096)
     author: list[str]=Field(default_factory=list,max_length=32)
@@ -68,8 +94,16 @@ class HttpServer(HTTPServer):
 
     def __init__(self,address,app):
         self.app=app
-        super().__init__(address,Handler)
-        self.origin="http://127.0.0.1:"+str(self.server_port)
+        bind,port=address
+        self.bind=listener_address(None if bind=="127.0.0.1" else bind)
+        super().__init__((self.bind,port),Handler)
+        self.origin="http://"+authority(self.bind,self.server_port)
+        self.authorities={authority(self.bind,self.server_port)}
+        if self.bind=="127.0.0.1":
+            self.authorities.add(authority("localhost",self.server_port))
+
+    def verify_request(self,request,client_address):
+        return allowed_peer(self.bind,client_address[0])
 
     def handle_error(self,request,client_address):
         # No credential, locator or payload logging.
@@ -152,7 +186,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.server.app.credentials.authenticate(headers[0][7:])
 
     def _same_origin(self) -> None:
-        if self.headers.get_all("Origin")!=[self.server.origin]:
+        if self.headers.get_all("Origin")!=[self.request_origin]:
             raise AuthorizationError("same-origin browser action required")
 
     def _auth(self,*,owner: bool=False):
@@ -176,8 +210,12 @@ class Handler(BaseHTTPRequestHandler):
         return principal
 
     def _route(self) -> None:
-        if self.headers.get_all("Host")!=[self.server.origin.removeprefix("http://")]:
+        hosts=self.headers.get_all("Host") or []
+        if len(hosts)!=1 or hosts[0] not in self.server.authorities:
             raise HttpError(400,"unexpected Host")
+        # Only the explicitly configured literal authority (or local alias)
+        # is accepted; never trust forwarded Host/Origin headers.
+        self.request_origin="http://"+hosts[0]
         if len(self.path)>8192 or not self.path.startswith("/") or self.path.startswith("//"):
             raise HttpError(400,"invalid request target")
         parsed=urlsplit(self.path)
@@ -251,7 +289,43 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,{**status(lib,actor),"scheduler":"not_implemented","delivery":"not_configured"})
             return
         if path=="/api/v2/operations" and not post:
-            self._json(200,status(lib,actor))
+            self._json(200,operations(lib,actor))
+            return
+        if path=="/api/v2/operations/recover" and post:
+            self._model(EmptyInput)
+            self._json(200,recover_operations(lib,actor))
+            return
+        if path=="/api/v2/settings" and not post:
+            self._json(200,{"installation_id":lib.installation.id,"library":str(lib.installation.library),
+                            "origin":self.request_origin,"lan_http":self.server.bind!="127.0.0.1",
+                            "staging":Staging(lib).capacity(actor),"tag_vocabulary":Catalog(lib).vocabulary(actor),
+                            "credentials":app.credentials.list()})
+            return
+        if path=="/api/v2/settings/staging-limits" and post:
+            m=self._model(LimitsInput)
+            self._json(200,Staging(lib).configure_limits(actor,"reference",max_items=m.max_items,max_bytes=m.max_bytes))
+            return
+        if path=="/api/v2/settings/tag-vocabulary" and post:
+            m=self._model(VocabularyInput)
+            self._json(200,{"tags":Catalog(lib).configure_vocabulary(actor,tuple(m.tags),remove=m.remove)})
+            return
+        match=re.fullmatch(r"/api/v2/settings/credentials/("+HEX+r")/revoke",path)
+        if match and post:
+            self._model(EmptyInput)
+            self._json(200,app.credentials.revoke(match[1]))
+            return
+        if path=="/api/v2/library/reconcile" and post:
+            self._model(EmptyInput)
+            self._json(200,Catalog(lib).rebuild(actor))
+            return
+        match=re.fullmatch(r"/api/v2/library/("+HEX+r")/metadata",path)
+        if match and post:
+            m=self._model(MetadataInput)
+            edit=MetadataEdit(match[1],m.version_id,m.request_id,title=m.title,
+                              authors=tuple(m.authors) if m.authors is not None else None,
+                              tags=tuple(m.tags) if m.tags is not None else None,
+                              published_at=m.published_at,clear_date=m.clear_date)
+            self._json(200,asdict(correct_metadata(lib,actor,edit)))
             return
         if path=="/api/v2/library" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=8)

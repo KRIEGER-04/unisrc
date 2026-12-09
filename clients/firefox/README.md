@@ -4,7 +4,7 @@ The browser extension is a client of Docsrc's capture API, not a separate librar
 
 ## Target behavior
 
-Connect to an authenticated local or remote Docsrc service using a dedicated capture-scoped credential. Submit a URL for retrieval, bookmark, selected text, visible page snapshot or a supplied single supported image. Choose the authorized collection and Save or Stage. Optional private capture reasons, confidence and tags remain distinct from source content.
+Connect to an authenticated localhost or trusted private LAN Docsrc service using a dedicated capture-scoped credential. Enter its literal local address (for example, http://127.0.0.1:8765 or http://192.168.1.50:8765), enable explicit local HTTP consent, and grant only that host. No domain or certificate is needed. LAN HTTP is unencrypted; do not use public Wi-Fi or expose the port externally. Submit a URL for retrieval, bookmark, selected text, visible page snapshot or a supplied single supported image. Choose the authorized collection and Save or Stage. Optional private capture reasons, confidence and tags remain distinct from source content.
 
 Display a receipt with truthful staged, queued, saved, partial or failed status. A capture-only credential must not grant review, library administration, connector configuration or consumer access. No embedded source instructions may execute. Use minimal browser permissions and bounded extraction.
 

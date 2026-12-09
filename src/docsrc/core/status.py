@@ -31,3 +31,32 @@ def status(library: Library, actor: Actor) -> dict:
           "pending_stage_payload_cleanup": db.execute("SELECT count(*) FROM stage_payloads WHERE status IN ('writing','cleanup')").fetchone()[0],
           "pending_reviews": db.execute("SELECT count(*) FROM review_requests WHERE status='pending'").fetchone()[0],
           "recovery_required": pending + cleanup + groups + deletions > 0 or bool(db.execute("SELECT 1 FROM review_requests WHERE status='pending' LIMIT 1").fetchone()) or bool(db.execute("SELECT 1 FROM stage_payloads WHERE status IN ('writing','cleanup') LIMIT 1").fetchone())}
+
+
+def operations(library: Library, actor: Actor) -> dict:
+    """Bounded summaries of durable work; never expose prepared payloads."""
+    health=status(library,actor)
+    db=library.db
+    collection="reference"
+    queries={
+        "saves": """SELECT actor,id AS request_id,status,operation_id FROM requests
+                     WHERE collection=? AND operation_id IS NOT NULL ORDER BY id LIMIT 50""",
+        "acquisitions": """SELECT actor,id AS request_id FROM acquisition_groups
+                           WHERE collection=? AND completed_at IS NULL ORDER BY id LIMIT 50""",
+        "deletions": """SELECT id AS operation_id,source_id,digest FROM deletion_operations
+                        WHERE collection=? AND status='pending' ORDER BY id LIMIT 50""",
+        "reviews": """SELECT r.actor,r.id AS request_id,r.candidate_id,r.action,r.status,
+                      c.revision,c.state FROM review_requests r JOIN stage_candidates c ON c.id=r.candidate_id
+                      WHERE r.collection=? AND r.status IN ('pending','failed','uncertain')
+                      ORDER BY c.updated_at DESC,r.id LIMIT 50""",
+    }
+    pending={name:[dict(row) for row in db.execute(sql,(collection,))]
+             for name,sql in queries.items()}
+    return {**health,"operations":pending,"page_limit":50}
+
+
+def recover_operations(library: Library, actor: Actor) -> dict:
+    """Resume existing file intents/cleanup only, never initiate retrieval."""
+    status(library,actor)
+    Staging(library).recover()
+    return operations(library,actor)
