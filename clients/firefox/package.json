@@ -1,0 +1,21 @@
+{
+  "name": "@docsrc/firefox-capture",
+  "version": "0.1.5",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "lint": "npm run typecheck && node scripts/lint.mjs",
+    "webext:lint": "web-ext lint --source-dir dist --warnings-as-errors",
+    "webext:build": "web-ext build --source-dir dist --artifacts-dir artifacts --overwrite-dest",
+    "mock": "node tests/mock-server.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.8.3"
+  }
+}

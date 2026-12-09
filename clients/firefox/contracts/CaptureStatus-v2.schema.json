@@ -1,0 +1,266 @@
+{
+  "$defs": {
+    "Confidence": {
+      "additionalProperties": false,
+      "properties": {
+        "confidence": {
+          "enum": [
+            "unassessed",
+            "low",
+            "medium",
+            "high"
+          ],
+          "title": "Confidence",
+          "type": "string"
+        }
+      },
+      "required": [
+        "confidence"
+      ],
+      "title": "Confidence",
+      "type": "object"
+    },
+    "StatusItem": {
+      "additionalProperties": false,
+      "properties": {
+        "item_id": {
+          "format": "uuid",
+          "title": "Item Id",
+          "type": "string"
+        },
+        "client_item_id": {
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
+          "title": "Client Item Id",
+          "type": "string"
+        },
+        "processing_state": {
+          "enum": [
+            "queued",
+            "leased",
+            "registered",
+            "failed",
+            "needs_review",
+            "needs_reconciliation",
+            "blocked_clinical",
+            "dismissed"
+          ],
+          "title": "Processing State",
+          "type": "string"
+        },
+        "handling_intent": {
+          "enum": [
+            "stage",
+            "retain"
+          ],
+          "title": "Handling Intent",
+          "type": "string"
+        },
+        "disposition": {
+          "enum": [
+            "retained",
+            "staged",
+            "filtered"
+          ],
+          "title": "Disposition",
+          "type": "string"
+        },
+        "reference_state": {
+          "enum": [
+            "saved",
+            "partially_saved",
+            "unknown",
+            "not_saved",
+            "staged",
+            "withdrawn",
+            "unavailable",
+            "vault_not_applicable"
+          ],
+          "title": "Reference State",
+          "type": "string"
+        },
+        "already_saved": {
+          "title": "Already Saved",
+          "type": "boolean"
+        },
+        "publication_state": {
+          "const": "unknown",
+          "title": "Publication State",
+          "type": "string"
+        },
+        "accepted_scope": {
+          "title": "Accepted Scope",
+          "type": "string"
+        },
+        "assessment": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "retrieval_state": {
+          "enum": [
+            "requested",
+            "complete",
+            "failed",
+            "blocked",
+            "not_requested"
+          ],
+          "title": "Retrieval State",
+          "type": "string"
+        },
+        "coverage": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Coverage"
+        },
+        "reason_code": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reason Code"
+        },
+        "native_commit_verified": {
+          "title": "Native Commit Verified",
+          "type": "boolean"
+        },
+        "retryable": {
+          "title": "Retryable",
+          "type": "boolean"
+        },
+        "source_version_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Source Version Id"
+        },
+        "delivery_state": {
+          "enum": [
+            "not_released",
+            "not_configured",
+            "pending",
+            "quarantined",
+            "acknowledged",
+            "revoked",
+            "unavailable"
+          ],
+          "title": "Delivery State",
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "date-time",
+          "title": "Updated At",
+          "type": "string"
+        },
+        "payload_available": {
+          "title": "Payload Available",
+          "type": "boolean"
+        },
+        "retention": {
+          "enum": [
+            "available",
+            "deleted",
+            "unavailable"
+          ],
+          "title": "Retention",
+          "type": "string"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Revision"
+        }
+      },
+      "required": [
+        "item_id",
+        "client_item_id",
+        "processing_state",
+        "handling_intent",
+        "disposition",
+        "reference_state",
+        "already_saved",
+        "publication_state",
+        "accepted_scope",
+        "assessment",
+        "retrieval_state",
+        "coverage",
+        "reason_code",
+        "native_commit_verified",
+        "retryable",
+        "source_version_id",
+        "delivery_state",
+        "updated_at",
+        "payload_available",
+        "retention",
+        "revision"
+      ],
+      "title": "StatusItem",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "CaptureStatus/v2",
+      "title": "Schema",
+      "type": "string"
+    },
+    "capture_id": {
+      "format": "uuid",
+      "title": "Capture Id",
+      "type": "string"
+    },
+    "request_key": {
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
+      "title": "Request Key",
+      "type": "string"
+    },
+    "destination": {
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
+      "title": "Destination",
+      "type": "string"
+    },
+    "received_at": {
+      "format": "date-time",
+      "title": "Received At",
+      "type": "string"
+    },
+    "items": {
+      "items": {
+        "$ref": "#/$defs/StatusItem"
+      },
+      "title": "Items",
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema",
+    "capture_id",
+    "request_key",
+    "destination",
+    "received_at",
+    "items"
+  ],
+  "title": "CaptureStatus",
+  "type": "object"
+}

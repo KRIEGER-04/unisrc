@@ -1,0 +1,457 @@
+{
+  "$defs": {
+    "Assessment": {
+      "additionalProperties": false,
+      "properties": {
+        "confidence": {
+          "default": "unassessed",
+          "enum": [
+            "unassessed",
+            "low",
+            "medium",
+            "high"
+          ],
+          "title": "Confidence",
+          "type": "string"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "maxLength": 2000,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rationale"
+        }
+      },
+      "title": "Assessment",
+      "type": "object"
+    },
+    "Context": {
+      "additionalProperties": false,
+      "properties": {
+        "user_note": {
+          "anyOf": [
+            {
+              "maxLength": 2000,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User Note"
+        },
+        "tags": {
+          "items": {
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
+            "type": "string"
+          },
+          "maxItems": 20,
+          "title": "Tags",
+          "type": "array"
+        },
+        "source_instance_ref": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Instance Ref"
+        }
+      },
+      "title": "Context",
+      "type": "object"
+    },
+    "Item": {
+      "additionalProperties": false,
+      "properties": {
+        "item_id": {
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
+          "title": "Item Id",
+          "type": "string"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "const": "web_capture",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Kind"
+        },
+        "url": {
+          "anyOf": [
+            {
+              "maxLength": 2048,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Url"
+        },
+        "locator": {
+          "anyOf": [
+            {
+              "maxLength": 2048,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Locator"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "maxLength": 16384,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text"
+        },
+        "snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Snapshot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextFile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "retrieval": {
+          "default": "none",
+          "enum": [
+            "none",
+            "bookmark",
+            "fetch"
+          ],
+          "title": "Retrieval",
+          "type": "string"
+        },
+        "capture_intent": {
+          "anyOf": [
+            {
+              "enum": [
+                "auto",
+                "link_only",
+                "url_only",
+                "bookmark",
+                "page",
+                "selection",
+                "content_only",
+                "file"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Capture Intent"
+        },
+        "acquisition_policy": {
+          "anyOf": [
+            {
+              "enum": [
+                "none",
+                "server_if_allowed"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Acquisition Policy"
+        },
+        "profile_hint": {
+          "anyOf": [
+            {
+              "enum": [
+                "article",
+                "tweet",
+                "youtube",
+                "pdf",
+                "generic"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Profile Hint"
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "maxProperties": 20,
+          "title": "Metadata",
+          "type": "object"
+        },
+        "handling_intent": {
+          "default": "retain",
+          "enum": [
+            "retain",
+            "stage"
+          ],
+          "title": "Handling Intent",
+          "type": "string"
+        },
+        "user_assessment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Assessment"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "observed_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Observed At"
+        }
+      },
+      "required": [
+        "item_id"
+      ],
+      "title": "Item",
+      "type": "object"
+    },
+    "Snapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "scope": {
+          "enum": [
+            "selection",
+            "article_extract",
+            "visible_post",
+            "visible_thread_excerpt"
+          ],
+          "title": "Scope",
+          "type": "string"
+        },
+        "format": {
+          "enum": [
+            "text",
+            "markdown"
+          ],
+          "title": "Format",
+          "type": "string"
+        },
+        "content": {
+          "maxLength": 1048576,
+          "minLength": 1,
+          "title": "Content",
+          "type": "string"
+        },
+        "extractor": {
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
+          "title": "Extractor",
+          "type": "string"
+        },
+        "extractor_version": {
+          "maxLength": 100,
+          "minLength": 1,
+          "title": "Extractor Version",
+          "type": "string"
+        },
+        "truncated": {
+          "default": false,
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "warnings": {
+          "items": {
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
+            "type": "string"
+          },
+          "maxItems": 20,
+          "title": "Warnings",
+          "type": "array"
+        }
+      },
+      "required": [
+        "scope",
+        "format",
+        "content",
+        "extractor",
+        "extractor_version"
+      ],
+      "title": "Snapshot",
+      "type": "object"
+    },
+    "TextFile": {
+      "additionalProperties": false,
+      "properties": {
+        "filename": {
+          "title": "Filename",
+          "type": "string"
+        },
+        "content_base64": {
+          "title": "Content Base64",
+          "type": "string"
+        }
+      },
+      "required": [
+        "filename",
+        "content_base64"
+      ],
+      "title": "TextFile",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "anyOf": [
+        {
+          "const": "CaptureRequest/v2",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Schema"
+    },
+    "schema_version": {
+      "anyOf": [
+        {
+          "const": 2,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Schema Version"
+    },
+    "capture_id": {
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
+      "title": "Capture Id",
+      "type": "string"
+    },
+    "source_channel": {
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
+      "title": "Source Channel",
+      "type": "string"
+    },
+    "requested_destination": {
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
+      "title": "Requested Destination",
+      "type": "string"
+    },
+    "context": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Context"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "allow_recollection": {
+      "default": false,
+      "title": "Allow Recollection",
+      "type": "boolean"
+    },
+    "sensitivity": {
+      "enum": [
+        "public",
+        "restricted",
+        "unknown"
+      ],
+      "title": "Sensitivity",
+      "type": "string"
+    },
+    "submitted_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Submitted At"
+    },
+    "items": {
+      "items": {
+        "$ref": "#/$defs/Item"
+      },
+      "maxItems": 10,
+      "minItems": 1,
+      "title": "Items",
+      "type": "array"
+    }
+  },
+  "required": [
+    "capture_id",
+    "source_channel",
+    "requested_destination",
+    "sensitivity",
+    "items"
+  ],
+  "title": "Capture",
+  "type": "object"
+}

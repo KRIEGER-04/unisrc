@@ -1,0 +1,10 @@
+import {rmSync, mkdirSync, cpSync, existsSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+const compiler = existsSync('node_modules/typescript/bin/tsc') ? [process.execPath, 'node_modules/typescript/bin/tsc'] : ['tsc'];
+const version = spawnSync(compiler[0], [...compiler.slice(1),'--version'], {encoding:'utf8'});
+if (version.stdout?.trim() !== 'Version 5.8.3') throw Error('TypeScript 5.8.3 required; install the pinned compiler per README.');
+rmSync('dist',{recursive:true,force:true});mkdirSync('dist');
+const result=spawnSync(compiler[0],[...compiler.slice(1),'-p','tsconfig.json'],{stdio:'inherit'});
+if(result.status!==0) process.exit(result.status||1);
+cpSync('static','dist',{recursive:true});
+for (const name of ['PRIVACY.md','THIRD_PARTY_NOTICES.md']) cpSync(name,'dist/'+name);
