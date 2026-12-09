@@ -143,7 +143,6 @@ def extract_pdf_asset_stage(
             "pdfimages",
             "-png",
             "-p",
-            "-print-filenames",
             str(raw),
             str(prefix),
         ], capture=True)
