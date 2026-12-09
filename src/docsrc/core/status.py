@@ -6,41 +6,46 @@ from .library import Library
 from .staging import Staging
 
 
-def status(library: Library, actor: Actor) -> dict:
-    actor.require("reference",save=True)
+def status(library: Library, actor: Actor, collection: str = "reference") -> dict:
+    actor.require(collection,save=True)
     if not actor.can_review or not actor.can_manage_identity:
         raise ValueError("installation status requires owner access")
     installation,db=library.installation,library.db
-    pending = db.execute("SELECT count(*) FROM save_intents").fetchone()[0]
-    deletions = db.execute("SELECT count(*) FROM deletion_operations WHERE status='pending'").fetchone()[0]
-    cleanup = db.execute("SELECT count(*) FROM requests WHERE status IN ('saved','duplicate') AND operation_id IS NOT NULL").fetchone()[0]
-    groups = db.execute("SELECT count(*) FROM acquisition_groups WHERE completed_at IS NULL").fetchone()[0]
-    uncertain_vision = db.execute(
-        """SELECT count(*) FROM acquisition_requests a WHERE a.vision_attempted=1
+    def count(sql: str) -> int:
+        return db.execute(sql,(collection,)).fetchone()[0]
+
+    pending = count("SELECT count(*) FROM save_intents i JOIN requests r ON r.operation_id=i.id WHERE r.collection=?")
+    deletions = count("SELECT count(*) FROM deletion_operations WHERE collection=? AND status='pending'")
+    cleanup = count("SELECT count(*) FROM requests WHERE collection=? AND status IN ('saved','duplicate') AND operation_id IS NOT NULL")
+    groups = count("SELECT count(*) FROM acquisition_groups WHERE collection=? AND completed_at IS NULL")
+    uncertain_vision = count(
+        """SELECT count(*) FROM acquisition_requests a WHERE a.collection=? AND a.vision_attempted=1
            AND NOT EXISTS (SELECT 1 FROM acquisition_groups g
            WHERE (g.actor,g.collection,g.id)=(a.actor,a.collection,a.id))"""
-    ).fetchone()[0]
-    return {"installation_id": installation.id, "library": str(installation.library),
-          "sources": db.execute("SELECT count(*) FROM sources WHERE visibility='active'").fetchone()[0],
-          "withdrawn_sources": db.execute("SELECT count(*) FROM sources WHERE visibility='withdrawn'").fetchone()[0],
+    )
+    batches = count("SELECT count(*) FROM connector_batches b JOIN connector_instances i ON i.id=b.instance_id WHERE i.collection=?")
+    stage_cleanup = count("SELECT count(*) FROM stage_payloads WHERE collection=? AND status IN ('writing','cleanup')")
+    reviews = count("SELECT count(*) FROM review_requests WHERE collection=? AND status='pending'")
+    return {"installation_id": installation.id, "library": str(installation.library), "collection":collection,
+          "sources": count("SELECT count(*) FROM sources WHERE collection=? AND visibility='active'"),
+          "withdrawn_sources": count("SELECT count(*) FROM sources WHERE collection=? AND visibility='withdrawn'"),
           "pending_deletions": deletions,
-          "versions": db.execute("SELECT count(*) FROM versions").fetchone()[0],
+          "versions": count("SELECT count(*) FROM versions v JOIN sources s ON s.id=v.source_id WHERE s.collection=?"),
           "pending_saves": pending, "pending_save_cleanup": cleanup, "pending_acquisition_groups": groups,
           "uncertain_vision_attempts": uncertain_vision,
-          "connectors": db.execute("SELECT count(*) FROM connector_instances").fetchone()[0],
-          "enabled_connectors": db.execute("SELECT count(*) FROM connector_instances WHERE enabled=1").fetchone()[0],
-          "pending_connector_batches": db.execute("SELECT count(*) FROM connector_batches").fetchone()[0],
-          "staging": Staging(library).capacity(actor),
-          "pending_stage_payload_cleanup": db.execute("SELECT count(*) FROM stage_payloads WHERE status IN ('writing','cleanup')").fetchone()[0],
-          "pending_reviews": db.execute("SELECT count(*) FROM review_requests WHERE status='pending'").fetchone()[0],
-          "recovery_required": pending + cleanup + groups + deletions > 0 or bool(db.execute("SELECT 1 FROM connector_batches LIMIT 1").fetchone()) or bool(db.execute("SELECT 1 FROM review_requests WHERE status='pending' LIMIT 1").fetchone()) or bool(db.execute("SELECT 1 FROM stage_payloads WHERE status IN ('writing','cleanup') LIMIT 1").fetchone())}
+          "connectors": count("SELECT count(*) FROM connector_instances WHERE collection=?"),
+          "enabled_connectors": count("SELECT count(*) FROM connector_instances WHERE collection=? AND enabled=1"),
+          "pending_connector_batches": batches,
+          "staging": Staging(library).capacity(actor,collection),
+          "pending_stage_payload_cleanup": stage_cleanup,
+          "pending_reviews": reviews,
+          "recovery_required": pending + cleanup + groups + deletions + batches + reviews + stage_cleanup > 0}
 
 
-def operations(library: Library, actor: Actor) -> dict:
+def operations(library: Library, actor: Actor, collection: str = "reference") -> dict:
     """Bounded summaries of durable work; never expose prepared payloads."""
-    health=status(library,actor)
+    health=status(library,actor,collection)
     db=library.db
-    collection="reference"
     queries={
         "connectors": """SELECT i.id,i.enabled,r.due_at,r.last_attempt,r.last_success,r.lease_until,r.failure_count,r.coverage,r.error_code FROM connector_instances i JOIN connector_runtime r ON i.id=r.instance_id WHERE i.collection=? ORDER BY i.id LIMIT 50""",
         "saves": """SELECT actor,id AS request_id,status,operation_id FROM requests
@@ -59,8 +64,8 @@ def operations(library: Library, actor: Actor) -> dict:
     return {**health,"operations":pending,"page_limit":50}
 
 
-def recover_operations(library: Library, actor: Actor) -> dict:
+def recover_operations(library: Library, actor: Actor, collection: str = "reference") -> dict:
     """Resume existing file intents/cleanup only, never initiate retrieval."""
-    status(library,actor)
+    status(library,actor,collection)
     Staging(library).recover()
-    return operations(library,actor)
+    return operations(library,actor,collection)

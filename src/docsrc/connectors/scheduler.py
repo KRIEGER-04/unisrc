@@ -232,11 +232,17 @@ class Scheduler:
         recover_batches(self.library)
         return self._view(self._row(instance_id))
 
-    def due(self, *, limit: int=1) -> list[str]:
+    def due(self, *, limit: int=1, collections: frozenset[str] | None = None) -> list[str]:
         now=_stamp(self.clock())
-        return [r[0] for r in self.db.execute("""SELECT i.id FROM connector_instances i JOIN connector_runtime r
-            ON r.instance_id=i.id WHERE i.enabled=1 AND r.due_at<=? AND (r.lease_until IS NULL OR r.lease_until<=?)
-            ORDER BY r.due_at,i.id LIMIT ?""",(now,now,limit))]
+        sql="""SELECT i.id FROM connector_instances i JOIN connector_runtime r
+            ON r.instance_id=i.id WHERE i.enabled=1 AND r.due_at<=? AND (r.lease_until IS NULL OR r.lease_until<=?)"""
+        args: list = [now,now]
+        if collections is not None:
+            if not collections:
+                return []
+            sql+=" AND i.collection IN ("+",".join("?" for _ in collections)+")"
+            args.extend(sorted(collections))
+        return [r[0] for r in self.db.execute(sql+" ORDER BY r.due_at,i.id LIMIT ?",(*args,limit))]
 
     def _claim(self,actor: Actor,instance_id: str,expected_revision: int | None) -> Lease:
         row=self._row(instance_id)
@@ -513,4 +519,4 @@ class Scheduler:
             return self._fail(lease,exc)
 
     def run_due(self,actor: Actor,*,limit: int=1) -> list[dict]:
-        return [self.poll(actor,id) for id in self.due(limit=limit) if self._row(id)["collection"] in actor.collections]
+        return [self.poll(actor,id) for id in self.due(limit=limit,collections=actor.collections)]

@@ -1,5 +1,5 @@
 const field = id => document.getElementById(id);
-let pending, csrf, next;
+let pending, csrf, next, selectedCollection;
 let activePage = "overview-page", libraryNext, captureNext;
 const selectedStage = new Map();
 // randomUUID requires a secure context; getRandomValues is also available on
@@ -11,11 +11,19 @@ function requestId() {
   return [h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join("-");
 }
 field("lan-warning").hidden=location.protocol!=="http:"||["127.0.0.1","localhost"].includes(location.hostname);
+function scopedPath(path) {
+  if(selectedCollection && path.startsWith("/api/v2/") &&
+     !path.startsWith("/api/v2/session") && path!=="/api/v2/collections" &&
+     !path.startsWith("/api/v2/collections/")) {
+    return "/api/v2/collections/"+selectedCollection+path.slice("/api/v2".length);
+  }
+  return path;
+}
 async function call(path, body, authorization) {
   const headers = {"Content-Type": "application/json"};
   if (authorization) headers.Authorization = "Bearer " + authorization;
   if (csrf && body !== undefined) headers["X-CSRF-Token"] = csrf;
-  const response = await fetch(path, {method: body === undefined ? "GET" : "POST",
+  const response = await fetch(scopedPath(path), {method: body === undefined ? "GET" : "POST",
     cache:"no-store", credentials:"same-origin", redirect:"error", headers,
     body:body === undefined ? undefined : JSON.stringify(body)});
   const result = await response.json();
@@ -36,7 +44,7 @@ function append(parent, tag, text) {
 }
 function button(parent,label,fn) { append(parent,"button",label).onclick=report(fn); }
 function link(parent,label,url,download=false) {
-  const a=append(parent,"a",label);a.href=url;
+  const a=append(parent,"a",label);a.href=scopedPath(url);
   if(download)a.download="";else {a.target="_blank";a.rel="noopener noreferrer";}
   parent.append(document.createTextNode(" "));
   return a;
@@ -50,7 +58,7 @@ async function operations(data) {
   const panel=field("ops");
   pretty(panel,data);
   button(panel,"Refresh operations",()=>operations());
-  button(panel,"Recover committed file operations",async()=>{
+  button(panel,"Recover committed file operations (installation-wide)",async()=>{
     await operations(await call("/api/v2/operations/recover",{}));
     field("status").textContent="Recovery executed; pending items are shown above.";
   });
@@ -78,7 +86,7 @@ async function settings() {
   for(const credential of data.credentials) {
     const row=append(panel,"section","");
     append(row,"h3",credential.label);
-    append(row,"p",credential.role+" · "+credential.credential_id+(credential.revoked_at?" · Revoked":" · Active"));
+    append(row,"p",credential.role+(credential.collection?" · "+credential.collection:"")+" · "+credential.credential_id+(credential.revoked_at?" · Revoked":" · Active"));
     if(!credential.revoked_at)button(row,"Revoke",async()=>{
       if(!confirm("Revoke this credential and its sessions?"))return;
       await call("/api/v2/settings/credentials/"+credential.credential_id+"/revoke",{});
@@ -95,15 +103,44 @@ field("tag-form").onsubmit=report(async()=>{
   await call("/api/v2/settings/tag-vocabulary",{tags,remove:field("tag-change").value==="remove"});
   field("tag-input").value="";await settings();field("status").textContent="Tag vocabulary updated.";
 });
+function switchCollection(value) {
+  if(pending) {
+    field("collection-select").value=selectedCollection||"";
+    throw Error("Resolve the pending capture before switching collections.");
+  }
+  location.hash="collection="+encodeURIComponent(value);
+  location.reload();
+}
+field("collection-select").onchange=report(()=>switchCollection(field("collection-select").value));
+field("collection-create").onsubmit=report(async()=>{
+  if(pending)throw Error("Resolve the pending capture before creating another collection.");
+  const result=await call("/api/v2/collections",{id:field("collection-id").value});
+  switchCollection(result.id);
+});
 async function connected(session) {
   csrf=session.csrf;
   field("token").value="";field("connect").hidden=true;field("dashboard").hidden=false;
-  field("dest").replaceChildren(new Option("reference","reference"));field("capture").hidden=false;
-  await showPage(activePage);
+  const available=session.collections||[];
+  const requested=new URLSearchParams(location.hash.slice(1)).get("collection");
+  selectedCollection=available.length===1?available[0]:available.includes(requested)?requested:null;
+  const selector=field("collection-select");
+  selector.replaceChildren(new Option("Choose collection",""),...available.map(id=>new Option(id,id)));
+  selector.options[0].disabled=true;
+  selector.value=selectedCollection||"";
+  field("collection-picker").hidden=available.length===1;
+  field("dashboard-nav").hidden=!selectedCollection;
+  field("dest").replaceChildren(...(selectedCollection?[new Option(selectedCollection,selectedCollection)]:[]));
+  field("capture").hidden=!selectedCollection;
+  if(selectedCollection) await showPage(activePage);
+  else {
+    for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=true;
+    field("status").textContent="Choose a collection to continue.";
+  }
 }
 field("connect").onsubmit=report(async()=>connected(await call("/api/v2/session",{},field("token").value)));
 field("logout").onclick=report(async()=>{await call("/api/v2/session/logout",{});location.reload();});
 async function showPage(page) {
+  if(!selectedCollection)return;
   activePage=page;
   for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=p.id!==page;
   for(const b of document.querySelectorAll("[data-panel]"))b.setAttribute("aria-pressed",String(b.dataset.panel===page));
@@ -178,7 +215,7 @@ function connectorEditor(item) {
   kind.onchange=updateKind;mode.onchange=()=>{days.disabled=!!item||mode.value!=="backfill";};updateKind();
   append(form,"button","Save connector");
   form.onsubmit=report(async()=>{
-    const updated={...definition,id:id.value,kind:kind.value,label:label.value,interval_seconds:Number(interval.value),
+    const updated={...definition,collection:selectedCollection,id:id.value,kind:kind.value,label:label.value,interval_seconds:Number(interval.value),
       initial_mode:mode.value,backfill_days:mode.value==="backfill"?Number(days.value):null,
       admission_default:admission.value,settings:JSON.parse(settings.value)};
     await call("/api/v2/connectors/configure",{definition:updated,revision:item?.revision??null});

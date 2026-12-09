@@ -10,7 +10,8 @@ import sqlite3
 import time
 from uuid import uuid4
 
-from docsrc.core.commands import Actor, CoreError, LOCAL_OWNER
+from docsrc.core.commands import Actor, CoreError
+from docsrc.core.collections import local_installation_actor, select_collection
 
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 SESSION_SECONDS = 900
@@ -44,20 +45,24 @@ class Credentials:
     def __init__(self, db: sqlite3.Connection):
         self.db = db
 
-    def create(self, role: str, label: str) -> dict:
+    def create(self, role: str, label: str, *, collection: str | None = None) -> dict:
         if role not in {"owner","capture"} or not isinstance(label,str) or not label.strip() or len(label.encode())>120 or any(ord(c)<32 or ord(c)==127 for c in label):
             raise ValueError("invalid credential role or label")
+        if role=="capture":
+            collection=select_collection(local_installation_actor(self.db).collections,collection)
+        elif collection is not None:
+            raise ValueError("owner credential is installation-wide")
         id = uuid4().hex
         token = secrets.token_urlsafe(32)
         with self.db:
-            self.db.execute("INSERT INTO service_credentials VALUES (?,?,?,?,?,NULL)",
-                            (id,role,label,_digest(token),_now()))
+            self.db.execute("INSERT INTO service_credentials (id,role,label,token_digest,created_at,collection) VALUES (?,?,?,?,?,?)",
+                            (id,role,label,_digest(token),_now(),collection))
         # The plaintext is returned exactly once, only on the trusted CLI.
-        return {"credential_id":id,"role":role,"label":label,"token":token}
+        return {"credential_id":id,"role":role,"label":label,"collection":collection,"token":token}
 
     def list(self) -> list[dict]:
         return [dict(r) for r in self.db.execute(
-            "SELECT id AS credential_id,role,label,created_at,revoked_at FROM service_credentials ORDER BY created_at,id")]
+            "SELECT id AS credential_id,role,label,collection,created_at,revoked_at FROM service_credentials ORDER BY created_at,id")]
 
     def revoke(self, credential_id: str) -> dict:
         with self.db:
@@ -67,12 +72,11 @@ class Credentials:
             raise CoreError("unknown service credential")
         return {"credential_id":credential_id,"status":"revoked"}
 
-    @staticmethod
-    def _principal(row) -> Principal:
+    def _principal(self, row) -> Principal:
         # Owners represent the same local operator as offline CLI. Each
         # capture credential is a separate restricted request principal.
-        actor = LOCAL_OWNER if row["role"]=="owner" else Actor(
-            "capture-"+row["id"],frozenset({"reference"}),can_save=True,can_stage=True)
+        actor = local_installation_actor(self.db) if row["role"]=="owner" else Actor(
+            "capture-"+row["id"],frozenset({row["collection"]}),can_save=True,can_stage=True)
         return Principal(row["id"],row["role"],actor)
 
     def authenticate(self, token: str) -> Principal:

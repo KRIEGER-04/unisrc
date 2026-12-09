@@ -12,7 +12,8 @@ import sqlite3
 import time
 from uuid import uuid4
 
-from docsrc.core.commands import CoreError,LOCAL_OWNER
+from docsrc.core.commands import CoreError
+from docsrc.core.collections import local_installation_actor
 from docsrc.connectors.scheduler import Scheduler
 from docsrc.core.filesystem import fsync_dir,write_new
 from docsrc.core.installation import open_installation
@@ -83,7 +84,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None) -> None:
                         key.fileobj.handle_request()
                     if not stop and time.monotonic()>=next_poll:
                         try:
-                            scheduler.run_due(LOCAL_OWNER,limit=1)
+                            scheduler.run_due(local_installation_actor(db),limit=1)
                         except (CoreError,OSError,ValueError,sqlite3.Error):
                             # A core recovery or lease conflict must not kill
                             # the local service; operation state stays visible.

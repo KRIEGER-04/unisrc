@@ -14,6 +14,7 @@ from typing import Iterator
 from uuid import uuid4
 
 from .commands import Conflict, CoreError, IntegrityError, WriterActive
+from .collections import validate_collection_id
 from .filesystem import checked_dir, fsync_dir, read_regular, write_new
 from .schema import SCHEMA, SCHEMA_VERSION
 
@@ -135,7 +136,9 @@ def prevent_nested_libraries(library: Path) -> None:
         dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(directory) / d).is_symlink()]
 
 
-def initialize(state: Path, library: Path | None = None) -> Installation:
+def initialize(state: Path, library: Path | None = None, *, collection: str | None = None) -> Installation:
+    if collection is not None:
+        validate_collection_id(collection)
     state = normalized_root(state)
     if library is not None:
         ensure_separate(state, normalized_root(library))
@@ -152,6 +155,8 @@ def initialize(state: Path, library: Path | None = None) -> Installation:
                 if library is not None and normalized_root(library) != chosen:
                     raise Conflict("installation already has a different library")
                 installation = Installation(row["id"], state, chosen)
+                if collection is not None and not db.execute("SELECT 1 FROM collections WHERE id=?", (collection,)).fetchone():
+                    raise Conflict("installation already initialized; use collections create")
                 if row["bound"]:
                     installation.verify_binding()
                     return installation
@@ -167,7 +172,7 @@ def initialize(state: Path, library: Path | None = None) -> Installation:
                 with db:
                     db.execute("INSERT INTO installation (singleton,id,library) VALUES (1, ?, ?)",
                                (installation.id, str(chosen)))
-                    db.execute("INSERT INTO collections VALUES ('reference')")
+                    db.execute("INSERT INTO collections VALUES (?)", (collection or "reference",))
             ensure_separate(state, installation.library)
             checked_dir(installation.library)
             checked_dir(installation.library / ".docsrc", create=True)
@@ -179,6 +184,10 @@ def initialize(state: Path, library: Path | None = None) -> Installation:
                 except FileExistsError:
                     pass
             installation.verify_binding()
+            # Create the initial empty managed subtree as well as its registry
+            # row, so cwd inference works even before the first accepted note.
+            for initial in db.execute("SELECT id FROM collections"):
+                checked_dir(installation.library / initial[0], create=True)
             with db:
                 db.execute("UPDATE installation SET bound=1 WHERE singleton=1")
             return installation
