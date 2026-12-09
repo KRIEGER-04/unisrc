@@ -127,6 +127,19 @@ def parser() -> argparse.ArgumentParser:
     poll=commands.add_parser("poll",help="run the same recurring connector poll path once")
     poll.add_argument("--once",action="store_true",required=True)
     poll.add_argument("connector_id",nargs="?")
+    author = commands.add_parser("save-author", help="save or stage bounded X/Twitter author timelines")
+    author.add_argument("authors", nargs="+", metavar="AUTHOR_URL")
+    author.add_argument("--since", help="inclusive date (UTC) or timezone-qualified ISO timestamp; default last 7 days")
+    author.add_argument("--until", help="exclusive date (UTC) or timezone-qualified ISO timestamp; default now")
+    author.add_argument("--page-size",type=int,default=20,help="statuses per page (1–100)")
+    author.add_argument("--max-pages",type=int,default=1,help="pages per author (1–20)")
+    author.add_argument("--cursor",help="resume one author's previous page cursor with the same explicit date bounds")
+    author.add_argument("--focal-only",action="store_true",help="use timeline post and embedded context without additional thread retrieval")
+    author.add_argument("--include-replies",action="store_true",help="also discover posts the selected author wrote in reply to others")
+    author.add_argument("--media",choices=("none","images","videos","all"),default="images",help="which media to download; others remain links")
+    author.add_argument("--image-max-mib",type=int,default=8,help="maximum bytes per image in MiB (1–25)")
+    author.add_argument("--video-max-mib",type=int,default=25,help="maximum bytes per video in MiB (1–25)")
+    author.add_argument("--stage",action="store_true",help="stage discoveries without downloading threads/media until review")
     save = commands.add_parser("save", aliases=["stage"], help="save or privately stage URLs, local files or selected directories")
     save.add_argument("inputs", nargs="+")
     profile = save.add_mutually_exclusive_group()
@@ -543,6 +556,15 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         emit((recover_operations if args.recover else operations)(library,actor,args.collection))
         return 0
     library.recover()
+    if args.command=="save-author":
+        from .core.author import save_authors
+        result=save_authors(library,actor,args.collection,tuple(args.authors),
+            since=args.since,until=args.until,page_size=args.page_size,max_pages=args.max_pages,
+            cursor=args.cursor,include_replies=args.include_replies,include_thread=not args.focal_only,
+            media=args.media,image_max_bytes=args.image_max_mib*1024**2,video_max_bytes=args.video_max_mib*1024**2,
+            admission=AdmissionPolicy.STAGE if args.stage else AdmissionPolicy.AUTO_SAVE)
+        emit(result)
+        return int(any(row["error"] for row in result["authors"]))
     if args.command in {"save","stage"}:
         return save_inputs(library, args, actor)
     elif args.command == "review":
