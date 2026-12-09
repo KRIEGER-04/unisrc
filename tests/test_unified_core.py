@@ -210,6 +210,35 @@ class UnifiedCoreTest(unittest.TestCase):
             self.assertFalse(list(self.notes.rglob(".replace-*.md")))
             self.assertEqual(db.execute("SELECT count(*) FROM save_intents").fetchone()[0], 0)
 
+    def test_recovery_after_registration_preserves_edited_displacement(self) -> None:
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            first = library.save(LOCAL_OWNER, request("first"))
+            with patch.object(library, "_cleanup", side_effect=OSError("simulated process interruption")):
+                with self.assertRaises(OSError):
+                    library.save(LOCAL_OWNER, request("second", packet(b"revised")))
+            row = db.execute("SELECT * FROM replacement_cleanup").fetchone()
+            self.assertIsNotNone(row)
+            displaced = self.notes / row["path"]
+            original = displaced.read_bytes()
+            displaced.write_bytes(b"late external edit")
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            with self.assertRaises(IntegrityError):
+                library.recover()
+            self.assertEqual(displaced.read_bytes(), b"late external edit")
+            self.assertEqual(len(library.versions(LOCAL_OWNER, first.source_id)), 2)
+            # Simulate explicit operator reconciliation of the displaced edit.
+            preserved = self.root / "preserved-edit.md"
+            preserved.write_bytes(displaced.read_bytes())
+            displaced.write_bytes(original)
+            library.recover()
+            self.assertFalse(displaced.exists())
+            self.assertEqual(preserved.read_bytes(), b"late external edit")
+            self.assertEqual(db.execute("SELECT count(*) FROM replacement_cleanup").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM requests WHERE operation_id IS NOT NULL").fetchone()[0], 0)
+            self.assertEqual(library.save(LOCAL_OWNER, request("second", packet(b"revised"))).status, "saved")
+
     def test_edited_current_blocks_replacement(self) -> None:
         with open_installation(self.state) as (i, db):
             library = Library(i, db)
@@ -259,7 +288,7 @@ class UnifiedCoreTest(unittest.TestCase):
             library.save(isolated, IntakeRequest("first", "isolated", AdmissionPolicy.AUTO_SAVE, packet()))
             self.assertEqual(db.execute("SELECT count(DISTINCT path) FROM artifacts WHERE role='original'").fetchone()[0], 2)
 
-    def test_untracked_or_corrupt_shared_asset_is_not_adopted(self) -> None:
+    def test_corrupt_shared_asset_is_not_reused(self) -> None:
         from dataclasses import replace
         with open_installation(self.state) as (i, db):
             library = Library(i, db)
@@ -270,6 +299,17 @@ class UnifiedCoreTest(unittest.TestCase):
                 library.save(LOCAL_OWNER, request("other", replace(packet(), identity=SourceIdentity("fixture", "other"))))
             self.assertEqual(path.read_bytes(), b"edited asset")
             self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 1)
+
+    def test_untracked_asset_is_not_adopted_even_if_bytes_match(self) -> None:
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            target = self.notes / ".docsrc" / "assets" / "reference" / sha256(b"original")
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"original")
+            with self.assertRaises(Conflict):
+                library.save(LOCAL_OWNER, request("first"))
+            self.assertEqual(target.read_bytes(), b"original")
+            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 0)
 
     def test_cli_round_trip(self) -> None:
         def cli(*args: str) -> subprocess.CompletedProcess:

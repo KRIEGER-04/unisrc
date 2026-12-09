@@ -5,7 +5,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import posixpath
 import shutil
 import sqlite3
@@ -75,7 +75,7 @@ class Library:
         self.installation = installation
         self.db = db
 
-    def _path(self, relative: str, *, create: bool = False):
+    def _path(self, relative: str, *, create: bool = False) -> Path:
         return managed_path(self.installation.library, relative, create_parents=create)
 
     def _artifacts(self, version: str) -> list[sqlite3.Row]:
@@ -367,13 +367,15 @@ class Library:
             checked_dir(work)
             shutil.rmtree(work)
             fsync_dir(work.parent)
+        with self.db:
+            self.db.execute("UPDATE requests SET operation_id=NULL WHERE operation_id=? AND status='saved'", (op,))
 
     def recover(self) -> None:
         for row in self.db.execute("SELECT id,plan FROM save_intents ORDER BY id").fetchall():
             self._finish(row["id"], json.loads(row["plan"]))
         for row in self.db.execute(
             "SELECT operation_id FROM requests WHERE status='saved' AND operation_id IS NOT NULL"
-        ):
+        ).fetchall():
             self._cleanup(row["operation_id"])
 
     def list(self, actor: Actor, collection: str = "reference") -> list[dict[str, Any]]:
