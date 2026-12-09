@@ -13,7 +13,7 @@ from .acquisition.supplied import bookmark, supplied_file
 from .core.commands import CoreError, IntakeRequest, LOCAL_OWNER
 from .core.installation import default_state, initialize, open_installation
 from .core.library import Library
-from .core.models import AdmissionPolicy
+from .core.models import AdmissionPolicy, SourceIdentity
 
 
 def parser() -> argparse.ArgumentParser:
@@ -32,6 +32,14 @@ def parser() -> argparse.ArgumentParser:
     actions.add_parser("list")
     show = actions.add_parser("show", help="write verified Markdown to stdout")
     show.add_argument("source_id")
+    show.add_argument("--version", help="exact historical or current version ID")
+    versions = actions.add_parser("versions")
+    versions.add_argument("source_id")
+    alias = actions.add_parser("alias", help="register an explicitly verified identity alias")
+    alias.add_argument("source_id")
+    alias.add_argument("namespace")
+    alias.add_argument("external_id")
+    alias.add_argument("--evidence", required=True, help="private evidence of identity equivalence")
     return p
 
 
@@ -51,10 +59,12 @@ def main(argv: list[str] | None = None) -> int:
             library = Library(installation, db)
             if args.command == "status":
                 pending = db.execute("SELECT count(*) FROM save_intents").fetchone()[0]
+                cleanup = db.execute("SELECT count(*) FROM replacement_cleanup").fetchone()[0]
                 emit({"installation_id": installation.id, "library": str(installation.library),
                       "sources": db.execute("SELECT count(*) FROM sources").fetchone()[0],
                       "versions": db.execute("SELECT count(*) FROM versions").fetchone()[0],
-                      "pending_saves": pending, "recovery_required": pending > 0})
+                      "pending_saves": pending, "pending_replacement_cleanup": cleanup,
+                      "recovery_required": pending + cleanup > 0})
                 return 0
             library.recover()
             if args.command == "save":
@@ -74,7 +84,14 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "list":
                 emit(library.list(LOCAL_OWNER))
             elif args.action == "show":
-                sys.stdout.buffer.write(library.read_markdown(LOCAL_OWNER, args.source_id))
+                sys.stdout.buffer.write(library.read_markdown(LOCAL_OWNER, args.source_id, version_id=args.version))
+            elif args.action == "versions":
+                emit(library.versions(LOCAL_OWNER, args.source_id))
+            elif args.action == "alias":
+                library.add_alias(LOCAL_OWNER, args.source_id,
+                                  SourceIdentity(args.namespace, args.external_id), args.evidence)
+                emit({"source_id": args.source_id, "namespace": args.namespace,
+                      "external_id": args.external_id, "status": "registered"})
         return 0
     except (CoreError, ValueError, OSError, sqlite3.Error) as exc:
         print(f"docsrc: {exc}", file=sys.stderr)

@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -15,8 +15,10 @@ CREATE TABLE IF NOT EXISTS sources (
     collection TEXT NOT NULL REFERENCES collections(id),
     namespace TEXT NOT NULL,
     external_id TEXT NOT NULL,
+    current_version_id TEXT,
     UNIQUE (collection, namespace, external_id),
-    UNIQUE (collection, id)
+    UNIQUE (collection, id),
+    FOREIGN KEY (id, current_version_id) REFERENCES versions(source_id, id)
 );
 CREATE TABLE IF NOT EXISTS versions (
     id TEXT PRIMARY KEY,
@@ -25,17 +27,31 @@ CREATE TABLE IF NOT EXISTS versions (
     metadata TEXT NOT NULL,
     coverage TEXT NOT NULL,
     accepted_at TEXT NOT NULL,
-    UNIQUE (source_id, fingerprint)
+    UNIQUE (source_id, fingerprint),
+    UNIQUE (source_id, id)
 );
 CREATE TABLE IF NOT EXISTS artifacts (
     version_id TEXT NOT NULL REFERENCES versions(id),
     role TEXT NOT NULL,
     name TEXT NOT NULL,
     media_type TEXT NOT NULL,
-    path TEXT NOT NULL UNIQUE,
+    path TEXT NOT NULL,
     sha256 TEXT NOT NULL,
     size INTEGER NOT NULL CHECK (size >= 0),
     PRIMARY KEY (version_id, role, name)
+);
+CREATE INDEX IF NOT EXISTS artifacts_by_path ON artifacts(path);
+CREATE UNIQUE INDEX IF NOT EXISTS markdown_paths ON artifacts(path) WHERE role='markdown';
+CREATE TABLE IF NOT EXISTS aliases (
+    collection TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    verified_by TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    verified_at TEXT NOT NULL,
+    PRIMARY KEY (collection, namespace, external_id),
+    FOREIGN KEY (collection, source_id) REFERENCES sources(collection, id)
 );
 CREATE TABLE IF NOT EXISTS requests (
     actor TEXT NOT NULL,
@@ -57,11 +73,19 @@ CREATE TABLE IF NOT EXISTS observations (
     producer TEXT NOT NULL,
     observed_at TEXT NOT NULL,
     detail TEXT NOT NULL,
+    observed_namespace TEXT NOT NULL,
+    observed_external_id TEXT NOT NULL,
     PRIMARY KEY (actor, collection, request_id),
     FOREIGN KEY (actor, collection, request_id) REFERENCES requests(actor, collection, id)
 );
 CREATE TABLE IF NOT EXISTS save_intents (
     id TEXT PRIMARY KEY REFERENCES requests(operation_id),
     plan TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS replacement_cleanup (
+    operation_id TEXT PRIMARY KEY REFERENCES requests(operation_id),
+    path TEXT NOT NULL UNIQUE,
+    sha256 TEXT NOT NULL,
+    size INTEGER NOT NULL
 );
 """

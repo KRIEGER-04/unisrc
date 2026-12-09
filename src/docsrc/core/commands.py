@@ -27,6 +27,7 @@ class Actor:
     id: str
     collections: frozenset[str]
     can_save: bool = False
+    can_manage_identity: bool = False
 
     def __post_init__(self) -> None:
         if not _ID.fullmatch(self.id):
@@ -37,7 +38,7 @@ class Actor:
             raise CoreError("collection or operation not authorized")
 
 
-LOCAL_OWNER = Actor("local-owner", frozenset({"reference"}), can_save=True)
+LOCAL_OWNER = Actor("local-owner", frozenset({"reference"}), can_save=True, can_manage_identity=True)
 
 
 @dataclass(frozen=True)

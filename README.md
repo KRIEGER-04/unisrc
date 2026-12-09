@@ -13,7 +13,7 @@ A lightweight document acquisition and library application for personal use and 
 
 Implementation is in development.
 
-### Currently available (first U1/U2 slice)
+### Currently available (U1/U2 foundation)
 
 Install with `pip install -e .` (Python 3.12+). The unified CLI now supports a private installation, saving supplied UTF-8 Markdown/text and explicit bookmarks, verified Markdown reads, and registry status:
 
@@ -23,10 +23,12 @@ docsrc --installation /path/to/private-state save note.md
 docsrc --installation /path/to/private-state save https://example.org/ --bookmark
 docsrc --installation /path/to/private-state library list
 docsrc --installation /path/to/private-state library show SOURCE_ID
+docsrc --installation /path/to/private-state library versions SOURCE_ID
+docsrc --installation /path/to/private-state library show SOURCE_ID --version VERSION_ID
 docsrc --installation /path/to/private-state status
 ```
 
-The first slice registers initial versions and exact duplicate/replayed saves. Changed revisions fail closed pending version replacement; other acquisition profiles, staging, service and delivery are not wired into this CLI yet. Do not point it at an existing production library for development tests.
+The core retains exact previous revisions when the same verified source changes, and replays old requests against their historical manifests. Shared original/attachment bytes are scoped to collections. An owner can attest a verified identity alias with `library alias SOURCE_ID NAMESPACE EXTERNAL_ID --evidence ...`; automatic provider identity reconciliation is not yet implemented. Other acquisition profiles, staging, service and delivery are not wired into this CLI yet. Schema 2 targets fresh development installations; schema 1 is refused without modification. Do not point development tests at a production library.
 
 ### Intended workflow
 
