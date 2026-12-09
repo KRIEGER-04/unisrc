@@ -69,6 +69,8 @@ def _manifest_digest(library: Library, version: str) -> str:
 def _event(library: Library, collection: str, source_id: str, version: str, kind: str) -> None:
     library.db.execute("INSERT OR IGNORE INTO lifecycle_events VALUES (?,?,?,?,?,?,?)",
                        (uuid4().hex,collection,source_id,version,kind,_manifest_digest(library,version),_now()))
+    from .delivery import register_revocation
+    register_revocation(library,collection,source_id,version,kind)
 
 
 def withdraw(library: Library, actor: Actor, source_id: str, expected_version: str,
@@ -275,7 +277,9 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
     notes={r["owner"] for r in owners if r["source_id"]==source_id and r["plane"]=="version" and r["role"]=="markdown"}
     if not versions or notes!={v["id"] for v in versions}:
         blockers.append("incomplete canonical version manifest")
+    from .delivery import deletion_inventory
     plan={"installation_id":library.installation.id,"collection":collection,"source_id":source_id,
+          "consumer_deliveries":deletion_inventory(db,collection,source_id),
           "visibility":source["visibility"],"current_version_id":source["current_version_id"],
           "versions":versions,"requests":requests,"groups":groups,"candidates":candidates,
           "staging_directories":dirs,"identity_digests":sorted(identity_digest(i) for i in identities),
@@ -287,7 +291,8 @@ def _summary(plan: dict) -> dict:
     return {"source_id":plan["source_id"],"versions":len(plan["versions"]),
             "deleted_files":sum(e["action"]=="delete" for e in plan["files"]),
             "preserved_shared_files":sum(e["action"]=="preserve" for e in plan["files"]),
-            "discarded_candidates":len(plan["candidates"]),"revoked_groups":len(plan["groups"])}
+            "discarded_candidates":len(plan["candidates"]),"revoked_groups":len(plan["groups"]),
+            "affected_consumer_deliveries":len(plan["consumer_deliveries"])}
 
 
 def delete(library: Library, actor: Actor, source_id: str, digest: str, collection: str="reference") -> dict:
