@@ -13,8 +13,8 @@ from uuid import uuid4
 from .acquisition.batch import discover, file_request
 from .acquisition.dispatch import UnsupportedProfile, produce, url_profile
 from .core.intake import acquire
-from .core.collections import create_collection, list_collections, local_collection_actor
-from .core.commands import Actor, CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand, WriterActive
+from .core.collections import create_collection, list_collections, local_collection_actor, local_installation_actor, select_collection
+from .core.commands import Actor, CoreError, IntegrityError, IntakeRequest, ReviewCommand, WriterActive
 from .core.staging import Staging
 from .core.deletion import plan_delete, delete, withdraw, withdrawn
 from .core.installation import default_state, initialize, open_installation
@@ -44,7 +44,7 @@ def selection(args: argparse.Namespace) -> Selection:
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="docsrc")
     p.add_argument("--installation", type=Path, default=default_state(), help="private state directory")
-    p.add_argument("--collection", default="reference", help="explicit domain collection for library, capture, review and export operations")
+    p.add_argument("--collection", help="domain collection; otherwise infer from the library working directory or sole collection")
     commands = p.add_subparsers(dest="command", required=True)
     collections = commands.add_parser("collections", help="manage domain collections (trusted local operator)")
     collection_actions = collections.add_subparsers(dest="collection_action", required=True)
@@ -368,33 +368,32 @@ def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> 
 
 def execute(library: Library, args: argparse.Namespace) -> int:
     installation, db = library.installation,library.db
-    # Installation-wide commands retain the existing reference-only service
-    # contract until the scoped credential/scheduler slice is implemented.
-    if args.command in {"collections","auth","connectors","poll","status","operations"}:
-        if args.collection != "reference":
-            raise CoreError("this installation-wide command does not accept --collection")
     if args.command == "collections":
+        if args.collection is not None:
+            raise CoreError("collections is an installation-wide command")
         if args.collection_action == "list":
             emit({"items": list_collections(db)})
         else:
             emit({"id": create_collection(db,args.collection_id)})
         return 0
-    actor = local_collection_actor(db,args.collection)
+    owner = local_installation_actor(db)
     if args.command in {"connectors","poll"}:
+        # Connector IDs/configuration already carry their own destination.
+        actor = local_collection_actor(db,args.collection) if args.collection is not None else owner
         from .connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
         from .connectors.base import ScheduleDefinition
         scheduler=Scheduler(library)
         if args.command=="poll":
-            items=[scheduler.poll(LOCAL_OWNER,args.connector_id)] if args.connector_id else scheduler.run_due(LOCAL_OWNER,limit=10)
+            items=[scheduler.poll(actor,args.connector_id)] if args.connector_id else scheduler.run_due(actor,limit=10)
             emit({"items":items})
             return int(any(item["error_code"] for item in items))
         action=args.connector_action
         if action=="list":
-            emit({"items":scheduler.list(LOCAL_OWNER)})
+            emit({"items":scheduler.list(actor)})
         elif action=="catalogue":
             emit({"kinds":scheduler.catalogue()})
         elif action=="export":
-            emit({"instances":[item["definition"] for item in scheduler.list(LOCAL_OWNER)]})
+            emit({"instances":[item["definition"] for item in scheduler.list(actor)]})
         elif action=="configure":
             raw=read_regular(args.file,MAX_CONFIG_BYTES)
             if args.file.suffix.lower()==".toml":
@@ -402,22 +401,31 @@ def execute(library: Library, args: argparse.Namespace) -> int:
                 definition=ScheduleDefinition.model_validate(tomllib.loads(raw.decode()))
             else:
                 definition=ScheduleDefinition.model_validate_json(raw)
-            emit(scheduler.configure(LOCAL_OWNER,definition,expected_revision=args.revision))
+            destination = (definition.collection if "collection" in definition.model_fields_set else
+                           select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd()))
+            if args.collection is not None and args.collection != destination:
+                raise CoreError("connector definition conflicts with --collection")
+            definition=definition.model_copy(update={"collection":destination})
+            emit(scheduler.configure(actor,definition,expected_revision=args.revision))
         elif action=="discard-pending":
-            emit(scheduler.discard_pending(LOCAL_OWNER,args.connector_id,args.revision,args.confirm))
+            emit(scheduler.discard_pending(actor,args.connector_id,args.revision,args.confirm))
         else:
-            emit(scheduler.control(LOCAL_OWNER,args.connector_id,args.revision,enabled=action=="resume"))
+            emit(scheduler.control(actor,args.connector_id,args.revision,enabled=action=="resume"))
         return 0
     if args.command == "auth":
         from .server.auth import Credentials
         credentials=Credentials(db)
         if args.auth_action=="create":
-            emit(credentials.create(args.role,args.label))
+            emit(credentials.create(args.role,args.label,collection=(
+                select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
+                if args.role=="capture" else None)))
         elif args.auth_action=="list":
             emit(credentials.list())
         elif args.auth_action=="revoke":
             emit(credentials.revoke(args.credential_id))
         return 0
+    args.collection = select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
+    actor = local_collection_actor(db,args.collection)
     # Planning must not execute existing recovery or modify the registry.
     if args.command == "delete":
         if args.plan:
@@ -431,11 +439,11 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         return 0
     if args.command == "status":
         from .core.status import status
-        emit(status(library,LOCAL_OWNER))
+        emit(status(library,actor,args.collection))
         return 0
     if args.command == "operations":
         from .core.status import operations,recover_operations
-        emit((recover_operations if args.recover else operations)(library,LOCAL_OWNER))
+        emit((recover_operations if args.recover else operations)(library,actor,args.collection))
         return 0
     library.recover()
     if args.command in {"save","stage"}:
@@ -492,7 +500,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser().parse_args(argv)
     try:
-        if args.command in {"serve","init","inspect"} and args.collection != "reference":
+        if args.command in {"serve","inspect"} and args.collection is not None:
             raise CoreError("this command does not accept --collection")
         if args.command == "serve":
             from .server.runtime import serve
@@ -511,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
                   "artifacts": [a.manifest() for a in packet.assets]})
             return 0
         if args.command == "init":
-            installation = initialize(args.installation, args.library)
+            installation = initialize(args.installation, args.library, collection=args.collection)
             emit({"installation_id": installation.id, "state": str(installation.state),
                   "library": str(installation.library)})
             return 0
