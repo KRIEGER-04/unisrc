@@ -47,7 +47,7 @@ async function auth() {
     const a = await get<Auth>(session, await activeSlot('auth'));
     return a?.contractRevision === 2 ? a : undefined;
 }
-async function clearConnection(id=undefined as string | undefined) {
+async function clearConnection(id?: string) {
     const key = id ?? await activeProfile();
     await session.remove(['auth','last','recent'].map(k=>slot(key,k)));
 }
