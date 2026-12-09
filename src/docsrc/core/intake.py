@@ -1,19 +1,25 @@
 """Common acquisition entry point; reservation and caching use the one registry."""
 from __future__ import annotations
 
-from .commands import Actor, Conflict, CoreError, IntakeRequest, Receipt, MultiReceipt
+from .commands import Actor, Conflict, CoreError, IntakeRequest, Receipt, MultiReceipt, StageReceipt
 from .library import Library
-from .models import AcquisitionRequest, AdmissionPolicy, SourceIdentity, fingerprint
+from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, SourceIdentity, fingerprint
 from subprocess import TimeoutExpired
 from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, produce, request_fingerprint, validate_request
 from .acquisition_group import cached_plan, create_group, finish_group, group_row
 
 
-def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt | MultiReceipt:
+def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt | MultiReceipt | StageReceipt:
+    if command.admission in {AdmissionPolicy.STAGE, AdmissionPolicy.CLASSIFY}:
+        from .staging import Staging
+        return Staging(library).stage(actor,command)
+    if isinstance(command.input,DocumentPacket):
+        return library.save(actor,command)
     actor.require(command.collection, save=True)
     if command.admission != AdmissionPolicy.AUTO_SAVE or not isinstance(command.input, AcquisitionRequest):
         raise CoreError("acquisition requires an authorized Save request")
     library.recover()
+    library.require_promotion_fence(command.collection)
     request = command.input
     if request.vision_model is not None and not actor.can_use_hosted_vision:
         raise CoreError("hosted vision is not authorized for this actor")
@@ -24,6 +30,10 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
                            "reprocess": request.reprocess, "relative_path": request.relative_path})
     args = (actor.id, command.collection, command.request_id)
     db = library.db
+    if db.execute("SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone() or db.execute(
+        "SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?", args
+    ).fetchone():
+        raise Conflict("request ID belongs to a staged or review action")
     prior = db.execute(
         "SELECT * FROM acquisition_requests WHERE actor=? AND collection=? AND id=?", args
     ).fetchone()

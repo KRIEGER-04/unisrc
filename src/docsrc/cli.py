@@ -13,7 +13,8 @@ from uuid import uuid4
 from .acquisition.batch import discover, file_request
 from .acquisition.dispatch import UnsupportedProfile, produce, url_profile
 from .core.intake import acquire
-from .core.commands import CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER
+from .core.commands import CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand
+from .core.staging import Staging
 from .core.installation import default_state, initialize, open_installation
 from .core.library import Library
 from .core.models import AcquisitionRequest, AdmissionPolicy, Artifact, SourceIdentity, fingerprint
@@ -44,7 +45,7 @@ def parser() -> argparse.ArgumentParser:
     commands = p.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init")
     init.add_argument("--library", type=Path)
-    save = commands.add_parser("save", help="save URLs, local files or selected directories")
+    save = commands.add_parser("save", aliases=["stage"], help="save or privately stage URLs, local files or selected directories")
     save.add_argument("inputs", nargs="+")
     profile = save.add_mutually_exclusive_group()
     profile.add_argument("--bookmark", action="store_true")
@@ -66,6 +67,25 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--transcript-file", type=Path, help="authorized supplied podcast text or WebVTT transcript")
     save.add_argument("--episode", help="podcast episode GUID or permalink in the selected feed")
     save.add_argument("--podcast-transcript", action="store_true", help="retrieve a unique publisher-declared text transcript, never audio")
+    review = commands.add_parser("review", help="review private staged candidates")
+    review_actions = review.add_subparsers(dest="review_action", required=True)
+    inbox = review_actions.add_parser("list")
+    inbox.add_argument("--state", choices=("inbox","filtered","promoting","promoted","discarded","all"), default="inbox")
+    inbox.add_argument("--limit",type=int,default=50)
+    inbox.add_argument("--offset",type=int,default=0)
+    preview = review_actions.add_parser("show")
+    preview.add_argument("candidate_id")
+    review_actions.add_parser("capacity")
+    limits = review_actions.add_parser("limits")
+    limits.add_argument("--max-items",type=int,required=True)
+    limits.add_argument("--max-bytes",type=int,required=True)
+    for action in ("acquire","refresh","promote","filter","restore","discard"):
+        operation = review_actions.add_parser(action)
+        operation.add_argument("candidates",nargs="+",help="one candidate ID with --revision, or explicit ID:REVISION pairs")
+        operation.add_argument("--revision",type=int)
+        operation.add_argument("--request-id")
+        if action=="acquire":
+            operation.add_argument("--allow-hosted-vision",action="store_true")
     inspect = commands.add_parser("inspect", help="inspect local document structure without saving")
     inspect.add_argument("input", type=Path)
     inspect.add_argument("--profile", default="auto")
@@ -131,6 +151,7 @@ def emit(value: object) -> None:
 
 
 def save_inputs(library: Library, args: argparse.Namespace) -> int:
+    admission = AdmissionPolicy.STAGE if args.command == "stage" else AdmissionPolicy.AUTO_SAVE
     profile = "bookmark" if args.bookmark else args.profile
     args.inputs = [canonical_publication_url(value) if value.startswith(("pmid:", "doi:")) else value for value in args.inputs]
     tags = tuple(parse_cli_tags(args.tag))
@@ -207,7 +228,7 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
     def submit(label: str, request: AcquisitionRequest) -> None:
         request_id = ("batch-" + fingerprint({"batch": root_id, "input": label})) if batch else root_id
         result = acquire(library, LOCAL_OWNER, IntakeRequest(
-            request_id, "reference", AdmissionPolicy.AUTO_SAVE, request))
+            request_id, "reference", admission, request))
         outcomes.append({"input": label, **asdict(result)})
 
     def attempt(label: str, make_request) -> None:
@@ -247,14 +268,53 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
         outcomes.append({"status": "failed", "error": str(exc)})
     if not outcomes:
         outcomes.append({"status": "failed", "error": "no eligible inputs"})
-    good = {"saved", "duplicate"}
+    good = {"staged","filtered","promoting","promoted","discarding","discarded"} if admission == AdmissionPolicy.STAGE else {"saved", "duplicate"}
     if not batch and len(outcomes) == 1 and outcomes[0]["status"] in good:
         emit({k: v for k, v in outcomes[0].items() if k != "input"})
     else:
         counts = {status: sum(o["status"] == status for o in outcomes)
-                  for status in ("saved", "duplicate", "unsupported", "failed", "uncertain")}
+                  for status in sorted(good | {"unsupported","failed","uncertain"})}
         emit({"batch_id": root_id, "counts": counts, "items": outcomes})
     return 0 if all(o["status"] in good for o in outcomes) else 1
+
+
+def review_command(library: Library, args: argparse.Namespace) -> int:
+    staging = Staging(library)
+    staging.recover()
+    action = args.review_action
+    if action == "list":
+        emit(staging.list(LOCAL_OWNER,state=args.state,limit=args.limit,offset=args.offset))
+    elif action == "show":
+        emit(staging.show(LOCAL_OWNER,args.candidate_id))
+    elif action == "capacity":
+        emit(staging.capacity(LOCAL_OWNER))
+    elif action == "limits":
+        emit(staging.configure_limits(LOCAL_OWNER,"reference",max_items=args.max_items,max_bytes=args.max_bytes))
+    else:
+        root_id = args.request_id or uuid4().hex
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}",root_id):
+            raise ValueError("invalid review request ID")
+        commands = []
+        for value in args.candidates:
+            if args.revision is not None:
+                if len(args.candidates)!=1 or ":" in value:
+                    raise ValueError("--revision is for one candidate ID")
+                candidate,revision = value,args.revision
+            else:
+                candidate,separator,raw = value.partition(":")
+                if not separator or not raw.isdecimal():
+                    raise ValueError("supply --revision or explicit candidate ID:REVISION pairs")
+                revision=int(raw)
+            request_id=root_id if len(args.candidates)==1 else "review-"+fingerprint(
+                {"batch":root_id,"candidate":candidate,"revision":revision,"action":action})
+            commands.append(ReviewCommand(request_id,candidate,revision,action,getattr(args,"allow_hosted_vision",False)))
+        if len(commands)==1:
+            emit(asdict(staging.review(LOCAL_OWNER,commands[0])))
+        else:
+            results=staging.bulk(LOCAL_OWNER,tuple(commands))
+            emit({"batch_id":root_id,"items":results})
+            return int(any(r["status"] in {"failed","uncertain"} for r in results))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -293,11 +353,16 @@ def main(argv: list[str] | None = None) -> int:
                       "versions": db.execute("SELECT count(*) FROM versions").fetchone()[0],
                       "pending_saves": pending, "pending_save_cleanup": cleanup, "pending_acquisition_groups": groups,
                       "uncertain_vision_attempts": uncertain_vision,
-                      "recovery_required": pending + cleanup + groups > 0})
+                      "staging": Staging(library).capacity(LOCAL_OWNER),
+                      "pending_stage_payload_cleanup": db.execute("SELECT count(*) FROM stage_payloads WHERE status IN ('writing','cleanup')").fetchone()[0],
+                      "pending_reviews": db.execute("SELECT count(*) FROM review_requests WHERE status='pending'").fetchone()[0],
+                      "recovery_required": pending + cleanup + groups > 0 or bool(db.execute("SELECT 1 FROM review_requests WHERE status='pending' LIMIT 1").fetchone()) or bool(db.execute("SELECT 1 FROM stage_payloads WHERE status IN ('writing','cleanup') LIMIT 1").fetchone())})
                 return 0
             library.recover()
-            if args.command == "save":
+            if args.command in {"save","stage"}:
                 return save_inputs(library, args)
+            elif args.command == "review":
+                return review_command(library,args)
             elif args.command == "export":
                 result,update=prepare_export(library,LOCAL_OWNER,ExportOptions(
                     selection(args),args.timeline,args.query,args.tokens,args.raw,args.no_citations,args.new_since,args.checkpoint))

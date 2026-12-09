@@ -89,6 +89,24 @@ class Library:
         self.installation = installation
         self.db = db
 
+    def require_promotion_fence(self, collection: str, *, actor_id: str | None = None,
+                                request_id: str | None = None) -> None:
+        """A reviewed promotion owns the collection until all outputs settle.
+
+        Existing save intents may recover; only this promotion's reserved
+        child commands may start new accepted writes during that fence.
+        """
+        row = self.db.execute("""SELECT promotion_actor,promotion_id FROM stage_candidates
+            WHERE collection=? AND state='promoting' LIMIT 1""",(collection,)).fetchone()
+        if row is None:
+            return
+        if actor_id == row["promotion_actor"] and request_id:
+            child = self.db.execute("""SELECT parent_id FROM acquisition_requests
+                WHERE actor=? AND collection=? AND id=?""",(actor_id,collection,request_id)).fetchone()
+            if child and child["parent_id"] == row["promotion_id"]:
+                return
+        raise Conflict("collection has an unfinished reviewed promotion; resume it first")
+
     def _path(self, relative: str, *, create: bool = False) -> Path:
         return managed_path(self.installation.library, relative, create_parents=create)
 
@@ -122,6 +140,7 @@ class Library:
         if not isinstance(alias, SourceIdentity) or not evidence.strip() or len(evidence.encode()) > 4096:
             raise ValueError("verified identity and bounded explicit evidence required")
         self.recover()
+        self.require_promotion_fence(collection)
         source = self.db.execute("SELECT * FROM sources WHERE collection=? AND id=?",
                                  (collection, source_id)).fetchone()
         if source is None:
@@ -176,7 +195,12 @@ class Library:
                           binding: str, version_id: str, identity: SourceIdentity) -> Receipt:
         """Record a new request for an already verified cached acquisition."""
         actor.require(collection, save=True)
+        self.require_promotion_fence(collection, actor_id=actor.id, request_id=request_id)
         args = (actor.id, collection, request_id)
+        if self.db.execute("SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone() or self.db.execute(
+            "SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?", args
+        ).fetchone():
+            raise Conflict("request ID belongs to a staged or review action")
         reserved = self.db.execute(
             "SELECT binding FROM acquisition_requests WHERE actor=? AND collection=? AND id=?", args
         ).fetchone()
@@ -240,6 +264,7 @@ class Library:
         if request.admission != AdmissionPolicy.AUTO_SAVE or not isinstance(request.input, DocumentPacket):
             raise CoreError("this slice supports finalized Save packets only")
         self.recover()
+        self.require_promotion_fence(request.collection, actor_id=actor.id, request_id=request.request_id)
         packet = request.input
         content_key = packet_fingerprint(packet)
         observed_identity = asdict(packet.identity)
@@ -253,6 +278,10 @@ class Library:
                                "admission": request.admission.value,
                                "producer": provenance["producer"], "detail": provenance["detail"]})
         args = (actor.id, request.collection, request.request_id)
+        if self.db.execute("SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone() or self.db.execute(
+            "SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?", args
+        ).fetchone():
+            raise Conflict("request ID belongs to a staged or review action")
         acquisition = self.db.execute(
             "SELECT binding FROM acquisition_requests WHERE actor=? AND collection=? AND id=?", args
         ).fetchone()

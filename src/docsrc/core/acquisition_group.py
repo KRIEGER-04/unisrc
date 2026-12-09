@@ -6,18 +6,17 @@ uses the normal Library.save lifecycle and receipts; no second library writer.
 """
 from __future__ import annotations
 
-from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import shutil
 from uuid import uuid4
 
 from .commands import Actor, CoreError, IntegrityError, IntakeRequest, MultiReceipt
-from .filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, verify, write_new
-from .library import Library, packet_fingerprint
-from .models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint, sha256
+from .filesystem import checked_dir, fsync_dir, write_new
+from .library import Library
+from .prepared import encode_packets, decode_packet
+from .models import DocumentPacket, SourceIdentity, fingerprint
 
 
 def _json(value: object) -> str:
@@ -25,27 +24,7 @@ def _json(value: object) -> str:
 
 
 def _store_packets(library: Library, packets: tuple[DocumentPacket, ...]) -> tuple[str, list[dict]]:
-    if not 1 <= len(packets) <= 100 or len({p.identity for p in packets}) != len(packets):
-        raise CoreError("invalid multi-document result count or duplicate identity")
-    blobs: dict[str, bytes] = {}
-    plan = []
-    for packet in packets:
-        packet_fingerprint(packet)
-        def store(data: bytes) -> dict:
-            digest = sha256(data)
-            blobs.setdefault(digest, data)
-            return {"sha256": digest, "size": len(data)}
-        plan.append({
-            "identity": asdict(packet.identity), "metadata": asdict(packet.metadata),
-            "coverage": packet.coverage, "markdown": store(packet.markdown),
-            "provenance": {**asdict(packet.provenance), "observed_at": packet.provenance.observed_at.isoformat()},
-            "assets": [{"role": a.role, "name": a.name, "media_type": a.media_type, **store(a.data)}
-                       for a in packet.assets],
-            "observation_assets": [{"role": a.role, "name": a.name, "media_type": a.media_type, **store(a.data)}
-                                   for a in packet.observation_assets],
-        })
-    if sum(map(len, blobs.values())) > MAX_PACKET_BYTES:
-        raise CoreError("multi-document result exceeds private byte budget")
+    plan, blobs = encode_packets(packets)
     work_id = "group-" + uuid4().hex
     work = library.installation.work / work_id
     work.mkdir(mode=0o700)
@@ -53,22 +32,6 @@ def _store_packets(library: Library, packets: tuple[DocumentPacket, ...]) -> tup
     for digest, data in blobs.items():
         write_new(work / digest, data)
     return work_id, plan
-
-
-def _read_packet(work: Path, plan: dict) -> DocumentPacket:
-    checked_dir(work)
-    def read(entry: dict) -> bytes:
-        return verify(work / entry["sha256"], entry["sha256"], entry["size"])
-    p = plan["provenance"]
-    metadata = plan["metadata"]
-    return DocumentPacket(
-        SourceIdentity(**plan["identity"]),
-        DocumentMetadata(**{**metadata, "authors": tuple(metadata["authors"]), "tags": tuple(metadata["tags"])}),
-        read(plan["markdown"]),
-        tuple(Artifact(a["role"], a["name"], a["media_type"], read(a)) for a in plan["assets"]),
-        plan["coverage"], Provenance(p["producer"], datetime.fromisoformat(p["observed_at"]), p["detail"]),
-        tuple(Artifact(a["role"], a["name"], a["media_type"], read(a)) for a in plan["observation_assets"]),
-    )
 
 
 def group_row(library: Library, actor: Actor, command: IntakeRequest):
@@ -154,7 +117,7 @@ def finish_group(library: Library, actor: Actor, command: IntakeRequest) -> Mult
             else:
                 if work is None:
                     raise IntegrityError("missing prepared acquisition bytes")
-                packet = _read_packet(work, entry)
+                packet = decode_packet(work, entry)
                 receipt = library.save(actor, IntakeRequest(child["id"], command.collection, command.admission, packet),
                                        acquisition_binding=child["binding"])
             results.append(receipt)
