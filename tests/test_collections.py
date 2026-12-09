@@ -19,11 +19,11 @@ class CollectionCliTest(unittest.TestCase):
         self.cli("init", "--library", str(self.library))
 
     def cli(self, *args: str, collection: str | None = None,
-            ok: bool = True) -> subprocess.CompletedProcess:
+            ok: bool = True, cwd: Path | None = None) -> subprocess.CompletedProcess:
         command = [sys.executable, "-m", "docsrc", "--installation", str(self.state)]
         if collection is not None:
             command.extend(["--collection", collection])
-        result = subprocess.run([*command, *args], capture_output=True, text=True, timeout=30)
+        result = subprocess.run([*command, *args], capture_output=True, text=True, timeout=30, cwd=cwd)
         self.assertEqual(result.returncode == 0, ok, result.stderr)
         return result
 
@@ -39,8 +39,20 @@ class CollectionCliTest(unittest.TestCase):
         for name in ("../escape", ".docsrc", "Finance", "a/b", "a"*65):
             self.cli("collections", "create", name, ok=False)
         self.cli("library", "list", collection="missing", ok=False)
-        self.cli("status", collection="biology", ok=False)
+        self.cli("library", "list", ok=False)
+        self.assertEqual(self.data("library", "list", collection="reference"), [])
+
+    def test_single_named_collection_needs_no_selector(self) -> None:
+        self.state = self.root / "other-state"
+        self.library = self.root / "other-library"
+        self.cli("init", "--library", str(self.library), collection="biology")
+        self.assertEqual(self.data("collections", "list"), {"items": ["biology"]})
         self.assertEqual(self.data("library", "list"), [])
+        paper = self.root / "paper.md"
+        paper.write_text("# Fixture\n", encoding="utf-8")
+        self.cli("save", str(paper))
+        self.assertEqual(len(self.data("library", "list")), 1)
+        self.assertEqual(self.data("status")["sources"], 1)
 
     def test_save_search_review_export_and_retention_are_scoped(self) -> None:
         for name in ("biology", "finance"):
@@ -60,7 +72,14 @@ class CollectionCliTest(unittest.TestCase):
         self.assertEqual(len(fin), 2)
         self.assertNotIn(bio[0]["source_id"], [row["source_id"] for row in fin])
         self.assertTrue(bio[0]["markdown_path"].startswith("biology/"))
-        self.assertEqual(self.data("library", "list"), [])
+        self.assertEqual(self.data("library", "list", collection="reference"), [])
+        nested = self.library / bio[0]["markdown_path"]
+        self.assertEqual(json.loads(self.cli("library", "list", cwd=nested.parent).stdout), bio)
+        self.assertEqual(json.loads(self.cli("library", "list", cwd=nested.parent, collection="finance").stdout), fin)
+        self.cli("library", "list", cwd=self.library, ok=False)
+        misleading = self.root / "biology"
+        misleading.mkdir()
+        self.cli("library", "list", cwd=misleading, ok=False)
         self.assertEqual(self.data("library", "search", "cashflow", collection="biology")["items"], [])
         self.assertEqual(len(self.data("library", "search", "cashflow", collection="finance")["items"]), 1)
         self.cli("library", "show", bio[0]["source_id"], collection="finance", ok=False)
