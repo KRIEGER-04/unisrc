@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
+import re
 import shutil
 import sqlite3
 from typing import Any
@@ -62,7 +63,17 @@ def _note(packet: DocumentPacket, identity: SourceIdentity, source_id: str, vers
     }
     # JSON scalars/arrays are valid YAML flow values. No arbitrary YAML keys.
     header = "---\n" + "".join(f"{key}: {_json(value)}\n" for key, value in fields.items()) + "---\n\n"
-    data = header.encode() + packet.markdown
+    # Producers use logical digest references; only owned artifact paths can be
+    # resolved here. Both current notes and adjacent history keep valid links.
+    asset_paths = {a["sha256"]: a["relative_to_note"] for a in assets}
+    def resolve_link(match: re.Match[str]) -> str:
+        digest = match.group(1)
+        if digest not in asset_paths:
+            raise CoreError("Markdown references an unowned artifact")
+        return asset_paths[digest]
+    body = re.sub(r"(?<=\]\()docsrc-asset:([0-9a-f]{64})(?=\))",
+                  resolve_link, packet.markdown.decode("utf-8"))
+    data = header.encode() + body.encode()
     if len(data) > MAX_MANAGED_BYTES:
         raise CoreError("managed Markdown exceeds byte limit")
     return data
@@ -155,7 +166,7 @@ class Library:
 
     def reuse_acquisition(self, actor: Actor, collection: str, request_id: str,
                           binding: str, version_id: str, identity: SourceIdentity) -> Receipt:
-        """Record a new request for an already verified, unchanged local input."""
+        """Record a new request for an already verified cached acquisition."""
         actor.require(collection, save=True)
         args = (actor.id, collection, request_id)
         reserved = self.db.execute(
@@ -177,7 +188,7 @@ class Library:
             )
             self._observe(*args, version_id, {
                 "producer": "acquisition-cache", "observed_at": datetime.now(timezone.utc).isoformat(),
-                "detail": "unchanged input and processor configuration",
+                "detail": "cached acquisition identity and processor configuration",
             }, asdict(identity))
         return self._receipt(actor, collection, request_id)
 

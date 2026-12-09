@@ -1,0 +1,127 @@
+"""Typed packet boundary for the existing tweet fetcher."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import time
+from urllib.error import HTTPError
+
+from docsrc.core.commands import CoreError
+from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES
+from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, sha256
+from .network import clean_url
+from .render import markdown_text
+from .tweet_fetch import LIVE_TWEET_SETTINGS, LiveTweetFetcher, live_check_http_url, live_http
+from .tweet_identity import live_status_id, normalize_twitter_author_key, canonical_tweet_identity
+
+MAX_REQUESTS = 48
+MEDIA_TYPES = {
+    "jpg": "image/jpeg", "png": "image/png", "gif": "image/gif",
+    "webp": "image/webp", "avif": "image/avif", "heic": "image/heic",
+    "mp4": "video/mp4", "mov": "video/quicktime", "webm": "video/webm",
+}
+
+
+def tweet(locator: str) -> DocumentPacket:
+    status_id = live_status_id(locator)
+    started = time.monotonic()
+    remaining = MAX_PACKET_BYTES - 8 * 1024 * 1024
+    requests = 0
+    rate_limit: HTTPError | None = None
+    media: dict[str, Artifact] = {}
+
+    def transport(url: str, *, media: bool = False, retries: int = 2) -> bytes:
+        nonlocal remaining, requests, rate_limit
+        if rate_limit is not None:
+            raise rate_limit
+        if requests >= MAX_REQUESTS or remaining <= 0 or time.monotonic() - started > 120:
+            raise CoreError("tweet acquisition budget exhausted")
+        requests += 1
+        try:
+            data = live_http(url, media=media, retries=retries,
+                             limit=min(remaining, MAX_ARTIFACT_BYTES))
+        except HTTPError as exc:
+            if exc.code == 429:
+                rate_limit = exc
+            raise
+        if not data or len(data) > min(remaining, MAX_ARTIFACT_BYTES):
+            raise CoreError("tweet response exceeds budget or is empty")
+        remaining -= len(data)
+        return data
+
+    def archive(data: bytes, extension: str) -> str:
+        digest = sha256(data)
+        media.setdefault(digest, Artifact("media", f"{digest}.{extension}",
+                                         MEDIA_TYPES[extension], data))
+        # Logical reference only: the shared library resolves it to an owned path.
+        return "docsrc-asset:" + digest
+
+    def embed_local(reference: str, _suffix: str) -> str:
+        asset = media[reference.removeprefix("docsrc-asset:")]
+        marker = "!" if asset.media_type.startswith("image/") else ""
+        return f"{marker}[Archived media]({reference})"
+
+    def remote_embed(url: str, _suffix: str) -> str:
+        try:
+            live_check_http_url(url, True)
+            url = clean_url(url)
+            if "<" in url or ">" in url:
+                raise ValueError("invalid media link")
+        except ValueError:
+            return "[Media unavailable: invalid URL]"
+        return f"[Media not archived](<{url}>)"
+
+    now = datetime.now(timezone.utc)
+    settings = dict(LIVE_TWEET_SETTINGS, mediaWidth=0)
+    fetcher = LiveTweetFetcher(
+        settings, transport=transport, archive_media=archive, embed_local=embed_local,
+        clock=now.isoformat, warn=lambda _message: None,
+        escape_text=markdown_text, remote_embed=remote_embed,
+    )
+    data = fetcher.fetch(locator)
+    if live_status_id(data["url"]) != status_id:
+        raise ValueError("tweet identity changed during acquisition")
+    capture = data["capture"]
+    author, key = canonical_tweet_identity(
+        data.get("author_name"), data.get("author_screen_name"),
+        author_key=normalize_twitter_author_key(data.get("author_screen_name")),
+        author_url=data.get("author_url"), tweet_url=data["url"],
+    )
+    author_label = author or ("@" + key if key else "Unknown author")
+    if key and author:
+        author_label += f" (@{key})"
+    author_label = author_label.encode()[:512].decode("utf-8", "ignore")
+    url = f"https://x.com/{key or 'i'}/status/{status_id}"
+    body = "\n\n".join(data["thread_texts"])
+    if capture["provider"] == "oembed":
+        body = markdown_text(body) + "\n\n> Partial capture: oEmbed may omit media or truncate text."
+    if any(m.get("error") for m in capture["media"]):
+        body += "\n\n> Media archive incomplete. Available attachments are retained."
+    if not body.strip():
+        raise CoreError("tweet has no readable content or archived media")
+    body += f"\n\n[View source]({url})\n"
+
+    assets: list[Artifact] = []
+    responses = []
+    for index, (origin, raw) in enumerate(fetcher.raw_responses):
+        asset = Artifact("provider_response", f"response-{index:03d}.json",
+                         "application/json", raw)
+        assets.append(asset)
+        responses.append({"url": origin, "name": asset.name, "sha256": asset.digest})
+    # Exact responses and media are kept independently. The stable observation
+    # index relates them without introducing capture timestamps into version identity.
+    record = {"provider": capture["provider"], "status_id": status_id,
+              "author_key": key, "responses": responses, "media": capture["media"],
+              "media_inventory": capture["media_inventory"]}
+    assets.append(Artifact("provenance", "observation.json", "application/json",
+                           json.dumps(record, ensure_ascii=False, sort_keys=True,
+                                      separators=(",", ":")).encode()))
+    assets.extend(media.values())
+    if len(assets) > 64:
+        raise CoreError("tweet artifact count exceeds budget")
+    # Neither provider establishes the completeness of the whole thread.
+    return DocumentPacket(SourceIdentity("tweet_status", status_id),
+                          DocumentMetadata("Tweet by " + author_label, source_url=url,
+                                           authors=(author_label,), published_at=data.get("tweet_date_iso")),
+                          body.encode(), tuple(assets), "partial",
+                          Provenance("native-tweet-fetch", now, capture["provider"]))

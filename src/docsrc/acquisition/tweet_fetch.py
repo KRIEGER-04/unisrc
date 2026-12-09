@@ -6,9 +6,10 @@ import json
 import re
 import time
 import urllib.error
-import urllib.request
 from typing import Callable
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urljoin
+
+from .network import Redirect, clean_url, fetch
 
 from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key, twitter_key_from_url
 
@@ -32,51 +33,35 @@ def live_check_http_url(url, media=False):
         raise ValueError('unexpected tweet API/media URL')
 
 
-def live_http(url, *, media=False, retries=2):
-    # Validate redirects too. Never retrieve arbitrary media hosts from API JSON.
-    class CheckedRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            live_check_http_url(newurl, media)
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
+def live_http(url: str, *, media: bool = False, retries: int = 2,
+              limit: int | None = None) -> bytes:
+    """Original allowlist/retry policy on the shared public-origin transport."""
     live_check_http_url(url, media)
-    opener = urllib.request.build_opener(CheckedRedirect())
-    limit = LIVE_MEDIA_LIMIT if media else LIVE_JSON_LIMIT
-    timeout = 60 if media else 15
+    limit = limit if limit is not None else (LIVE_MEDIA_LIMIT if media else LIVE_JSON_LIMIT)
+    if retries < 1 or limit < 1:
+        raise ValueError('invalid tweet request budget')
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'ingest-source/1.0 (local tweet archive)', 'Accept': '*/*' if media else 'application/json'})
-            with opener.open(req, timeout=timeout) as response:
-                live_check_http_url(response.geturl(), media)
-                if response.status != 200:
-                    raise ValueError(f'HTTP {response.status}')
-                size = response.headers.get('Content-Length')
-                if size and int(size) > limit:
-                    raise ValueError('tweet response exceeds archive size limit')
-                chunks = []
-                total = 0
-                started = time.monotonic()
-                while True:
-                    block = response.read(min(256 * 1024, limit + 1 - total))
-                    if not block:
-                        break
-                    chunks.append(block)
-                    total += len(block)
-                    if total > limit or time.monotonic() - started > timeout * 3:
-                        raise ValueError('tweet response exceeds size/time limit')
-                if size and total != int(size):
-                    raise ValueError('incomplete tweet response')
-                return b''.join(chunks)
+            current = clean_url(url)
+            for _ in range(4):
+                live_check_http_url(current, media)
+                try:
+                    data = fetch(current, limit, urlsplit(current).hostname or '',
+                                 allow_redirects=True, http_errors=True)
+                    if not isinstance(data, bytes):
+                        raise ValueError('unexpected tweet response')
+                    return data
+                except Redirect as redirect:
+                    current = clean_url(urljoin(current, redirect.location))
+            raise ValueError('tweet redirect limit exceeded')
         except urllib.error.HTTPError as exc:
-            # A missing translation/thread is normal; do not retry 404s.
-            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt + 1 == retries:
+            if exc.code not in (408, 500, 502, 503, 504) or attempt + 1 == retries:
                 raise
-            if exc.code == 429:
-                # Avoid repeatedly hammering a rate-limited endpoint.
-                raise
-        except (OSError, TimeoutError) as exc:
+        except OSError:
             if attempt + 1 == retries:
                 raise
         time.sleep(1)
+    raise ValueError('tweet request exhausted')
 
 
 def live_media_extension(b):

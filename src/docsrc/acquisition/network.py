@@ -10,6 +10,7 @@ import socket
 import ssl
 import time
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
+from urllib.error import HTTPError
 
 PRIVATE_URL_PARAMETERS = frozenset({
     "accesskey", "apikey", "auth", "authorization", "code", "credential", "key", "password",
@@ -70,7 +71,8 @@ def public_addresses(host: str) -> tuple:
     return answers[0]
 
 
-def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[str, ...] | None = None) -> bytes | tuple[str, bytes]:
+def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[str, ...] | None = None,
+          allow_redirects: bool = False, http_errors: bool = False) -> bytes | tuple[str, bytes]:
     if limit <= 0:
         raise ValueError("invalid response limit")
     target = urlsplit(url)
@@ -102,10 +104,12 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                     },
                 )
                 res = conn.getresponse()
-                if isinstance(content_type, tuple) and res.status in {301, 302, 303, 307, 308}:
+                if (allow_redirects or isinstance(content_type, tuple)) and res.status in {301, 302, 303, 307, 308}:
                     location = res.getheader("Location")
                     if location:
                         raise Redirect(location)
+                if http_errors and res.status != 200:
+                    raise HTTPError(url, res.status, "provider HTTP error", None, None)
                 if (
                     res.status != 200
                     or res.getheader("Content-Encoding", "identity").lower()
