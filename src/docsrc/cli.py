@@ -139,6 +139,7 @@ def parser() -> argparse.ArgumentParser:
     author.add_argument("--media",choices=("none","images","videos","all"),default="images",help="which media to download; others remain links")
     author.add_argument("--image-max-mib",type=int,default=8,help="maximum bytes per image in MiB (1–25)")
     author.add_argument("--video-max-mib",type=int,default=25,help="maximum bytes per video in MiB (1–25)")
+    author.add_argument("--reprocess",action="store_true",help="refresh known tweets/threads even when focal records are unchanged")
     author.add_argument("--stage",action="store_true",help="stage discoveries without downloading threads/media until review")
     save = commands.add_parser("save", aliases=["stage"], help="save or privately stage URLs, local files or selected directories")
     save.add_argument("inputs", nargs="+")
@@ -562,7 +563,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             since=args.since,until=args.until,page_size=args.page_size,max_pages=args.max_pages,
             cursor=args.cursor,include_replies=args.include_replies,include_thread=not args.focal_only,
             media=args.media,image_max_bytes=args.image_max_mib*1024**2,video_max_bytes=args.video_max_mib*1024**2,
-            admission=AdmissionPolicy.STAGE if args.stage else AdmissionPolicy.AUTO_SAVE)
+            admission=AdmissionPolicy.STAGE if args.stage else AdmissionPolicy.AUTO_SAVE,reprocess=args.reprocess)
         emit(result)
         return int(any(row["error"] for row in result["authors"]))
     if args.command in {"save","stage"}:
