@@ -15,11 +15,13 @@ Implementation is in development.
 
 ### Currently available (U1/U2 foundation)
 
-Install with `pip install -e .` (Python 3.12+). The unified CLI now supports a private installation, saving supplied UTF-8 Markdown/text and explicit bookmarks, verified Markdown reads, and registry status:
+Install with `pip install -e .` (Python 3.12+). The unified CLI now supports a private installation, saving UTF-8 Markdown/text, PDF text layers, WebVTT, supplied HTML, public websites and explicit bookmarks, deterministic local batches, verified Markdown reads, and registry status:
 
 ```sh
 docsrc --installation /path/to/private-state init --library /path/to/library
 docsrc --installation /path/to/private-state save note.md
+docsrc --installation /path/to/private-state save ./documents --tag research
+docsrc --installation /path/to/private-state save https://example.org/article
 docsrc --installation /path/to/private-state save https://example.org/ --bookmark
 docsrc --installation /path/to/private-state library list
 docsrc --installation /path/to/private-state library show SOURCE_ID
@@ -28,7 +30,7 @@ docsrc --installation /path/to/private-state library show SOURCE_ID --version VE
 docsrc --installation /path/to/private-state status
 ```
 
-The core retains exact previous revisions when the same verified source changes, and replays old requests against their historical manifests. Shared original/attachment bytes are scoped to collections. An owner can attest a verified identity alias with `library alias SOURCE_ID NAMESPACE EXTERNAL_ID --evidence ...`; automatic provider identity reconciliation is not yet implemented. Other acquisition profiles, staging, service and delivery are not wired into this CLI yet. Schema 2 targets fresh development installations; schema 1 is refused without modification. Do not point development tests at a production library.
+The core retains exact previous revisions when the same verified source changes, and replays old requests against their historical manifests. Shared original/attachment bytes are scoped to collections. An owner can attest a verified identity alias with `library alias SOURCE_ID NAMESPACE EXTERNAL_ID --evidence ...`; automatic provider identity reconciliation is not yet implemented. PDF and web representations currently declare partial coverage; provider-specific URLs, advanced book/document structure, image/audio/video extraction, staging, service and delivery remain outstanding. Use --profile to select an implemented profile and --reprocess to bypass the unchanged-local-input cache. The database schema targets fresh installations only; no legacy compatibility or migration path is included. Do not point development tests at a production library.
 
 ### Intended workflow
 

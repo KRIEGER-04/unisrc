@@ -121,11 +121,25 @@ class DocumentPacket:
 
 @dataclass(frozen=True)
 class AcquisitionRequest:
-    locator: str
+    locator: str | None = None
     profile: str = "auto"
     evidence: tuple[Artifact, ...] = ()
+    file: Artifact | None = None
+    tags: tuple[str, ...] = ()
+    reprocess: bool = False
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "locator", clean_url(self.locator))
+        if (self.locator is None) == (self.file is None):
+            raise ValueError("exactly one URL or supplied file is required")
+        if self.locator is not None:
+            object.__setattr__(self, "locator", clean_url(self.locator))
+        if self.file is not None and not isinstance(self.file, Artifact):
+            raise ValueError("expected supplied file bytes")
         if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", self.profile):
             raise ValueError("invalid acquisition profile")
+        if len(self.tags) > 100 or any(not t.strip() or len(t.encode()) > 512 for t in self.tags):
+            raise ValueError("invalid acquisition tags")
+        if len(self.evidence) > 63 or not all(isinstance(a, Artifact) for a in self.evidence):
+            raise ValueError("invalid acquisition evidence")
+        if not isinstance(self.reprocess, bool):
+            raise ValueError("invalid reprocess flag")

@@ -325,7 +325,7 @@ class UnifiedCoreTest(unittest.TestCase):
         self.assertTrue(cli("library", "show", receipt["source_id"]).stdout.endswith(note.read_bytes()))
         replay = cli("save", str(note), "--request-id", "cli-1")
         self.assertEqual(json.loads(replay.stdout), receipt)
-        self.assertNotEqual(cli("save", "https://example.org/").returncode, 0)
+        self.assertNotEqual(cli("save", "https://www.youtube.com/watch?v=fixture").returncode, 0)
         self.assertEqual(cli("save", "https://example.org/", "--bookmark").returncode, 0)
 
 

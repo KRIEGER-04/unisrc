@@ -149,6 +149,38 @@ class Library:
              identity["external_id"]),
         )
 
+    def receipt(self, actor: Actor, collection: str, request_id: str) -> Receipt:
+        actor.require(collection)
+        return self._receipt(actor, collection, request_id)
+
+    def reuse_acquisition(self, actor: Actor, collection: str, request_id: str,
+                          binding: str, version_id: str, identity: SourceIdentity) -> Receipt:
+        """Record a new request for an already verified, unchanged local input."""
+        actor.require(collection, save=True)
+        args = (actor.id, collection, request_id)
+        reserved = self.db.execute(
+            "SELECT binding FROM acquisition_requests WHERE actor=? AND collection=? AND id=?", args
+        ).fetchone()
+        if not reserved or reserved["binding"] != binding:
+            raise Conflict("acquisition reservation mismatch")
+        owner = self.db.execute(
+            """SELECT s.collection FROM versions v JOIN sources s ON s.id=v.source_id WHERE v.id=?""",
+            (version_id,),
+        ).fetchone()
+        if not owner or owner["collection"] != collection:
+            raise CoreError("cached version outside collection")
+        self._verify_version(version_id)
+        with self.db:
+            self.db.execute(
+                "INSERT INTO requests VALUES (?, ?, ?, ?, 'duplicate', ?, NULL)",
+                (*args, binding, version_id),
+            )
+            self._observe(*args, version_id, {
+                "producer": "acquisition-cache", "observed_at": datetime.now(timezone.utc).isoformat(),
+                "detail": "unchanged input and processor configuration",
+            }, asdict(identity))
+        return self._receipt(actor, collection, request_id)
+
     def _asset(self, collection: str, digest: str, size: int) -> tuple[str, bool]:
         # A shared object has a collection-scoped digest path. Its logical name
         # and media type belong to each version's artifact manifest.
@@ -169,7 +201,7 @@ class Library:
             raise Conflict("refusing to adopt an untracked asset")
         return path, False
 
-    def save(self, actor: Actor, request: IntakeRequest) -> Receipt:
+    def save(self, actor: Actor, request: IntakeRequest, *, acquisition_binding: str | None = None) -> Receipt:
         actor.require(request.collection, save=True)
         if request.admission != AdmissionPolicy.AUTO_SAVE or not isinstance(request.input, DocumentPacket):
             raise CoreError("this slice supports finalized Save packets only")
@@ -186,6 +218,12 @@ class Library:
                                "admission": request.admission.value,
                                "producer": provenance["producer"], "detail": provenance["detail"]})
         args = (actor.id, request.collection, request.request_id)
+        acquisition = self.db.execute(
+            "SELECT binding FROM acquisition_requests WHERE actor=? AND collection=? AND id=?", args
+        ).fetchone()
+        if (acquisition is not None and acquisition["binding"] != acquisition_binding
+                or acquisition is None and acquisition_binding is not None):
+            raise Conflict("request ID belongs to a different intake")
         prior = self.db.execute(
             "SELECT * FROM requests WHERE actor=? AND collection=? AND id=?", args
         ).fetchone()

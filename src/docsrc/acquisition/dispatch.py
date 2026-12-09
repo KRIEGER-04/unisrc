@@ -1,0 +1,111 @@
+"""Pure acquisition dispatch. No producer opens the registry or writes the library."""
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import PurePath
+from urllib.parse import urlsplit
+
+from docsrc.core.commands import CoreError
+from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES
+from docsrc.core.models import AcquisitionRequest, Artifact, DocumentPacket, fingerprint
+from .documents import document, subtitles
+from .supplied import bookmark
+from .web import website
+
+
+class UnsupportedProfile(CoreError):
+    """The requested input has no implemented, authorized acquisition profile."""
+
+
+# Bump when a processor's output semantics change. Cache keys include the selected
+# profile and exact bytes/options, never just a filesystem name or modification time.
+PROCESSOR_REVISION = "1"
+
+FILE_PROFILES = {
+    ".txt": "document", ".md": "document", ".markdown": "document",
+    ".pdf": "document", ".docx": "document", ".vtt": "subtitles",
+    ".html": "website", ".htm": "website",
+    ".epub": "book", ".mobi": "book", ".azw3": "book",
+    **dict.fromkeys((".png", ".jpeg", ".jpg", ".webp", ".heic", ".tif", ".tiff"), "image"),
+    **dict.fromkeys((".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac"), "audio"),
+    **dict.fromkeys((".mp4", ".mkv", ".mov", ".webm"), "video"),
+}
+
+FILE_MEDIA = {
+    ".txt": "text/plain", ".md": "text/markdown", ".markdown": "text/markdown",
+    ".pdf": "application/pdf", ".vtt": "text/vtt", ".html": "text/html", ".htm": "text/html",
+}
+
+IMPLEMENTED = frozenset({"bookmark", "website", "document", "subtitles"})
+
+
+def url_profile(locator: str) -> str:
+    host = (urlsplit(locator).hostname or "").lower()
+    if host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com"):
+        return "youtube"
+    if host in {"x.com", "twitter.com"} or host.endswith((".x.com", ".twitter.com")):
+        return "tweet"
+    if host in {"reddit.com", "redd.it"} or host.endswith(".reddit.com"):
+        return "reddit"
+    if host in {"doi.org", "pubmed.ncbi.nlm.nih.gov", "dx.doi.org"}:
+        return "publication"
+    return "website"
+
+
+def resolve_profile(request: AcquisitionRequest) -> str:
+    if request.locator is not None:
+        detected = url_profile(request.locator)
+        profile = detected if request.profile == "auto" else request.profile
+        if profile == "bookmark":
+            return profile
+        if profile != detected and detected != "website":
+            raise UnsupportedProfile(f"URL requires the {detected} profile")
+        if profile != "website" and profile != detected:
+            raise UnsupportedProfile("profile does not accept a URL")
+        return profile
+    assert request.file is not None
+    suffix = PurePath(request.file.name).suffix.lower()
+    detected = FILE_PROFILES.get(suffix)
+    if detected is None:
+        raise UnsupportedProfile("unsupported file format")
+    profile = detected if request.profile == "auto" else request.profile
+    if profile != detected and not (
+        profile == "book" and suffix == ".pdf"
+        or profile in {"tweet-screenshot", "clipping"} and detected == "image"
+    ):
+        raise UnsupportedProfile("profile does not match the supplied file format")
+    return profile
+
+
+def validate_request(request: AcquisitionRequest) -> str:
+    artifacts = (*request.evidence, *((request.file,) if request.file else ()))
+    if any(len(a.data) > MAX_ARTIFACT_BYTES for a in artifacts) or sum(len(a.data) for a in artifacts) > MAX_PACKET_BYTES:
+        raise CoreError("acquisition input exceeds byte budget")
+    if len({(a.role, a.name) for a in artifacts}) != len(artifacts):
+        raise ValueError("duplicate acquisition evidence role/name")
+    profile = resolve_profile(request)
+    if profile not in IMPLEMENTED:
+        raise UnsupportedProfile(f"{profile} acquisition is not implemented yet")
+    return profile
+
+
+def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
+    return fingerprint({
+        "processor": PROCESSOR_REVISION, "profile": profile,
+        "locator": request.locator, "file": request.file.manifest() if request.file else None,
+        "evidence": [a.manifest() for a in request.evidence], "tags": request.tags,
+    })
+
+
+def produce(request: AcquisitionRequest) -> DocumentPacket:
+    profile = validate_request(request)
+    if profile == "bookmark":
+        assert request.locator is not None
+        packet = bookmark(request.locator)
+    elif profile == "website":
+        packet = website(request)
+    else:
+        assert request.file is not None
+        packet = subtitles(request.file) if profile == "subtitles" else document(request.file)
+    return replace(packet, metadata=replace(packet.metadata, tags=request.tags),
+                   assets=(*packet.assets, *request.evidence))
