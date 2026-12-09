@@ -44,8 +44,25 @@ def selection(args: argparse.Namespace) -> Selection:
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="docsrc")
     p.add_argument("--installation", type=Path, default=default_state(), help="private state directory")
+    p.add_argument("--destination", help="named remote capture destination; never falls back to the local registry")
     p.add_argument("--collection", help="domain collection; otherwise infer from the library working directory or sole collection")
     commands = p.add_subparsers(dest="command", required=True)
+    destinations = commands.add_parser("destinations",help="manage named remote capture destinations")
+    destination_actions = destinations.add_subparsers(dest="destination_action",required=True)
+    destination_actions.add_parser("list")
+    connect = destination_actions.add_parser("connect")
+    connect.add_argument("name")
+    connect.add_argument("origin")
+    connect.add_argument("--allow-lan",action="store_true",help="explicitly trust unencrypted HTTP to a private LAN origin")
+    connect.add_argument("--token-env",help="environment variable containing a scoped capture token (optional)")
+    connect.add_argument("--replace",action="store_true",help="explicitly replace an existing verified destination")
+    remove = destination_actions.add_parser("remove")
+    remove.add_argument("name")
+    receipt = commands.add_parser("capture-status",help="check a remote capture receipt")
+    receipt.add_argument("capture_id")
+    commands.add_parser("retry-remote",help="reconcile or replay the exact pending remote capture")
+    discard = commands.add_parser("discard-remote",help="discard the local pending copy only")
+    discard.add_argument("--confirm",required=True,metavar="REQUEST_UUID")
     collections = commands.add_parser("collections", help="manage domain collections (trusted local operator)")
     collection_actions = collections.add_subparsers(dest="collection_action", required=True)
     collection_actions.add_parser("list")
@@ -555,6 +572,12 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser().parse_args(argv)
     try:
+        if args.destination is not None or args.command in {"destinations","capture-status","retry-remote","discard-remote"}:
+            from .remote_client import execute_remote
+            if args.command!="destinations" and args.destination is None:
+                raise CoreError("select a named remote destination with --destination")
+            emit(execute_remote(args))
+            return 0
         if args.command in {"serve","inspect"} and args.collection is not None:
             raise CoreError("this command does not accept --collection")
         if args.command == "serve":
