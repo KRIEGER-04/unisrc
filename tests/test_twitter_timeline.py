@@ -12,7 +12,7 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 from urllib.parse import parse_qs,urlsplit
 
-from docsrc.acquisition.dispatch import produce
+from docsrc.acquisition.dispatch import produce, url_profile
 from docsrc.acquisition.tweet_timeline import author_handle,fetch_page
 from docsrc.cli import parser,execute
 from docsrc.connectors.base import ScheduleDefinition
@@ -133,7 +133,7 @@ class TimelineTest(unittest.TestCase):
             return json.dumps({"code":200,"status":focal_node,"thread":[earlier,focal_node]}).encode()
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
-            args=["save-author","https://x.com/fixture","--since",BEGIN.isoformat(),"--until",NOW.isoformat(),
+            args=["save","https://x.com/fixture","--since",BEGIN.isoformat(),"--until",NOW.isoformat(),
                   "--media","none","--max-pages","1"]
             with patch("docsrc.acquisition.tweet_timeline.live_http",side_effect=timeline),patch("docsrc.acquisition.tweet.live_http",side_effect=thread) as get:
                 stdout=io.StringIO()
@@ -218,3 +218,51 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(report["authors"][0]["items"][0]["status"],"staged")
                 self.assertEqual(lib.list(LOCAL_OWNER),[])
                 self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),1)
+
+
+    def test_save_infers_author_and_rejects_mismatched_flags_before_discovery(self):
+        self.assertEqual(url_profile("https://x.com/Fixture"),"tweet-author")
+        self.assertEqual(url_profile("https://twitter.com/fixture/"),"tweet-author")
+        self.assertEqual(url_profile("https://x.com/fixture/status/42"),"tweet")
+        self.assertEqual(url_profile("https://x.com/home"),"tweet")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            with patch("docsrc.acquisition.tweet_timeline.live_http",return_value=page(node(42))) as discovery:
+                for args in (
+                    ["save","https://x.com/fixture/status/42","--max-pages","2"],
+                    ["save","https://example.org/article","--media","none"],
+                    ["save","https://x.com/fixture","https://x.com/fixture/status/42"],
+                    ["save","https://x.com/fixture","--profile","tweet-author","--sections"],
+                    ["save","https://x.com/fixture","--page-size","0"],
+                    ["save","https://x.com/fixture","--bookmark","--since","2026-01-01"],
+                ):
+                    with self.subTest(args=args),self.assertRaises(ValueError):
+                        execute(lib,parser().parse_args(args))
+                discovery.assert_not_called()
+                stdout=io.StringIO()
+                with redirect_stdout(stdout):
+                    self.assertEqual(execute(lib,parser().parse_args(
+                        ["save","https://x.com/fixture","--bookmark"])),0)
+                self.assertEqual(json.loads(stdout.getvalue())["status"],"saved")
+                discovery.assert_not_called()
+                stdout=io.StringIO()
+                with redirect_stdout(stdout):
+                    self.assertEqual(execute(lib,parser().parse_args([
+                        "stage","https://x.com/fixture","--since",BEGIN.isoformat(),
+                        "--until",NOW.isoformat(),"--tag","fixture","--focal-only","--media","none"])),0)
+                self.assertEqual(json.loads(stdout.getvalue())["authors"][0]["items"][0]["status"],"staged")
+                self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
+                self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),1)
+                discovery.assert_called_once()
+
+    def test_remote_author_options_are_not_silently_ignored(self):
+        from docsrc.remote_client import _submit_body
+        for argv in (
+            ["save","https://x.com/fixture"],
+            ["save","https://x.com/fixture/status/42","--max-pages","2"],
+        ):
+            with self.assertRaises(CoreError):
+                _submit_body(parser().parse_args(argv),{"collection":"reference"})
+        _,_,body=_submit_body(parser().parse_args(
+            ["save","https://x.com/fixture","--bookmark"]),{"collection":"reference"})
+        self.assertEqual(json.loads(body)["items"][0]["capture_intent"],"bookmark")
