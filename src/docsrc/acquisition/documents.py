@@ -4,11 +4,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
 import re
-import selectors
 import shutil
-import subprocess
 import tempfile
-import time
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES
@@ -16,6 +13,7 @@ from docsrc.core.models import Artifact, Coverage, DocumentMetadata, DocumentPac
 from .render import markdown_text
 from .pdf_text import render_pdf_pages, split_pdf_pages
 from .vtt import parse_webvtt, webvtt_to_prose
+from .native_io import bounded_stdout
 
 
 def readable_text(data: bytes) -> str:
@@ -32,35 +30,6 @@ def _packet(asset: Artifact, body: str, coverage: Coverage, producer: str) -> Do
         SourceIdentity("file", asset.digest), DocumentMetadata(PurePath(asset.name).stem),
         body.encode(), (asset,), coverage, Provenance(producer, datetime.now(timezone.utc)),
     )
-
-
-def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ARTIFACT_BYTES) -> bytes:
-    """Read at most limit bytes, enforce a wall-clock deadline, never invoke a shell."""
-    deadline = time.monotonic() + timeout
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as process:
-        try:
-            assert process.stdout is not None
-            output = bytearray()
-            with selectors.DefaultSelector() as selector:
-                selector.register(process.stdout, selectors.EVENT_READ)
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not selector.select(remaining):
-                        raise TimeoutError("extraction tool timed out")
-                    part = process.stdout.read1(min(65536, limit + 1 - len(output)))
-                    if not part:
-                        break
-                    output.extend(part)
-                    if len(output) > limit:
-                        raise CoreError("extraction output exceeds byte budget")
-            if process.wait(timeout=max(0.01, deadline - time.monotonic())) != 0:
-                raise CoreError("extraction tool failed")
-            return bytes(output)
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
 
 
 def document(asset: Artifact) -> DocumentPacket:
