@@ -2,8 +2,8 @@ import type { Receipt } from './contracts.js';
 export const RECENT_LIMIT = 5;
 export type CaptureLabel = 'Submitted' | 'Processing' | 'Saved' | 'Already saved' | 'Staged' | 'Partially saved' | 'Failed' | 'Status unknown' | 'Dismissed' | 'Filtered' | 'Deleted' | 'Withdrawn' | 'Unavailable' | 'Registered' | 'Review required';
 export type Outcome = { label: CaptureLabel; detail: string };
-export type ReceiptEntry = { base: string; binding: string; version: 1 | 2; clientKey: string; submittedAt?: string; requestDigest?: string; receipt: Receipt; checkedAt?: number; stale?: boolean; requestedRetrieval?: boolean };
-export function outcome(i: Receipt['items'][number], version: 1 | 2, requested?: boolean): Outcome {
+export type ReceiptEntry = { base: string; binding: string; clientKey: string; submittedAt?: string; requestDigest?: string; receipt: Receipt; checkedAt?: number; stale?: boolean; requestedRetrieval?: boolean };
+export function outcome(i: Receipt['items'][number], requested?: boolean): Outcome {
     const result = (label: CaptureLabel, detail: string): Outcome => ({ label, detail });
     const scope = i.coverage || i.accepted_scope || 'unspecified scope';
     const reasons: Record<string, string> = {
@@ -17,7 +17,7 @@ export function outcome(i: Receipt['items'][number], version: 1 | 2, requested?:
     };
     const reason = i.reason ? ` (${reasons[i.reason] || i.reason})` : '';
     const unknown = (detail: string) => result('Status unknown', detail);
-    if (version === 2) {
+    {
         if (i.reference_state === 'withdrawn') return result('Withdrawn','Reference was withdrawn; previous save is not current.');
         if (i.retention === 'deleted') return result('Deleted','Retained input was deleted.');
         if (i.disposition === 'filtered') return result('Filtered','Filtered from ordinary library admission.');
@@ -43,17 +43,17 @@ export function outcome(i: Receipt['items'][number], version: 1 | 2, requested?:
             ? 'Subtitle retrieval failed. An automatic retry is scheduled.'
             : 'Accepted by server; awaiting processing.');
         case 'leased': return result('Processing','Worker is processing this capture.');
-        case 'needs_review': return result(version === 2 ? 'Review required' : 'Submitted','Review required; not saved to the library.');
+        case 'needs_review': return result('Review required','Review required; not saved to the library.');
         case 'failed': case 'blocked_clinical': return result('Failed','Processing failed or was blocked' + reason + (i.payload_available ? '; retained input is available for review.' : '.'));
         case 'dismissed': return result('Dismissed','Server dismissed this item.');
         case 'needs_reconciliation': return unknown('Reconciliation required; commit not confirmed.');
-        case 'registered': return version === 1 && i.version_id ? result('Saved',i.kind === 'url' ? 'Bookmark committed; no source retrieval.' : 'Supplied text committed to the library.') : unknown('Registration lacks verified reference proof.');
+        case 'registered': return unknown('Registration lacks verified reference proof.');
         default: return unknown('No recognized processing outcome.');
     }
 }
 // Explicit whitelist: no source bytes, locator, title, note, rationale or arbitrary response fields.
 export function redactReceipt(r: Receipt): Receipt {
-    return { id:r.id, destination:r.destination, principal:r.principal, request_key:r.request_key, received_at:r.received_at, items:r.items.map(i=>({
-        id:i.id,client_id:i.client_id,kind:i.kind,state:i.state,reason:i.reason,version_id:i.version_id,handling_intent:i.handling_intent,user_assessment:i.user_assessment?{confidence:i.user_assessment.confidence}:undefined,coverage:i.coverage,retrieval_state:i.retrieval_state,delivery_state:i.delivery_state,reference_state:i.reference_state,disposition:i.disposition,retention:i.retention,native_commit_verified:i.native_commit_verified,already_saved:i.already_saved,retryable:i.retryable,payload_available:i.payload_available,accepted_scope:i.accepted_scope,updated_at:i.updated_at,revision:i.revision,publication_state:i.publication_state
+    return { id:r.id, destination:r.destination, request_key:r.request_key, received_at:r.received_at, items:r.items.map(i=>({
+        id:i.id,client_id:i.client_id,state:i.state,reason:i.reason,version_id:i.version_id,handling_intent:i.handling_intent,user_assessment:i.user_assessment?{confidence:i.user_assessment.confidence}:undefined,coverage:i.coverage,retrieval_state:i.retrieval_state,delivery_state:i.delivery_state,reference_state:i.reference_state,disposition:i.disposition,retention:i.retention,native_commit_verified:i.native_commit_verified,already_saved:i.already_saved,retryable:i.retryable,payload_available:i.payload_available,accepted_scope:i.accepted_scope,updated_at:i.updated_at,revision:i.revision,publication_state:i.publication_state
     })) };
 }

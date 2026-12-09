@@ -24,7 +24,7 @@ const cases={
  'stage':draft({mode:'page',sensitivity:'restricted',handling:'stage',acquisition:'none',observation:snap('https://example.org/article','article_extract','Staged snapshot')}),
  'community-selection':draft({mode:'selection',acquisition:'none',observation:snap('https://reddit.com/r/example/comments/123','selection','Forum excerpt')})
 };
-const parsed=receipt(partial,partial.destination,2,partial.capture_id,partial.request_key,partial.items[0].client_item_id);
-assert.equal(outcome(parsed.items[0],2,true).label,'Partially saved');
+const parsed=receipt(partial,partial.destination,partial.capture_id,partial.request_key,partial.items[0].client_item_id);
+assert.equal(outcome(parsed.items[0],true).label,'Partially saved');
 const generated=Object.fromEntries(Object.entries(cases).map(([name,d])=>[name,envelope(d,caps,key,time)]));
 process.stdout.write(JSON.stringify(generated));

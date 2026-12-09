@@ -4,20 +4,20 @@ import {readFileSync} from 'node:fs';
 import {outcome,redactReceipt} from '../dist/js/receipt-status.js';
 import {receipt} from '../dist/js/contracts.js';
 const raw=JSON.parse(readFileSync(new URL('./fixtures/partial-status.json',import.meta.url)));
-const parse=(r=raw)=>receipt(r,'health.reference',2,undefined,'example-article-1','article');
+const parse=(r=raw)=>receipt(r,'health.reference',undefined,'example-article-1','article');
 const partial=parse().items[0];
 const version_id=partial.version_id;
 const item=(extra={})=>({...partial,...extra});
-const label=(extra={},requested=true)=>outcome(item(extra),2,requested).label;
+const label=(extra={},requested=true)=>outcome(item(extra),requested).label;
 test('Exact upstream partial fixture is accepted without legacy fields or rationale',()=>{
- assert.equal(label(),'Partially saved');assert.equal(parse().request_key,raw.request_key);assert.equal(parse().principal,undefined);
- assert.throws(()=>receipt(raw,'health.reference',2,undefined,'wrong-key','article'));assert.throws(()=>receipt(raw,'other.reference',2,undefined,raw.request_key,'article'));
- const initial={...raw,items:[{...raw.items[0],processing_state:'queued',reference_state:'not_saved',native_commit_verified:false,coverage:null,source_version_id:null,revision:null,retrieval_state:'requested'}]};assert.equal(parse(initial).items[0].coverage,null);assert.equal(outcome(parse(initial).items[0],2,true).label,'Submitted');
+ assert.equal(label(),'Partially saved');assert.equal(parse().request_key,raw.request_key);
+ assert.throws(()=>receipt(raw,'health.reference',undefined,'wrong-key','article'));assert.throws(()=>receipt(raw,'other.reference',undefined,raw.request_key,'article'));
+ const initial={...raw,items:[{...raw.items[0],processing_state:'queued',reference_state:'not_saved',native_commit_verified:false,coverage:null,source_version_id:null,revision:null,retrieval_state:'requested'}]};assert.equal(parse(initial).items[0].coverage,null);assert.equal(outcome(parse(initial).items[0],true).label,'Submitted');
 });
 test('Queued, leased, staged, review and failed remain distinct',()=>{
  const noCommit={reference_state:'not_saved',native_commit_verified:false,version_id:null,coverage:null,retrieval_state:'requested'};
  assert.equal(label({...noCommit,state:'queued'}),'Submitted');
- assert.match(outcome(item({...noCommit,state:'queued',reason:'caption_provider_unavailable'}),2).detail,/automatic retry/);assert.equal(label({...noCommit,state:'leased'}),'Processing');assert.equal(label({...noCommit,state:'needs_review'}),'Review required');assert.equal(label({...noCommit,state:'needs_review',disposition:'staged',reference_state:'staged'}),'Staged');assert.equal(label({...noCommit,state:'failed'}),'Failed');assert.equal(label({...noCommit,state:'needs_reconciliation',reference_state:'unknown'}),'Status unknown');
+ assert.match(outcome(item({...noCommit,state:'queued',reason:'caption_provider_unavailable'} )).detail,/automatic retry/);assert.equal(label({...noCommit,state:'leased'}),'Processing');assert.equal(label({...noCommit,state:'needs_review'}),'Review required');assert.equal(label({...noCommit,state:'needs_review',disposition:'staged',reference_state:'staged'}),'Staged');assert.equal(label({...noCommit,state:'failed'}),'Failed');assert.equal(label({...noCommit,state:'needs_reconciliation',reference_state:'unknown'}),'Status unknown');
 });
 test('Saved and partial depend on explicit native commit proof and retrieval state',()=>{
  const saved={reference_state:'saved',coverage:'server_page_text',retrieval_state:'complete'};
@@ -25,9 +25,6 @@ test('Saved and partial depend on explicit native commit proof and retrieval sta
 });
 test('Terminal dispositions override historical registration',()=>{
  assert.equal(label({reference_state:'withdrawn'}),'Withdrawn');assert.equal(label({reference_state:'unavailable'}),'Unavailable');assert.equal(label({retention:'deleted'}),'Deleted');assert.equal(label({disposition:'filtered'}),'Filtered');assert.equal(label({state:'dismissed'}),'Dismissed');assert.equal(label({reference_state:'vault_not_applicable',native_commit_verified:false}),'Registered');
-});
-test('Legacy Saved identifies bookmark versus text; no version means unknown',()=>{
- assert.equal(outcome({state:'registered',kind:'url'},1).label,'Status unknown');assert.match(outcome({state:'registered',kind:'url',version_id},1).detail,/Bookmark/);assert.equal(outcome({state:'registered',kind:'text',version_id},1).label,'Saved');
 });
 test('Receipt history redacts arbitrary content and preserves canonical status',()=>{
  const r={...parse(),title:'secret title',items:[{...partial,user_assessment:{confidence:'low',rationale:'private rationale'},content:'private source'}]};const safe=redactReceipt(r);assert.equal(safe.items[0].user_assessment.confidence,'low');assert.equal(safe.items[0].reference_state,'partially_saved');assert.ok(!JSON.stringify(safe).includes('private'));assert.ok(!JSON.stringify(safe).includes('secret'));

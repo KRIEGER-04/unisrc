@@ -2,7 +2,6 @@
   "schema": "CaptureCapabilities/v2",
   "capture_only": true,
   "protocol_versions": [
-    1,
     2
   ],
   "destinations": [
@@ -97,5 +96,8 @@
     "tweet": "visible_snapshot_or_authorized_native_import",
     "youtube": "retry_or_review_retained_input",
     "pdf": "authorized_native_import"
-  }
+  },
+  "installation_id": "11111111111111111111111111111111",
+  "principal_id": "capture-fixture",
+  "authentication": "required"
 }

@@ -1,0 +1,118 @@
+// Built popup + real background logic + two disposable Docsrc HTTP services.
+// Chromium supplies DOM interaction; extension permissions are fixture stubs.
+// This does not claim qualification of native Firefox permission/install UI.
+const { chromium } = require("playwright");
+const fs=require("node:fs");
+const os=require("node:os");
+const path=require("node:path");
+const {pathToFileURL}=require("node:url");
+const {spawn,spawnSync}=require("node:child_process");
+const assert=require("node:assert/strict");
+const {once}=require("node:events");
+const root=fs.mkdtempSync(path.join(os.tmpdir(),"docsrc-popup-"));
+const dist=path.resolve(__dirname,"../clients/firefox/dist");
+const children=[];
+let browser;
+const python=process.env.PYTHON||"python";
+function area(){
+ const data={};
+ return {data,get:async k=>Object.fromEntries((k===null?Object.keys(data):Array.isArray(k)?k:[k]).filter(key=>key in data).map(key=>[key,structuredClone(data[key])])),
+  set:async v=>Object.assign(data,structuredClone(v)),remove:async k=>{for(const key of Array.isArray(k)?k:[k])delete data[key];},
+  clear:async()=>{for(const key of Object.keys(data))delete data[key];}};
+}
+async function service(name,collections){
+ const state=path.join(root,name+"-state"),prefix=["-m","docsrc","--installation",state];
+ function cli(...args){
+  const result=spawnSync(python,[...prefix,...args],{encoding:"utf8",timeout:20000});
+  if(result.status!==0)throw Error("Synthetic fixture CLI command failed: "+args[0]);
+  return JSON.parse(result.stdout);
+ }
+ cli("--collection",collections[0],"init","--library",path.join(root,name+"-library"));
+ for(const collection of collections.slice(1))cli("collections","create",collection);
+ const process=spawn(python,[...prefix,"serve","--port","0"],{stdio:"ignore"});
+ children.push(process);
+ for(let deadline=Date.now()+20000;Date.now()<deadline;){
+  if(process.exitCode!==null)throw Error("Synthetic service exited");
+  try{
+   const descriptor=JSON.parse(fs.readFileSync(path.join(state,"service.json"),"utf8"));
+   if((await fetch(descriptor.http_origin+"/api/v2/access",{signal:AbortSignal.timeout(1000)})).ok)
+    return {origin:descriptor.http_origin,cli};
+  }catch{}
+  await new Promise(r=>setTimeout(r,50));
+ }
+ throw Error("Synthetic service unavailable");
+}
+(async()=>{
+ try{
+  const home=await service("home",["biology","finance"]),office=await service("office",["history","physics"]);
+  const {DATA_TYPES}=await import(pathToFileURL(path.join(dist,"js/contracts.js")).href);
+  const local=area(),session=area();
+  let listener;
+  const ext="moz-extension://fixture/",noop={addListener(){}};
+  global.browser={storage:{local,session},runtime:{id:"fixture",getURL:p=>ext+p,onMessage:{addListener:f=>listener=f},onInstalled:noop},
+   permissions:{getAll:async()=>({data_collection:DATA_TYPES}),contains:async()=>true,remove:async()=>true,onRemoved:noop},
+   menus:{onClicked:noop},tabs:{query:async()=>[{id:1,url:"https://example.org/article",title:"Synthetic reference"}]}};
+  await import(pathToFileURL(path.join(dist,"js/background.js")).href);
+  const sender={id:"fixture",url:ext+"popup.html"};
+  const call=async(type,args={})=>{
+   const result=await listener({type,...args},sender);
+   if(!result.ok)throw Error(result.error);
+   return result.value;
+  };
+  const connect=(name,origin)=>call("connect",{profile:name,token:"",options:{
+   base:origin,development:true,dashboardPath:"/",destination:"",publicDefault:false}});
+  let s=await connect("Home",home.origin);const homeId=s.activeProfile;
+  s=await call("remember",{profileId:homeId,destination:"finance"});
+  s=await connect("Office",office.origin);const officeId=s.activeProfile;
+  await call("remember",{profileId:officeId,destination:"history"});
+  browser=await chromium.launch({headless:true,args:["--no-proxy-server"]});
+  const page=await browser.newPage();
+  const errors=[];
+  page.on("pageerror",error=>errors.push(error.message));
+  await page.exposeFunction("fixtureMessage",message=>listener(message,sender));
+  await page.addInitScript(()=>{globalThis.browser={runtime:{sendMessage:message=>globalThis.fixtureMessage(message)}};});
+  await page.route("https://extension.fixture/**",route=>{
+   const name=new URL(route.request().url()).pathname.slice(1);
+   if(!/^(popup\.html|style\.css|icon\.svg|js\/[a-z-]+\.js)$/.test(name))return route.abort();
+   const mime=name.endsWith(".js")?"application/javascript":name.endsWith(".css")?"text/css":name.endsWith(".svg")?"image/svg+xml":"text/html";
+   return route.fulfill({status:200,contentType:mime,body:fs.readFileSync(path.join(dist,name))});
+  });
+  await page.goto("https://extension.fixture/popup.html");
+  const server=page.getByLabel("Server",{exact:true}),collection=page.getByLabel("Collection",{exact:true});
+  await collection.waitFor({state:"visible"});
+  const values=()=>collection.locator("option").evaluateAll(opts=>opts.map(o=>o.value));
+  assert.deepEqual(await values(),["history","physics"]);
+  assert.equal(await collection.inputValue(),"history");
+  assert.equal(await server.inputValue(),officeId);
+  await server.selectOption(homeId);
+  await page.waitForFunction(()=>document.getElementById("destination").value==="finance");
+  assert.deepEqual(await values(),["biology","finance"]);
+  await collection.selectOption("biology");
+  await page.waitForFunction(()=>document.getElementById("submit").disabled===false&&document.getElementById("destination").value==="biology");
+  await page.locator("#captureOptions summary").click();
+  await page.locator("#mode").selectOption("content");
+  await page.locator("#content").fill("Synthetic browser content routed to biology.");
+  await page.getByRole("button",{name:"Capture",exact:true}).click();
+  await page.locator(".receipt-label").filter({hasText:"Saved"}).waitFor();
+  assert.equal(home.cli("--collection","biology","library","list").length,1);
+  assert.equal(home.cli("--collection","finance","library","list").length,0);
+  assert.equal(office.cli("--collection","history","library","list").length,0);
+  await server.selectOption(officeId);
+  await page.waitForFunction(()=>document.getElementById("destination").value==="history");
+  assert.deepEqual(await values(),["history","physics"]);
+  // Firefox session storage cleared; non-secret server defaults remain.
+  await session.clear();
+  await page.reload();
+  await page.waitForFunction(()=>document.getElementById("destination").value==="history");
+  await server.selectOption(homeId);
+  await page.waitForFunction(()=>document.getElementById("destination").value==="biology");
+  assert.deepEqual(errors,[]);
+  console.log("Built capture popup: two real servers, current collection lists, actual Save routing and remembered selection passed.");
+ }finally{
+  if(browser)await browser.close();
+  for(const p of children){
+   if(p.exitCode===null){p.kill();await Promise.race([once(p,"exit"),new Promise(r=>setTimeout(r,5000))]);if(p.exitCode===null)p.kill("SIGKILL");}
+  }
+  fs.rmSync(root,{recursive:true,force:true});
+ }
+})().catch(e=>{console.error(e);process.exitCode=1;});

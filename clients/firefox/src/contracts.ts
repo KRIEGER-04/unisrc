@@ -82,13 +82,13 @@ export type Bounds = {
     metadataFields?: number;
 };
 export type Capabilities = {
-    version: 1 | 2;
+    version: 2;
     destinations: Destination[];
     limits: Bounds;
     dashboardPath?: string;
-    installationId?: string;
-    principalId?: string;
-    authentication?: 'trusted' | 'required';
+    installationId: string;
+    principalId: string;
+    authentication: 'trusted' | 'required';
 };
 export type Draft = {
     destination: string;
@@ -104,7 +104,7 @@ export type Draft = {
     confirmed: boolean;
 };
 export type Envelope = {
-    schema_version: 1 | 2;
+    schema_version: 2;
     capture_id: string;
     source_channel: 'firefox';
     submitted_at: string;
@@ -119,13 +119,11 @@ export type Envelope = {
 export type Receipt = {
     id: string;
     destination: string;
-    principal?: string;
-    request_key?: string;
+    request_key: string;
     received_at?: string;
     items: {
         id: string;
         client_id: string;
-        kind?: string;
         state: string;
         reason?: string | null;
         version_id?: string | null;
@@ -203,10 +201,10 @@ export function dashboardUrl(base: string, path: string): string | undefined { i
 export function validateOptions(v: unknown): Options { const o = obj(v); if (typeof o.development !== 'boolean' || typeof o.publicDefault !== 'boolean')
     fail('Invalid settings.'); const base = baseUrl(str(o.base, 2048), o.development); const path = str(o.dashboardPath, 1024, true); dashboardUrl(base, path); const installationId = o.installationId === undefined ? undefined : installationIdentity(o.installationId);
     const principalId = o.principalId === undefined ? undefined : safeId(o.principalId);
-    if (!!installationId !== !!principalId) fail('Incomplete destination identity.');
+    if (principalId && !installationId) fail('Incomplete destination identity.');
     const authentication = o.authentication === undefined ? undefined : enumValue(o.authentication,['trusted','required'] as const);
     return { base, development: o.development, dashboardPath: path, destination: o.destination === '' ? '' : safeId(o.destination), publicDefault: o.publicDefault,
-      ...(installationId ? { installationId, principalId } : {}), ...(authentication ? { authentication } : {}) }; }
+      ...(installationId ? { installationId } : {}), ...(principalId ? { principalId } : {}), ...(authentication ? { authentication } : {}) }; }
 function installationIdentity(v: unknown): string {
     if (typeof v !== 'string' || !/^[a-f0-9]{32}$/.test(v)) fail('Invalid installation identity.');
     return v;
@@ -282,18 +280,14 @@ export function recognize(url: string): {
 }
 function referenceId(v: unknown): string { const id = safeId(v); if (/(?:^|[.:-])clinical(?:$|[.:-])/i.test(id))
     fail('Clinical intake is disabled.'); return id; }
-export function legacyCapabilities(v: unknown): Capabilities { const o = obj(v); if (!Array.isArray(o.submit) || o.submit.length > 100)
-    fail('Invalid legacy client profile.'); if (o.capture_only !== true || !Array.isArray(o.review) || !Array.isArray(o.inbox) || o.review.length || o.inbox.length)
-    fail('Use a dedicated capture credential with no review or inbox grants.'); const ids = o.submit.map(referenceId); if (new Set(ids).size !== ids.length)
-    fail('Duplicate destinations.'); return { version: 1, destinations: ids.map(id => ({ id, label: id, profiles: [...PROFILES], intents: ['link_only', 'content_only'], acquisition: ['none'], assessment: false, handling: ['retain'], sensitivity: [...SENSITIVITIES] })), limits: { ...LIMITS } }; }
 const MECHANISMS = ['explicit_bookmark', 'browser_snapshot', 'https_plain_text', 'https_html', 'https_pdf', 'public_focal_post', 'public_caption_track'] as const;
 const INPUTS = ['text', 'utf8_text_file', 'explicit_bookmark', 'browser_snapshot'] as const;
 export function richCapabilities(v: unknown): Capabilities {
     const o = obj(v);
-    if (o.schema !== 'CaptureCapabilities/v2' || o.status !== 'CaptureStatus/v2' || !Array.isArray(o.protocol_versions) || !o.protocol_versions.includes(2) || !Array.isArray(o.destinations) || o.destinations.length > 100 || !Array.isArray(o.destination_profiles))
+    if (o.schema !== 'CaptureCapabilities/v2' || o.status !== 'CaptureStatus/v2' || !Array.isArray(o.protocol_versions) || o.protocol_versions.length !== 1 || o.protocol_versions[0] !== 2 || !Array.isArray(o.destinations) || o.destinations.length > 100 || !Array.isArray(o.destination_profiles))
         fail('Unsupported capability protocol. No fallback attempted.');
     // The server must positively assert that this credential is capture-only; missing is not safe.
-    if (o.capture_only !== true) fail('Server has not confirmed a capture-only credential. Install the credential-scope patch and reconnect with the dedicated token.');
+    if (o.capture_only !== true) fail('Server has not confirmed a capture-only credential. Use a scoped capture token or a trusted listener.');
     const inputs = enumList(o.inputs, INPUTS), globalPolicies = enumList(o.acquisition_policies, ACQUISITIONS);
     const retrieval = enumList(o.retrieval_profiles, MECHANISMS.slice(2));
     enumList(o.processing_states, STATES);
@@ -327,10 +321,9 @@ export function richCapabilities(v: unknown): Capabilities {
     if (retrieval.some(p => !advertised.has(p))) fail('Contradictory retrieval profiles.');
     const dashboardPath = o.dashboard_path === undefined || o.dashboard_path === null ? undefined : str(o.dashboard_path,1024);
     if (dashboardPath) dashboardUrl('https://example.org', dashboardPath);
-    const installationId = o.installation_id === undefined ? undefined : installationIdentity(o.installation_id);
-    const principalId = o.principal_id === undefined ? undefined : safeId(o.principal_id);
-    if (!!installationId !== !!principalId) fail('Incomplete destination identity.');
-    const authentication = o.authentication === undefined ? undefined : enumValue(o.authentication,['trusted','required'] as const);
+    const installationId = installationIdentity(o.installation_id);
+    const principalId = safeId(o.principal_id);
+    const authentication = enumValue(o.authentication,['trusted','required'] as const);
     return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
@@ -422,36 +415,22 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     const intent: Intent = mode === 'bookmark' || mode === 'url' ? 'link_only' : mode === 'content' ? 'content_only' : mode === 'paired' ? 'auto' : mode;
     if (!target.intents.includes(intent) || !target.acquisition.includes(acquisition) || !target.profiles.includes(obs.profile_hint))
         fail('Requested capture/retrieval is not supported by this destination. No downgrade.');
-    if (caps.version === 2) {
-        if (acquisition === 'server_if_allowed' && !retrievalAvailable(target, obs.locator)) fail('Requested retrieval mechanism unavailable for this locator. Choose explicit snapshot or bookmark instead.');
-        if (mode === 'bookmark' && !target.mechanisms?.includes('explicit_bookmark')) fail('Bookmark unavailable.');
-        if ((mode === 'content' || mode === 'paired') && !target.suppliedText) fail('Supplied text unavailable.');
-        if (hasSnapshot && obs.snapshot?.scope !== 'content_only' && !target.mechanisms?.includes('browser_snapshot')) fail('Browser snapshot unavailable.');
-    }
-    let item: Record<string, unknown>;
-    if (caps.version === 1) {
-        if (confidence !== 'unassessed' || rationale || handling !== 'retain')
-            fail('Legacy protocol cannot preserve assessment or staging.');
-        if (mode === 'bookmark')
-            item = { item_id: '1', kind: 'url', locator: obs.locator };
-        else if (mode === 'content' && obs.snapshot && byteLength(obs.snapshot.content) <= caps.limits.text)
-            item = { item_id: '1', kind: 'text', text: obs.snapshot.content };
-        else
-            fail('Legacy server accepts explicit bookmarks or standalone text only.');
-    }
-    else {
-        const { source_id, ...metadata } = obs.metadata;
-        const wireMetadata: Record<string,string> = { ...metadata };
-        if (source_id && obs.profile_hint === 'tweet') wireMetadata.status_id = source_id;
-        if (source_id && obs.profile_hint === 'youtube') wireMetadata.video_id = source_id;
-        if (Object.keys(wireMetadata).length > (caps.limits.metadataFields ?? 20) || Object.values(wireMetadata).some(v => byteLength(v) > 512)) fail('Metadata exceeds server limit.');
-        const supplied = mode === 'content' || mode === 'paired';
-        const content = supplied ? { text: str(obs.snapshot?.content, caps.limits.text) } : obs.snapshot ? { snapshot: { ...obs.snapshot, extractor: safeId(obs.snapshot.extractor), warnings: [...new Set([...obs.snapshot.warnings, ...obs.warnings])].slice(0,20) } } : {};
-        if (!supplied && obs.snapshot && new Set([...obs.snapshot.warnings,...obs.warnings]).size > 20) fail('Too many provenance warnings.');
-        item = { item_id: '1', kind: 'web_capture', capture_intent: intent, acquisition_policy: acquisition, profile_hint: ['community','content'].includes(obs.profile_hint) ? 'generic' : obs.profile_hint, user_assessment: { confidence, ...(rationale ? { rationale } : {}) }, handling_intent: handling, ...(obs.locator ? { locator: obs.locator } : {}), observed_at: obs.observed_at, metadata: wireMetadata, ...content };
-        if (!target.assessment || (confidence === 'unassessed' && !rationale))
-            delete item.user_assessment;
-    }
+    if (acquisition === 'server_if_allowed' && !retrievalAvailable(target, obs.locator)) fail('Requested retrieval mechanism unavailable for this locator. Choose explicit snapshot or bookmark instead.');
+    if (mode === 'bookmark' && !target.mechanisms?.includes('explicit_bookmark')) fail('Bookmark unavailable.');
+    if ((mode === 'content' || mode === 'paired') && !target.suppliedText) fail('Supplied text unavailable.');
+    if (hasSnapshot && obs.snapshot?.scope !== 'content_only' && !target.mechanisms?.includes('browser_snapshot')) fail('Browser snapshot unavailable.');
+    const { source_id, ...metadata } = obs.metadata;
+    const wireMetadata: Record<string,string> = { ...metadata };
+    if (source_id && obs.profile_hint === 'tweet') wireMetadata.status_id = source_id;
+    if (source_id && obs.profile_hint === 'youtube') wireMetadata.video_id = source_id;
+    if (Object.keys(wireMetadata).length > (caps.limits.metadataFields ?? 20) || Object.values(wireMetadata).some(v => byteLength(v) > 512)) fail('Metadata exceeds server limit.');
+    const supplied = mode === 'content' || mode === 'paired';
+    const content = supplied ? { text: str(obs.snapshot?.content, caps.limits.text) } : obs.snapshot ? { snapshot: { ...obs.snapshot, extractor: safeId(obs.snapshot.extractor), warnings: [...new Set([...obs.snapshot.warnings, ...obs.warnings])].slice(0,20) } } : {};
+    if (!supplied && obs.snapshot && new Set([...obs.snapshot.warnings,...obs.warnings]).size > 20) fail('Too many provenance warnings.');
+    const item: Record<string, unknown> = { item_id: '1', kind: 'web_capture', capture_intent: intent, acquisition_policy: acquisition, profile_hint: ['community','content'].includes(obs.profile_hint) ? 'generic' : obs.profile_hint, user_assessment: { confidence, ...(rationale ? { rationale } : {}) }, handling_intent: handling, ...(obs.locator ? { locator: obs.locator } : {}), observed_at: obs.observed_at, metadata: wireMetadata, ...content };
+    if (!target.assessment || (confidence === 'unassessed' && !rationale))
+        delete item.user_assessment;
+
     const result: Envelope = { schema_version: caps.version, capture_id: uuid(captureId), source_channel: 'firefox', submitted_at: iso(now), requested_destination: destination, sensitivity, context: { ...(note.trim() ? { user_note: note } : {}), tags }, items: [item] };
     if (byteLength(JSON.stringify(result)) > caps.limits.request)
         fail('Serialized request exceeds server limit.');
@@ -460,15 +439,10 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
 const STATES = ['queued','leased','registered','needs_review','needs_reconciliation','failed','dismissed','blocked_clinical'] as const;
 function bool(v: unknown): boolean { if (typeof v !== 'boolean') fail('Invalid status flag.'); return v; }
 function nullable<T>(v: unknown, parse: (v: unknown) => T): T | null { return v === null ? null : parse(v); }
-export function receipt(value: unknown, destination: string, version: 1 | 2, expectedId?: string, expectedKey?: string, expectedItem = '1'): Receipt {
-    const o = obj(value), id = uuid(version === 2 ? o.capture_id : o.id);
+export function receipt(value: unknown, destination: string, expectedId?: string, expectedKey?: string, expectedItem = '1'): Receipt {
+    const o = obj(value), id = uuid(o.capture_id);
     if (expectedId && id !== expectedId) fail('Receipt ID mismatch.');
     if (o.destination !== destination || !Array.isArray(o.items) || o.items.length !== 1) fail('Receipt does not match submission.');
-    if (version === 1) {
-        const principal = safeId(o.principal);
-        const items = o.items.map(v => { const i = obj(v); if (i.client_id !== expectedItem) fail('Unexpected receipt item.'); return { id: uuid(i.id), client_id: expectedItem, kind: enumValue(i.kind, ['url','text'] as const), state: enumValue(i.state, STATES), reason: i.reason == null ? null : safeId(i.reason), version_id: i.version_id == null ? null : uuid(i.version_id) }; });
-        return { id, destination, principal, items };
-    }
     if (o.schema !== 'CaptureStatus/v2') fail('Unsupported status schema.');
     const key = safeId(o.request_key);
     if (expectedKey && key !== expectedKey) fail('Receipt request key mismatch.');

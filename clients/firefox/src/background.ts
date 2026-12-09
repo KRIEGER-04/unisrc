@@ -1,226 +1,260 @@
-import { type Options, type Capabilities, type Receipt, type Target, type Mode, type Observation, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, MODES, obj, envelope, safeId, fail, LIMITS } from './contracts.js';
+import { type Options, type Capabilities, type Receipt, type Target, type Mode, type Observation, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, fail, LIMITS, byteLength } from './contracts.js';
 import { discover, send, status, byRequest, ApiError, checkPermissions } from './api.js';
 import { inspectTab, extract, locatorObservation } from './extraction.js';
 import { RECENT_LIMIT, outcome, redactReceipt, type ReceiptEntry } from './receipt-status.js';
-type StoredProfile = { id: string; label: string; options: Options };
-type Auth = {
-    contractRevision: 2;
-    token: string;
-    binding: string;
-    capabilities: Capabilities;
+
+type Pin = { collection: string; principalId: string };
+type Server = {
+    id: string; label: string; options: Options; installationId: string;
+    access: 'trusted' | 'token'; pins: Pin[]; lastCollection: string; locked: boolean;
 };
+type Grant = { principalId: string; token: string };
+type Connection = { opts: Options; token: string; capabilities: Capabilities; binding: string };
 type Pending = {
-    profileId?: string;
-    base: string;
-    binding: string;
-    destination: string;
-    id: string;
-    version: 1 | 2;
-    body: string;
-    contractRevision?: 2;
-    attempts: number;
-    nextAt: number;
-    blocked: boolean;
-    message: string;
+    profileId: string; base: string; binding: string; destination: string; id: string;
+    body: string; requestDigest: string; attempts: number; nextAt: number; blocked: boolean; message: string;
 };
 const session = browser.storage.session, local = browser.storage.local;
-// All mutation operations serialize even if multiple popups or options tabs are open.
+// One durable pending capture, at most 2 MiB. Tokens and transient previews
+// never enter local storage. User explicitly confirms capture and retention.
 let serial: Promise<unknown> = Promise.resolve();
-function locked<T>(f: () => Promise<T>): Promise<T> { const next = serial.then(f, f); serial = next.catch(() => { }); return next; }
-const init = session.setAccessLevel ? session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }) : Promise.resolve();
-async function get<T>(s: StorageArea, k: string): Promise<T | undefined> { return (await s.get(k))[k] as T | undefined; }
-async function profiles(): Promise<StoredProfile[]> {
-    return await get<StoredProfile[]>(local,'profiles') ?? [];
+function locked<T>(f: () => Promise<T>): Promise<T> { const next=serial.then(f,f); serial=next.catch(()=>{}); return next; }
+const init=session.setAccessLevel ? session.setAccessLevel({accessLevel:'TRUSTED_CONTEXTS'}) : Promise.resolve();
+async function get<T>(area: StorageArea,key: string): Promise<T|undefined> { return (await area.get(key))[key] as T|undefined; }
+async function servers(): Promise<Server[]> { return await get<Server[]>(local,'servers')??[]; }
+async function activeId(): Promise<string|undefined> { return get<string>(local,'activeServer'); }
+async function active(): Promise<Server|undefined> { const id=await activeId(); return (await servers()).find(s=>s.id===id); }
+async function pending(): Promise<Pending|undefined> { return get<Pending>(local,'pending'); }
+async function putServer(server: Server) {
+    const all=await servers();
+    await local.set({servers:all.some(s=>s.id===server.id)?all.map(s=>s.id===server.id?server:s):[...all,server]});
 }
-async function activeProfile(): Promise<string> {
-    return await get<string>(local,'activeProfile') ?? 'default';
+const tokenKey=(id:string)=>'tokens:'+id, liveKey=(id:string)=>'live:'+id;
+const historyKey=(id:string,collection:string)=>'recent:'+id+':'+collection;
+async function connections(server:Server): Promise<Connection[]> {
+    return server.locked?[]:await get<Connection[]>(session,liveKey(server.id))??[];
 }
-function slot(id: string, key: string): string { return id === 'default' ? key : key + ':' + id; }
-async function activeSlot(key: string): Promise<string> { return slot(await activeProfile(),key); }
-async function options() {
-    const id = await activeProfile();
-    const selected = (await profiles()).find(p=>p.id===id);
-    const v = selected?.options ?? (id==='default' ? await get<Options>(local,'options') : undefined);
-    return v ? validateOptions(v) : undefined;
+async function clearConnection(id: string) {
+    const server=(await servers()).find(s=>s.id===id);
+    if(server) await putServer({...server,locked:true});
+    const keys=Object.keys(await session.get(null)).filter(k=>k===tokenKey(id)||k===liveKey(id)||k.startsWith('recent:'+id+':'));
+    if(keys.length) await session.remove(keys);
 }
-async function auth() {
-    const a = await get<Auth>(session, await activeSlot('auth'));
-    return a?.contractRevision === 2 ? a : undefined;
-}
-async function clearConnection(id?: string) {
-    const key = id ?? await activeProfile();
-    await session.remove(['auth','last','recent'].map(k=>slot(key,k)));
-}
-async function storeOptions(opts: Options) {
-    const id = await activeProfile();
-    const all = await profiles();
-    const selected = all.find(p=>p.id===id);
-    if(selected) await local.set({profiles:all.map(p=>p.id===id?{...p,options:opts}:p)});
-    else await local.set({options:opts});
-}
-function profileName(value: unknown): string {
+function profileName(value:unknown):string {
     if(typeof value!=='string'||!/^[A-Za-z0-9][A-Za-z0-9 _-]{0,47}$/.test(value)||value!==value.trim())
-        fail('Enter a destination name (1–48 letters, digits, spaces, underscores or hyphens).');
+        fail('Enter a server name (1–48 letters, digits, spaces, underscores or hyphens).');
     return value;
 }
-async function switchProfile(id: string) {
-    const p=await get<Pending>(session,'pending');
-    if(p && (p.profileId??'default')!==id)
-        fail('Resolve the pending capture before switching destinations.');
-    if(!(await profiles()).some(x=>x.id===id)) fail('Unknown destination profile.');
-    await local.set({activeProfile:id});
-    return state();
+async function sha(value:string) {
+    const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value));
+    return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
 }
-async function sha(s: string) { const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)); return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join(''); }
-async function requireConnection() { const opts = await options(), a = await auth(); if (!opts || !a)
-    fail('Connect to the server in Settings.'); await checkPermissions(opts.base); return { opts, a }; }
-function publicPending(p: Pending) { return { destination: p.destination, base:p.base, id: p.id, attempts: p.attempts, nextAt: p.nextAt, blocked: p.blocked, message: p.message }; }
-function publicReceipt(entry: ReceiptEntry) {
-    const r = entry.receipt;
-    return { id: r.id, destination: r.destination, checkedAt: entry.checkedAt, stale: entry.stale === true || !entry.checkedAt,
-        outcome: outcome(r.items[0]!, entry.version, entry.requestedRetrieval),
-        items: r.items.map(i => ({ id: i.id, client_id: i.client_id, state: i.state, kind: i.kind, reason: i.reason, version_id: i.version_id, handling_intent: i.handling_intent, confidence: i.user_assessment?.confidence, coverage: i.coverage, retrieval_state: i.retrieval_state, delivery_state: i.delivery_state, reference_state: i.reference_state, disposition: i.disposition, retention: i.retention, accepted_scope: i.accepted_scope, native_commit_verified: i.native_commit_verified, retryable: i.retryable, payload_available: i.payload_available })) };
+async function connection(server:Server,grant:Grant,caps:Capabilities,collection:string):Promise<Connection> {
+    const opts:Options={...server.options,installationId:server.installationId,principalId:grant.principalId,
+        authentication:server.access==='trusted'?'trusted':'required',destination:collection};
+    const binding=await sha([server.id,opts.base,opts.installationId,opts.principalId,collection,server.access].join('\n'));
+    return {opts,token:grant.token,capabilities:caps,binding};
 }
-async function recentFor(opts: Options, a: Auth): Promise<ReceiptEntry[]> {
-    const existing = await get<ReceiptEntry[]>(session, await activeSlot('recent'));
-    const legacy = existing === undefined ? await get<ReceiptEntry>(session, await activeSlot('last')) : undefined;
-    return (existing ?? (legacy ? [legacy] : [])).filter(e => e.base === opts.base && e.binding === a.binding && (e.version === 1 || e.receipt.request_key === e.clientKey) && a.capabilities.destinations.some(d => d.id === e.receipt.destination)).slice(0, RECENT_LIMIT);
-}
-async function saveRecent(entries: ReceiptEntry[]) {
-    await session.set({ [await activeSlot('recent')]: entries.slice(0, RECENT_LIMIT).map(e => ({ ...e, receipt: redactReceipt(e.receipt) })) });
-    await session.remove(await activeSlot('last'));
-}
-async function state() {
-    const opts = await options(), a = await auth(), p = await get<Pending>(session, 'pending');
-    const recent = opts && a ? (await recentFor(opts, a)).map(publicReceipt) : [];
-    const all=await profiles(), selected=await activeProfile();
-    return { options: opts, connected: !!(opts && a), capabilities: a?.capabilities, pending: p ? publicPending(p) : undefined, last: recent[0], recent,
-        profiles: all.map(({id,label,options})=>({id,label,base:options.base,destination:options.destination})), activeProfile:selected,
-        viewBinding:a?.binding,
-        dashboard: opts ? dashboardUrl(opts.base, opts.dashboardPath) : undefined };
-}
-async function connect(raw: unknown, rawToken: unknown, rawName?: unknown, replaceExisting=false) {
-    const opts=validateOptions(raw), token=rawToken==='' ? '' : validateToken(rawToken);
-    // A named profile is a single pinned installation/collection/principal.
-    // Preserve old unnamed fixture routes without treating them as modern pins.
-    const label=rawName===undefined?'Default':profileName(rawName);
-    const all=await profiles();
-    const existing=rawName===undefined?all.find(p=>p.id==='default'):all.find(p=>p.label===label);
-    const id=existing?.id ?? (rawName===undefined?'default':crypto.randomUUID());
-    const pending=await get<Pending>(session,'pending');
-    if(pending && (pending.profileId??'default')!==id)
-        fail('Pending capture belongs to another server/credential. Resolve it first.');
-    if(pending && pending.base!==opts.base)
-        fail('Pending capture belongs to another server/credential.');
-    if(replaceExisting && pending) fail('Resolve the pending capture before replacing a destination.');
-    // Never trust identity supplied by a UI; discover the actual endpoint.
-    delete opts.installationId; delete opts.principalId; delete opts.authentication;
-    if(pending && !existing?.options.installationId && pending.binding!==await sha(opts.base+'\n'+token))
-        fail('Pending capture belongs to another server/credential. Reconnect with the original credential.');
-    const caps=await discover(opts,token);
-    if(!caps.destinations.length) fail('Credential has no reference destinations.');
-    if(!token && (caps.authentication!=='trusted'||!caps.installationId||!caps.principalId))
-        fail('Server does not explicitly support credential-free capture.');
-    if(rawName!==undefined && (!caps.installationId||!caps.principalId||caps.version!==2))
-        fail('Named profiles require a current Docsrc server with stable identity.');
-    if(!opts.destination && caps.destinations.length===1) opts.destination=caps.destinations[0]!.id;
-    if(!caps.destinations.some(d=>d.id===opts.destination))
-        fail('Select an authorized collection: '+caps.destinations.map(d=>d.id).join(', '));
-    if(caps.installationId) {
-        opts.installationId=caps.installationId; opts.principalId=caps.principalId;
-        opts.authentication=token?'required':'trusted';
+function verifyGrant(server:Server,grant:Grant,caps:Capabilities) {
+    if(caps.installationId!==server.installationId||caps.principalId!==grant.principalId)
+        fail('Server installation or capture principal changed. Explicitly replace the server after reconciliation.');
+    if(server.access==='trusted') {
+        if(grant.token||caps.authentication!=='trusted'||caps.principalId!=='trusted-capture')
+            fail('Server no longer grants credential-free capture.');
+    } else if(!grant.token||caps.destinations.length!==1) {
+        fail('Token must grant exactly one collection.');
     }
-    const previous=existing?.options;
-    if(rawName!==undefined && previous && !replaceExisting &&
-        (previous.base!==opts.base||previous.destination!==opts.destination||
-         previous.installationId!==opts.installationId||previous.principalId!==opts.principalId||
-         previous.authentication!==opts.authentication))
-        fail('Destination changed. Reconcile old captures, then explicitly replace this profile.');
-    const binding=await sha(opts.installationId
-        ? [opts.base,opts.installationId,opts.principalId,opts.destination,opts.authentication].join('\n')
-        : opts.base+'\n'+token);
-    if(pending && (pending.binding!==binding||pending.destination!==opts.destination))
-        fail('Pending capture belongs to another server/credential. Explicitly discard it or reconnect with the original credential.');
-    const prev=await get<Auth>(session,slot(id,'auth'));
-    if(!prev||prev.binding!==binding) await session.remove([slot(id,'last'),slot(id,'recent')]);
-    if(caps.version===2&&!opts.dashboardPath&&caps.dashboardPath) opts.dashboardPath=caps.dashboardPath;
-    if(!existing&&all.length>=32) fail('Destination profile limit reached (32).');
-    const updated={id,label,options:opts};
-    await local.set({profiles:[...all.filter(p=>p.id!==id),updated],activeProfile:id});
-    await session.set({[slot(id,'auth')]:{contractRevision:2,token,binding,
-        capabilities:opts.installationId?{...caps,destinations:caps.destinations.filter(d=>d.id===opts.destination)}:caps}});
-    if(previous && permissionPattern(previous.base)!==permissionPattern(opts.base) &&
-       !all.some(p=>p.id!==id&&permissionPattern(p.options.base)===permissionPattern(previous.base)))
-        await browser.permissions.remove({origins:[permissionPattern(previous.base)]}).catch(()=>false);
+}
+async function refreshServer(server:Server):Promise<string|undefined> {
+    if(server.locked) return 'Server locked. Reconnect in Settings.';
+    const grants=server.access==='trusted'?[{principalId:'trusted-capture',token:''}]:
+        await get<Grant[]>(session,tokenKey(server.id))??[];
+    const results=await Promise.allSettled(grants.map(async grant=>{
+        const caps=await discover({...server.options,installationId:server.installationId,
+            principalId:grant.principalId,destination:''},grant.token);
+        verifyGrant(server,grant,caps);
+        const allowed=caps.destinations.filter(d=>server.access==='trusted'||
+            server.pins.some(p=>p.collection===d.id&&p.principalId===grant.principalId));
+        if(!allowed.length) fail('No configured authorized collections.');
+        return Promise.all(allowed.map(d=>connection(server,grant,caps,d.id)));
+    }));
+    const live=results.flatMap(x=>x.status==='fulfilled'?x.value:[]);
+    // No cross-principal collection collision. Never use a fallback grant.
+    if(new Set(live.map(x=>x.opts.destination)).size!==live.length)
+        fail('Conflicting collection grants.');
+    live.sort((a,b)=>a.opts.destination.localeCompare(b.opts.destination));
+    await session.set({[liveKey(server.id)]:live});
+    // Implicit singleton is only for first selection. If a previously chosen
+    // collection becomes unavailable, require an explicit new choice.
+    if(!server.lastCollection&&live.length===1)
+        await putServer({...server,lastCollection:live[0]!.opts.destination});
+    if(!live.length) {
+        const failure=results.find(x=>x.status==='rejected');
+        return failure?.status==='rejected'&&failure.reason instanceof Error?failure.reason.message:
+            'Reconnect this server with its capture token in Settings.';
+    }
+    return undefined;
+}
+async function reconnectActive() {
+    const server=await active();
+    const error=server?await refreshServer(server):undefined;
+    return state(error);
+}
+async function requireConnection() {
+    const server=await active();
+    if(!server) fail('Connect to a server in Settings.');
+    const a=(await connections(server)).find(c=>c.opts.destination===server.lastCollection);
+    if(!a) fail('Choose an authorized collection or reconnect this server in Settings.');
+    await checkPermissions(a.opts.base);
+    return {server,opts:a.opts,a};
+}
+function publicPending(p:Pending) {return {destination:p.destination,base:p.base,id:p.id,attempts:p.attempts,nextAt:p.nextAt,blocked:p.blocked,message:p.message};}
+function publicReceipt(entry:ReceiptEntry) {
+    const r=entry.receipt;
+    return {id:r.id,destination:r.destination,checkedAt:entry.checkedAt,stale:entry.stale===true||!entry.checkedAt,
+        outcome:outcome(r.items[0]!,entry.requestedRetrieval),
+        items:r.items.map(i=>({id:i.id,client_id:i.client_id,state:i.state,reason:i.reason,version_id:i.version_id,
+            handling_intent:i.handling_intent,confidence:i.user_assessment?.confidence,coverage:i.coverage,
+            retrieval_state:i.retrieval_state,delivery_state:i.delivery_state,reference_state:i.reference_state,
+            disposition:i.disposition,retention:i.retention,accepted_scope:i.accepted_scope,native_commit_verified:i.native_commit_verified,
+            retryable:i.retryable,payload_available:i.payload_available}))};
+}
+async function recentFor(server:Server,a:Connection):Promise<ReceiptEntry[]> {
+    return (await get<ReceiptEntry[]>(session,historyKey(server.id,a.opts.destination))??[])
+        .filter(e=>e.base===a.opts.base&&e.binding===a.binding&&e.receipt.request_key===e.clientKey&&e.receipt.destination===a.opts.destination)
+        .slice(0,RECENT_LIMIT);
+}
+async function saveRecent(server:Server,a:Connection,entries:ReceiptEntry[]) {
+    await session.set({[historyKey(server.id,a.opts.destination)]:entries.slice(0,RECENT_LIMIT).map(e=>({...e,receipt:redactReceipt(e.receipt)}))});
+}
+async function state(connectionError?:string) {
+    const all=await servers(),server=await active(),p=await pending();
+    const live=server?await connections(server):[];
+    const selected=live.find(c=>c.opts.destination===server?.lastCollection);
+    const recent=server&&selected?(await recentFor(server,selected)).map(publicReceipt):[];
+    const opts=server?{...server.options,installationId:server.installationId,destination:selected?.opts.destination??'',
+        principalId:selected?.opts.principalId,authentication:server.access==='trusted'?'trusted' as const:'required' as const}:undefined;
+    const cap=selected?.capabilities??live[0]?.capabilities;
+    const capabilities=cap?{...cap,destinations:live.flatMap(c=>c.capabilities.destinations.filter(d=>d.id===c.opts.destination))}:undefined;
+    const dashboard=opts&&dashboardUrl(opts.base,opts.dashboardPath);
+    return {options:opts,connected:live.length>0,connectionError,capabilities,pending:p?publicPending(p):undefined,last:recent[0],recent,
+        profiles:all.map(s=>({id:s.id,label:s.label,base:s.options.base,destination:s.lastCollection})),
+        activeProfile:server?.id,viewBinding:selected?.binding,
+        dashboard:dashboard&&opts?.destination?dashboard+'#collection='+encodeURIComponent(opts.destination):dashboard};
+}
+async function connect(raw:unknown,rawToken:unknown,rawName:unknown,replaceExisting=false) {
+    const opts=validateOptions(raw),label=profileName(rawName),token=rawToken===''?'':validateToken(rawToken);
+    const all=await servers(),existing=all.find(s=>s.label===label);
+    const id=existing?.id??crypto.randomUUID(),p=await pending();
+    if(p&&(p.profileId!==id||replaceExisting||p.base!==opts.base)) fail('Resolve the pending capture before changing servers.');
+    if(all.some(s=>s.id!==id&&s.options.base===opts.base)) fail('This server is already configured. Select its existing entry.');
+    if(!existing&&all.length>=32) fail('Server profile limit reached (32).');
+    delete opts.installationId;delete opts.principalId;delete opts.authentication;
+    opts.destination='';
+    const caps=await discover(opts,token),access=token?'token':'trusted';
+    if(!caps.destinations.length) fail('Server grants no collections.');
+    const grant={principalId:caps.principalId,token};
+    const server:Server={id,label,options:{...opts,dashboardPath:opts.dashboardPath||caps.dashboardPath||'/'},
+        installationId:caps.installationId,access,pins:[],lastCollection:'',locked:false};
+    verifyGrant(server,grant,caps);
+    if(existing&&!replaceExisting) {
+        if(existing.options.base!==opts.base||existing.installationId!==caps.installationId||existing.access!==access)
+            fail('Server identity or access mode changed. Reconcile old captures, then explicitly replace the server.');
+        server.pins=existing.pins;
+        server.lastCollection=existing.lastCollection;
+    }
+    if(access==='token') {
+        const collection=caps.destinations[0]!.id;
+        const prior=server.pins.find(x=>x.collection===collection);
+        if(prior&&prior.principalId!==grant.principalId)
+            fail('Collection principal changed. Explicitly replace the server after reconciliation.');
+        if(!prior&&server.pins.length>=32) fail('Capture credential limit reached (32 per server).');
+        server.pins=[...server.pins.filter(x=>x.collection!==collection),{collection,principalId:grant.principalId}];
+    }
+    if(p) {
+        if(!caps.destinations.some(d=>d.id===p.destination)) fail('Reconnect with the original pending collection credential.');
+        const original=await connection(server,grant,caps,p.destination);
+        if(original.binding!==p.binding) fail('Reconnect with the original pending collection credential.');
+        server.lastCollection=p.destination;
+    }
+    const grants=replaceExisting?[]:await get<Grant[]>(session,tokenKey(id))??[];
+    if(replaceExisting) await clearConnection(id);
+    await putServer(server);
+    await local.set({activeServer:id});
+    await session.set({[tokenKey(id)]:access==='token'?[...grants.filter(g=>g.principalId!==grant.principalId),grant]:[]});
+    const error=await refreshServer(server);
+    if(existing&&permissionPattern(existing.options.base)!==permissionPattern(opts.base)&&
+       !all.some(s=>s.id!==id&&permissionPattern(s.options.base)===permissionPattern(existing.options.base)))
+        await browser.permissions.remove({origins:[permissionPattern(existing.options.base)]}).catch(()=>false);
+    return state(error);
+}
+async function switchServer(id:string) {
+    const p=await pending();
+    if(p&&p.profileId!==id) fail('Resolve the pending capture before switching servers.');
+    const server=(await servers()).find(s=>s.id===id);
+    if(!server) fail('Unknown server.');
+    await local.set({activeServer:id});
+    return state(await refreshServer(server));
+}
+async function selectCollection(id:unknown,collection:unknown) {
+    const server=await active(),dest=safeId(collection),p=await pending();
+    if(!server||server.id!==id) fail('Server selection changed. Reopen the popup.');
+    if(p&&p.destination!==dest) fail('Resolve the pending capture before switching collections.');
+    if(!(await connections(server)).some(c=>c.opts.destination===dest)) fail('Collection is not authorized on this server.');
+    await putServer({...server,lastCollection:dest});
     return state();
 }
-async function attempt(p: Pending) {
-    const { opts, a } = await requireConnection();
-    if ((p.profileId??'default')!==await activeProfile() || p.base !== opts.base || p.binding !== a.binding)
-        fail('Credential/server changed; original capture cannot be replayed.');
-    if (p.blocked || p.attempts >= 5)
-        fail('Retry blocked; reconcile or explicitly discard the pending capture.');
-    if (Date.now() < p.nextAt)
-        fail('Retry-After/backoff has not elapsed.');
-    if (!a.capabilities.destinations.some(d => d.id === p.destination) || a.capabilities.version !== p.version)
-        fail('Original capture destination/protocol is no longer available.');
+async function attempt(p:Pending) {
+    const {server,opts,a}=await requireConnection();
+    if(p.profileId!==server.id||p.base!==opts.base||p.destination!==opts.destination||p.binding!==a.binding||
+       p.requestDigest!==await sha(p.body)||byteLength(p.body)>LIMITS.request)
+        fail('Pending capture binding or bytes changed. Do not replay.');
+    if(p.blocked||p.attempts>=5) fail('Retry blocked; reconcile or explicitly discard the pending capture.');
+    if(Date.now()<p.nextAt) fail('Retry-After/backoff has not elapsed.');
     p.attempts++;
-    p.message = 'Sending; no durable receipt yet.';
-    await session.set({ pending: p });
+    p.message='Sending; no durable receipt yet.';
+    await local.set({pending:p});
     try {
-        // For an uncertain POST, reconcile the original request key before identical replay.
-        let r = p.version === 2 && (p.attempts > 1 || p.contractRevision !== 2) ? await byRequest(opts, a.token, p.id, p.destination) : undefined;
-        if (!r && p.version === 2 && p.contractRevision !== 2) {
-            p.blocked = true;
-            throw new ApiError('Old v2 request not found; incompatible frozen payload cannot be replayed. Reconcile or discard explicitly.', 409);
-        }
-        if (!r) r = await send(opts, a.token, p.body, p.version, p.destination);
-        const request = JSON.parse(p.body) as {
-            submitted_at: string;
-            items: Record<string, unknown>[];
-        };
-        const submitted = request.items[0]!, item = r.items[0]!;
-        if (p.version === 1 && item.kind !== submitted.kind) fail('Receipt kind does not match submission.');
-        if (p.version === 2 && (r.request_key !== p.id || item.handling_intent !== submitted.handling_intent)) fail('Receipt binding mismatch.');
-        // Current disposition and confidence can change after authorized review. No rationale echo is expected.
-        const last: ReceiptEntry = { base: p.base, binding: p.binding, version: p.version, clientKey: p.id, submittedAt: request.submitted_at, requestDigest: await sha(p.body), receipt: r, checkedAt: Date.now(), requestedRetrieval: submitted.acquisition_policy === 'server_if_allowed' };
-        const history = await recentFor(opts, a);
-        await saveRecent([last, ...history.filter(e => e.receipt.id !== r.id && (p.version === 2 || e.receipt.principal === r.principal))]);
-        await session.remove('pending');
+        // Reconcile the original request before replay after a crash/lost reply.
+        let r=p.attempts>1?await byRequest(opts,a.token,p.id,p.destination):undefined;
+        if(!r) r=await send(opts,a.token,p.body,p.destination);
+        const request=JSON.parse(p.body) as {submitted_at:string;items:Record<string,unknown>[]};
+        const submitted=request.items[0]!,item=r.items[0]!;
+        if(r.request_key!==p.id||item.handling_intent!==submitted.handling_intent) fail('Receipt binding mismatch.');
+        const last:ReceiptEntry={base:p.base,binding:p.binding,clientKey:p.id,submittedAt:request.submitted_at,
+            requestDigest:p.requestDigest,receipt:r,checkedAt:Date.now(),requestedRetrieval:submitted.acquisition_policy==='server_if_allowed'};
+        const history=await recentFor(server,a);
+        await saveRecent(server,a,[last,...history.filter(e=>e.receipt.id!==r.id)]);
+        await local.remove('pending');
         return state();
-    }
-    catch (error) {
-        const e = error instanceof ApiError ? error : new ApiError('Receipt validation failed; outcome unknown. Reconcile before discarding.');
-        if (e.status === 401 || e.status === 403 || e.status === 422)
-            await clearConnection();
-        p.blocked = ![0, 401, 403, 429, 500, 502, 503, 504].includes(e.status) || p.attempts >= 5;
-        p.nextAt = Date.now() + Math.max(e.retryAfter, Math.min(60000, 1000 * 2 ** p.attempts) + Math.floor(Math.random() * 1000));
-        p.message = e.message + (p.blocked ? ' Automatic replay blocked.' : ' Retry sends identical bytes.');
-        await session.set({ pending: p });
+    } catch(error) {
+        const e=error instanceof ApiError?error:new ApiError('Receipt validation failed; outcome unknown. Reconcile before discarding.');
+        if([401,403,422].includes(e.status)) await clearConnection(server.id);
+        p.blocked=![0,401,403,429,500,502,503,504].includes(e.status)||p.attempts>=5;
+        p.nextAt=Date.now()+Math.max(e.retryAfter,Math.min(60000,1000*2**p.attempts)+Math.floor(Math.random()*1000));
+        p.message=e.message+(p.blocked?' Replay blocked.':' Retry sends identical bytes.');
+        await local.set({pending:p});
         return state();
     }
 }
-async function submit(input: unknown) {
-    const { opts, a } = await requireConnection();
-    if (await get<Pending>(session, 'pending'))
-        fail('An immutable pending submission exists. Retry or explicitly discard it first.');
-    const draft = obj(input);
-    const key = uuid(draft.clientKey);
-    const previous = (await recentFor(opts, a)).find(entry => entry.clientKey === key);
-    const payload = envelope(draft, a.capabilities, key, previous?.submittedAt ?? new Date().toISOString());
-    const body = JSON.stringify(payload);
-    if (previous) {
-        if (previous.requestDigest !== await sha(body))
-            fail('Request key conflict. Start a new capture to submit a different reason or input.');
+async function submit(input:unknown,profileId:unknown,binding:unknown) {
+    const {server,opts,a}=await requireConnection();
+    if(profileId!==server.id||binding!==a.binding) fail('Destination changed. Reopen the capture before submitting.');
+    if(await pending()) fail('An immutable pending submission exists. Retry or explicitly discard it first.');
+    const draft=obj(input);
+    if(draft.destination!==opts.destination) fail('Collection selection changed. Reopen capture.');
+    const key=uuid(draft.clientKey),previous=(await recentFor(server,a)).find(e=>e.clientKey===key);
+    const body=JSON.stringify(envelope(draft,a.capabilities,key,previous?.submittedAt??new Date().toISOString()));
+    const requestDigest=await sha(body);
+    if(previous) {
+        if(previous.requestDigest!==requestDigest) fail('Request key conflict. Start a new capture to submit a different input.');
         return state();
     }
-    const pending: Pending = {
-        profileId:await activeProfile(), base: opts.base, binding: a.binding, destination: payload.requested_destination,
-        id: payload.capture_id, version: payload.schema_version, body, contractRevision: 2,
-        attempts: 0, nextAt: 0, blocked: false, message: 'Ready to send.'
-    };
-    await session.set({ pending });
-    return attempt(pending);
+    const p:Pending={profileId:server.id,base:opts.base,binding:a.binding,destination:opts.destination,
+        id:key,body,requestDigest,attempts:0,nextAt:0,blocked:false,message:'Ready to send.'};
+    // Persist exact bytes before any POST. A failed disk write sends nothing.
+    await local.set({pending:p});
+    return attempt(p);
 }
 async function targetForPopup() { const tabs = await browser.tabs.query({ active: true, currentWindow: true }); return tabs[0] ? inspectTab(tabs[0], 'auto') : { mode: 'auto', error: 'No active page.' }; }
 async function contextAction(info: MenuInfo, tab?: Tab) {
@@ -258,129 +292,92 @@ async function contextAction(info: MenuInfo, tab?: Tab) {
     await session.set({ context: { id, target: t, expires: Date.now() + 10 * 60 * 1000 } });
     await browser.tabs.create({ url: browser.runtime.getURL('popup.html') + '#' + id });
 }
-async function dispatch(message: unknown, sender: Sender) {
+
+async function dispatch(message:unknown,sender:Sender) {
     await init;
-    const m = obj(message);
-    switch (m.type) {
-        case 'state': return state();
-        case 'connect': return connect(m.options, m.token, m.profile, m.replace === true);
-        case 'switchProfile': return switchProfile(String(m.id));
+    const m=obj(message);
+    switch(m.type) {
+        case 'state': return reconnectActive();
+        case 'connect': return connect(m.options,m.token,m.profile,m.replace===true);
+        case 'switchProfile': return switchServer(String(m.id));
+        case 'remember': return selectCollection(m.profileId,m.destination);
         case 'removeProfile': {
-            const id=String(m.id), all=await profiles(), selected=all.find(p=>p.id===id);
-            if(!selected) fail('Unknown destination profile.');
-            const pending=await get<Pending>(session,'pending');
-            if(pending && (pending.profileId??'default')===id)
-                fail('Resolve pending capture before removing its profile.');
-            const remaining=all.filter(p=>p.id!==id);
+            const id=String(m.id),all=await servers(),selected=all.find(s=>s.id===id),p=await pending();
+            if(!selected) fail('Unknown server.');
+            if(p?.profileId===id) fail('Resolve pending capture before removing its server.');
             await clearConnection(id);
-            if(await activeProfile()===id)
-                await local.set({activeProfile:remaining[0]?.id??'default'});
-            await local.set({profiles:remaining});
-            if(id==='default') await local.remove('options');
-            if(!remaining.some(p=>permissionPattern(p.options.base)===permissionPattern(selected.options.base)))
+            const remaining=all.filter(s=>s.id!==id);
+            await local.set({servers:remaining});
+            if(await activeId()===id) {
+                if(remaining.length) await local.set({activeServer:remaining[0]!.id});
+                else await local.remove('activeServer');
+            }
+            if(!remaining.some(s=>permissionPattern(s.options.base)===permissionPattern(selected.options.base)))
                 await browser.permissions.remove({origins:[permissionPattern(selected.options.base)]}).catch(()=>false);
-            return state();
+            return reconnectActive();
         }
         case 'disconnect': {
-            const all = await profiles(), o = await options();
-            if (await get<Pending>(session, 'pending') && m.discard !== true)
-                fail('Explicitly discard pending data before disconnecting.');
+            const all=await servers();
+            if(await pending()&&m.discard!==true) fail('Explicitly discard pending data before disconnecting.');
+            await local.remove('pending');
             await session.clear();
-            for(const base of new Set([...all.map(p=>p.options.base),...(o?[o.base]:[])]))
-                await browser.permissions.remove({ origins: [permissionPattern(base)] }).catch(() => false);
-            if (m.clear === true)
-                await local.clear();
+            for(const base of new Set(all.map(s=>s.options.base)))
+                await browser.permissions.remove({origins:[permissionPattern(base)]}).catch(()=>false);
+            if(m.clear===true) await local.clear();
+            else await local.set({servers:all.map(s=>({...s,locked:true}))});
             return state();
         }
         case 'logout': {
-            await clearConnection();
+            const server=await active();
+            if(server) await clearConnection(server.id);
             return state();
         }
         case 'target': {
-            if (m.context) {
-                const id = uuid(m.context);
-                const c = await get<{
-                    id: string;
-                    target: Target;
-                    expires: number;
-                }>(session, 'context');
-                if (!c || c.id !== id || Date.now() > c.expires)
-                    fail('Context capture expired. Reinvoke the context menu.');
+            if(m.context) {
+                const id=uuid(m.context);
+                const c=await get<{id:string;target:Target;expires:number}>(session,'context');
+                if(!c||c.id!==id||Date.now()>c.expires) fail('Context capture expired. Reinvoke the context menu.');
                 await session.remove('context');
                 return c.target;
             }
             return targetForPopup();
         }
         case 'extract': {
-            const { a } = await requireConnection();
-            const target = obj(m.target);
-            if (typeof target.tabId !== 'number' || !Number.isInteger(target.tabId) || typeof target.url !== 'string')
-                fail('Invalid tab target.');
-            const mode = m.mode;
-            if (mode !== 'auto' && mode !== 'page' && mode !== 'selection')
-                fail('Invalid extraction mode.');
-            const s = m.sensitivity;
-            if (s !== 'public' && s !== 'restricted' && s !== 'unknown')
-                fail('Invalid sensitivity.');
-            return extract(target as unknown as Target, mode, s, a.capabilities.limits);
+            const {a}=await requireConnection(),target=obj(m.target),mode=m.mode,s=m.sensitivity;
+            if(typeof target.tabId!=='number'||!Number.isInteger(target.tabId)||typeof target.url!=='string') fail('Invalid tab target.');
+            if(mode!=='auto'&&mode!=='page'&&mode!=='selection') fail('Invalid extraction mode.');
+            if(s!=='public'&&s!=='restricted'&&s!=='unknown') fail('Invalid sensitivity.');
+            return extract(target as unknown as Target,mode,s,a.capabilities.limits);
         }
-        case 'submit': {
-            const id=await activeProfile(), a=await auth();
-            // Multiple popup/options tabs may coexist. A stale view cannot
-            // submit to a different profile even when collection names match.
-            if(id!=='default' && (m.profileId!==id || !a || m.viewBinding!==a.binding))
-                fail('Destination changed. Reopen the capture before submitting.');
-            return submit(m.draft);
-        }
+        case 'submit': return submit(m.draft,m.profileId,m.viewBinding);
         case 'retry': {
-            const p = await get<Pending>(session, 'pending');
-            if (!p)
-                fail('No pending submission.');
+            const p=await pending();
+            if(!p) fail('No pending submission.');
             return attempt(p);
         }
         case 'discard': {
-            if (m.confirmed !== true)
-                fail('Explicit confirmation required.');
-            await session.remove('pending');
+            if(m.confirmed!==true) fail('Explicit confirmation required.');
+            await local.remove('pending');
             return state();
         }
         case 'refresh': {
-            const opts = await options(), a = await auth();
-            if (!opts || !a) return state();
-            const history = await recentFor(opts, a);
-            // At most five GETs, only in response to a trusted popup request. Never replay a capture.
-            // Parallel bounded requests keep a single offline timeout from multiplying by five.
-            const refreshed = await Promise.allSettled(history.map(async e => {
-                const r = await status(opts, a.token, e.receipt.id, e.receipt.destination, e.version, e.version === 2 ? e.clientKey : undefined);
-                if (e.version === 1 && r.principal !== e.receipt.principal) throw new ApiError('Receipt principal mismatch.', 401);
-                const old = e.receipt.items[0]!, item = r.items[0]!;
-                if (old.id !== item.id || old.client_id !== item.client_id || (e.version === 1 && old.kind !== item.kind) || old.handling_intent !== item.handling_intent)
+            const server=await active();
+            if(!server) return state();
+            const a=(await connections(server)).find(c=>c.opts.destination===server.lastCollection);
+            if(!a||m.profileId!==server.id||m.viewBinding!==a.binding) return state();
+            const history=await recentFor(server,a);
+            const refreshed=await Promise.allSettled(history.map(async e=>{
+                const r=await status(a.opts,a.token,e.receipt.id,e.receipt.destination,e.clientKey);
+                const old=e.receipt.items[0]!,item=r.items[0]!;
+                if(old.id!==item.id||old.client_id!==item.client_id||old.handling_intent!==item.handling_intent)
                     fail('Receipt item binding mismatch.');
-                return { ...e, receipt: r, checkedAt: Date.now(), stale: false };
+                return {...e,receipt:r,checkedAt:Date.now(),stale:false};
             }));
-            if (refreshed.some(r => r.status === 'rejected' && r.reason instanceof ApiError && r.reason.status === 401)) {
-                await clearConnection();
+            if(refreshed.some(r=>r.status==='rejected'&&r.reason instanceof ApiError&&r.reason.status===401)) {
+                await clearConnection(server.id);
                 return state();
             }
-            await saveRecent(refreshed.map((r, i) => r.status === 'fulfilled' ? r.value : { ...history[i]!, stale: true }));
-            return state();
-        }
-        case 'saveDefaults': {
-            const { opts, a } = await requireConnection();
-            const dest = safeId(m.destination);
-            if (!a.capabilities.destinations.some(x => x.id === dest) || typeof m.publicDefault !== 'boolean')
-                fail('Invalid defaults.');
-            if(opts.installationId&&dest!==opts.destination) fail('Create a separate profile for another collection.');
-            await storeOptions({...opts,destination:dest,publicDefault:m.publicDefault});
-            return state();
-        }
-        case 'remember': {
-            const { opts, a } = await requireConnection();
-            const dest = safeId(m.destination);
-            if (!a.capabilities.destinations.some(x => x.id === dest))
-                fail('Unauthorized destination.');
-            if(opts.installationId&&dest!==opts.destination) fail('Create a separate profile for another collection.');
-            await storeOptions({...opts,destination:dest});
+            await saveRecent(server,a,refreshed.map((r,i)=>r.status==='fulfilled'?r.value:{...history[i]!,stale:true}));
             return state();
         }
         default: fail('Unsupported extension message.');
@@ -396,9 +393,9 @@ catch (e) {
 } }); });
 browser.runtime.onInstalled.addListener(() => { void browser.menus.removeAll().then(() => { browser.menus.create({ id: 'capture-page', title: 'Capture page', contexts: ['page'] }); browser.menus.create({ id: 'capture-selection', title: 'Capture selected text', contexts: ['selection'] }); browser.menus.create({ id: 'capture-link', title: 'Capture this link', contexts: ['link'] }); }); });
 browser.menus.onClicked.addListener((i, t) => { void locked(async () => { await init; await contextAction(i, t); }).catch(() => { }); });
-browser.permissions.onRemoved.addListener(() => { void locked(async () => {
-    for(const p of await profiles()) {
-        try { await checkPermissions(p.options.base); }
-        catch { await clearConnection(p.id); }
+browser.permissions.onRemoved.addListener(()=>{void locked(async()=>{
+    for(const server of await servers()) {
+        try {await checkPermissions(server.options.base);}
+        catch {await clearConnection(server.id);}
     }
-}); });
+});});
