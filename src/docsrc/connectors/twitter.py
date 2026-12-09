@@ -1,0 +1,99 @@
+"""Recurring public author timelines, scoped by the existing scheduler."""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import Field, model_validator
+
+from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, canonical_author, cursor_value, fetch_page
+from docsrc.core.models import AdmissionPolicy, fingerprint
+from .base import Config, Discovery, PollContext, PollResult
+
+
+class TwitterAccount(Config):
+    author_url: str = Field(max_length=2048)
+    media: Literal["none","images","videos","all"] = "images"
+    image_max_bytes: int = Field(default=8*1024**2,ge=1,le=25*1024**2)
+    video_max_bytes: int = Field(default=25*1024**2,ge=1,le=25*1024**2)
+    include_replies: bool = False
+    admission: AdmissionPolicy | None = None
+
+    @model_validator(mode="after")
+    def valid(self) -> TwitterAccount:
+        self.author_url=canonical_author(self.author_url)
+        return self
+
+
+class TwitterSettings(Config):
+    accounts: list[TwitterAccount] = Field(min_length=1,max_length=16)
+    page_size: int = Field(default=20,ge=1,le=100)
+    max_pages_per_account: int = Field(default=3,ge=1,le=20)
+
+    @model_validator(mode="after")
+    def valid(self) -> TwitterSettings:
+        if len({a.author_url for a in self.accounts})!=len(self.accounts):
+            raise ValueError("duplicate watched author")
+        return self
+
+
+class TwitterConnector:
+    kind="twitter"
+    label="X / Twitter author timelines"
+    contract_version=1
+    config_model=TwitterSettings
+    start_modes=("available","from_now","backfill")
+
+    def hosts(self,config: TwitterSettings) -> frozenset[str]:
+        return frozenset({HOST})
+
+    def identity_scope(self,config: TwitterSettings):
+        # Changing the account set/order or discovery coverage starts a new
+        # generation. Media/admission settings remain prospective.
+        return [(a.author_url,a.include_replies) for a in config.accounts]
+
+    def poll(self,config: TwitterSettings,context: PollContext) -> PollResult:
+        state=context.cursor
+        if state is None:
+            state={"floor":context.begin.isoformat(),"account":0,"pages":0,"cursor":None,"seen":[]}
+        if not isinstance(state,dict) or set(state)!={"floor","account","pages","cursor","seen"}:
+            raise ValueError("invalid author timeline checkpoint")
+        floor=datetime.fromisoformat(state["floor"])
+        if floor.utcoffset() is None:
+            raise ValueError("invalid author cutoff")
+        account_index,pages=state["account"],state["pages"]
+        seen=state["seen"]
+        if (type(account_index) is not int or not 0<=account_index<len(config.accounts)
+                or type(pages) is not int or not 0<=pages<20 or not isinstance(seen,list)
+                or len(seen)!=pages or any(not isinstance(x,str) or len(x)!=64 for x in seen)):
+            raise ValueError("invalid author pagination checkpoint")
+        current=cursor_value(state["cursor"])
+        if (pages==0)!=(current is None):
+            raise ValueError("invalid author pagination cursor")
+        begin=max(floor,context.begin)
+        reset={"floor":floor.isoformat(),"account":0,"pages":0,"cursor":None,"seen":[]}
+        if begin>=context.end:
+            return PollResult((),reset,"provider_window")
+        account=config.accounts[account_index]
+        page=fetch_page(account.author_url,begin=begin,end=context.end,
+            count=min(config.page_size,context.limits.items),cursor=current,
+            include_replies=account.include_replies,media=account.media,
+            image_max_bytes=account.image_max_bytes,video_max_bytes=account.video_max_bytes,
+            get=context.fetch,max_page_bytes=min(MAX_PAGE_BYTES,context.limits.bytes))
+        discoveries=tuple(Discovery(
+            item.identity.external_id,item.revision,context.started_at,item.identity,item.metadata,
+            account.admission or context.admission_default,item.request,
+            revision_evidence=item.revision) for item in page.items)
+        # Every page settles in the common durable scheduler before cursor
+        # advance. Coverage is provider_window, never complete history.
+        pages+=1
+        current_digest=fingerprint(current)
+        history=[*seen,current_digest]
+        if page.next_cursor is not None and fingerprint(page.next_cursor) in history:
+            raise ValueError("timeline cursor cycle")
+        if page.next_cursor is not None and pages<config.max_pages_per_account:
+            next_cursor={**state,"pages":pages,"cursor":page.next_cursor,"seen":history}
+            return PollResult(discoveries,next_cursor,"continuation")
+        if account_index+1<len(config.accounts):
+            return PollResult(discoveries,{**reset,"account":account_index+1},"continuation")
+        return PollResult(discoveries,reset,"provider_window")
