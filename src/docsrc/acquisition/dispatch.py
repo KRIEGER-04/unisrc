@@ -9,6 +9,7 @@ from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES
 from docsrc.core.models import AcquisitionRequest, DocumentPacket, fingerprint
 from .documents import document, subtitles
+from .structured import structured_document
 from .supplied import bookmark
 from .web import website
 from .tweet import tweet
@@ -21,7 +22,7 @@ class UnsupportedProfile(CoreError):
 
 # Bump when a processor's output semantics change. Cache keys include the selected
 # profile and exact bytes/options, never just a filesystem name or modification time.
-PROCESSOR_REVISION = "3"
+PROCESSOR_REVISION = "4"
 
 FILE_PROFILES = {
     ".txt": "document", ".md": "document", ".markdown": "document",
@@ -36,9 +37,12 @@ FILE_PROFILES = {
 FILE_MEDIA = {
     ".txt": "text/plain", ".md": "text/markdown", ".markdown": "text/markdown",
     ".pdf": "application/pdf", ".vtt": "text/vtt", ".html": "text/html", ".htm": "text/html",
+    ".epub": "application/epub+zip", ".mobi": "application/x-mobipocket-ebook",
+    ".azw3": "application/vnd.amazon.ebook",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
 
-IMPLEMENTED = frozenset({"bookmark", "website", "document", "subtitles", "tweet"})
+IMPLEMENTED = frozenset({"bookmark", "website", "document", "subtitles", "tweet", "book"})
 
 
 def url_profile(locator: str) -> str:
@@ -90,6 +94,11 @@ def validate_request(request: AcquisitionRequest) -> str:
         raise UnsupportedProfile(f"{profile} acquisition is not implemented yet")
     if profile == "tweet":
         live_status_id(request.locator)
+    suffix = PurePath(request.file.name).suffix.lower() if request.file else ""
+    if (request.preserve_layout or request.page_markers) and suffix != ".pdf":
+        raise ValueError("PDF layout and page markers require a local PDF")
+    if request.sections and suffix not in {".pdf", ".docx", ".epub", ".mobi", ".azw3"}:
+        raise ValueError("derived sections require a structured local document")
     if request.file is not None:
         if request.file.role != "original":
             raise ValueError("supplied file must be an original artifact")
@@ -106,6 +115,8 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
         "processor": PROCESSOR_REVISION, "profile": profile,
         "locator": request.locator, "file": request.file.manifest() if request.file else None,
         "evidence": [a.manifest() for a in request.evidence], "tags": request.tags,
+        "preserve_layout": request.preserve_layout, "page_markers": request.page_markers,
+        "sections": request.sections,
     })
 
 
@@ -131,6 +142,13 @@ def produce(request: AcquisitionRequest) -> DocumentPacket:
         packet = tweet(request.locator)
     else:
         assert request.file is not None
-        packet = subtitles(request.file) if profile == "subtitles" else document(request.file)
+        if profile == "subtitles":
+            packet = subtitles(request.file)
+        elif profile == "book":
+            packet = structured_document(request.file, book=True, preserve_layout=request.preserve_layout,
+                                         page_markers=request.page_markers, sections=request.sections)
+        else:
+            packet = document(request.file, preserve_layout=request.preserve_layout,
+                              page_markers=request.page_markers, sections=request.sections)
     return replace(packet, metadata=replace(packet.metadata, tags=request.tags),
                    assets=(*packet.assets, *request.evidence))

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from typing import Callable
 
 
 PDF_LIST_RE = re.compile(
@@ -240,6 +241,7 @@ def render_pdf_pages(
     page_markers: bool = False,
     first_page_number: int = 1,
     assets_by_page: dict[int, list[str]] | None = None,
+    text_transform: Callable[[str], str] = lambda text: text,
 ) -> str:
     assets_by_page = assets_by_page or {}
 
@@ -252,7 +254,7 @@ def render_pdf_pages(
             if page:
                 if not preserve_layout:
                     page = reflow_pdf_page(page)
-                rendered += [f"## Page {absolute_page}", "", page]
+                rendered += [f"## Page {absolute_page}", "", text_transform(page)]
             elif assets_by_page.get(absolute_page):
                 rendered += [f"## Page {absolute_page}"]
 
@@ -273,8 +275,8 @@ def render_pdf_pages(
             if page.strip("\n \t")
         )
         if preserve_layout:
-            return continuous.rstrip()
-        return reflow_pdf_page(continuous).rstrip()
+            return text_transform(continuous.rstrip())
+        return text_transform(reflow_pdf_page(continuous).rstrip())
 
     # We only know an embedded raster image's PDF page, not its exact text-flow
     # position. Preserve normal cross-page prose reflow until an image-bearing
@@ -299,6 +301,7 @@ def render_pdf_pages(
                 page_markers=False,
                 first_page_number=group_start,
                 assets_by_page=None,
+                text_transform=text_transform,
             ).strip()
             if text:
                 rendered.append(text)
@@ -314,6 +317,7 @@ def render_pdf_pages(
             page_markers=False,
             first_page_number=group_start,
             assets_by_page=None,
+                text_transform=text_transform,
         ).strip()
         if text:
             rendered.append(text)

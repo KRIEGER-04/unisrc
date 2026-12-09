@@ -66,7 +66,9 @@ def discover(selected: Path, excluded: tuple[Path, ...]) -> Iterator[LocalInput]
     yield from walk(selected, 0)
 
 
-def file_request(path: Path, profile: str, tags: tuple[str, ...], reprocess: bool) -> AcquisitionRequest:
+def file_request(path: Path, profile: str, tags: tuple[str, ...], reprocess: bool, *,
+                 preserve_layout: bool = False, page_markers: bool = False,
+                 sections: bool = False) -> AcquisitionRequest:
     suffix = path.suffix.lower()
     if suffix not in FILE_PROFILES:
         raise UnsupportedProfile("unsupported file format")
@@ -74,4 +76,5 @@ def file_request(path: Path, profile: str, tags: tuple[str, ...], reprocess: boo
         raise CoreError("expected a regular local file")
     data = read_regular(path, MAX_ARTIFACT_BYTES)
     asset = Artifact("original", path.name, FILE_MEDIA.get(suffix, "application/octet-stream"), data)
-    return AcquisitionRequest(profile=profile, file=asset, tags=tags, reprocess=reprocess)
+    return AcquisitionRequest(profile=profile, file=asset, tags=tags, reprocess=reprocess,
+                              preserve_layout=preserve_layout, page_markers=page_markers, sections=sections)

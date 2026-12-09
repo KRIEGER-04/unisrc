@@ -19,7 +19,7 @@ from .filesystem import (
     fsync_dir, managed_path, verify, write_new,
 )
 from .installation import Installation
-from .models import AdmissionPolicy, DocumentPacket, SourceIdentity, fingerprint, sha256
+from .models import AdmissionPolicy, Artifact, DocumentPacket, SourceIdentity, artifact_storage_name, fingerprint, sha256
 
 MARKDOWN_ROLE = "markdown"
 
@@ -192,10 +192,11 @@ class Library:
             }, asdict(identity))
         return self._receipt(actor, collection, request_id)
 
-    def _asset(self, collection: str, digest: str, size: int) -> tuple[str, bool]:
+    def _asset(self, collection: str, asset: Artifact) -> tuple[str, bool]:
         # A shared object has a collection-scoped digest path. Its logical name
         # and media type belong to each version's artifact manifest.
-        path = f".docsrc/assets/{collection}/{digest}"
+        digest, size = asset.digest, len(asset.data)
+        path = f".docsrc/assets/{collection}/{artifact_storage_name(asset)}"
         owners = self.db.execute(
             """SELECT a.sha256,a.size,s.collection FROM artifacts a
                JOIN versions v ON v.id=a.version_id JOIN sources s ON s.id=v.source_id
@@ -283,7 +284,7 @@ class Library:
         manifest: list[dict[str, Any]] = []
         contents: list[bytes | None] = []
         for asset in sorted(packet.assets, key=lambda a: (a.role, a.name)):
-            path, reused = self._asset(request.collection, asset.digest, len(asset.data))
+            path, reused = self._asset(request.collection, asset)
             manifest.append({"role": asset.role, "name": asset.name, "media_type": asset.media_type,
                              "path": path, "relative_to_note": posixpath.relpath(path, base),
                              "sha256": asset.digest, "size": len(asset.data)})

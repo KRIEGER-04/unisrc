@@ -161,7 +161,7 @@ class AcquisitionIntakeTest(unittest.TestCase):
         pdf.extend(b"xref\n0 6\n0000000000 65535 f \n"
                    + b"".join(f"{v:010d} 00000 n \n".encode() for v in offsets)
                    + f"trailer\n<< /Root 1 0 R /Size 6 >>\nstartxref\n{start}\n%%EOF\n".encode())
-        item = file(bytes(pdf), "paper.pdf", "application/pdf")
+        item = replace(file(bytes(pdf), "paper.pdf", "application/pdf"), page_markers=True)
         with open_installation(self.state) as (i, db):
             lib = Library(i, db)
             result = acquire(lib, LOCAL_OWNER, cmd("pdf", item))
@@ -178,11 +178,11 @@ class AcquisitionIntakeTest(unittest.TestCase):
                         file(b"text", "fake.pdf", "text/plain")):
                 with self.assertRaises(ValueError):
                     acquire(lib, LOCAL_OWNER, cmd(sha256(bad.file.data)[:12], bad))
-            with patch("docsrc.acquisition.documents.shutil.which", return_value=None):
+            with patch("docsrc.acquisition.native_io.shutil.which", return_value=None):
                 with self.assertRaisesRegex(CoreError, "requires pdftotext"):
                     acquire(lib, LOCAL_OWNER, cmd("missing", file(b"%PDF-1.4\n", "paper.pdf", "application/pdf")))
-            with self.assertRaises(UnsupportedProfile):
-                acquire(lib, LOCAL_OWNER, cmd("docx", file(b"PK\x03\x04", "paper.docx", "application/zip")))
+            with self.assertRaises(ValueError):
+                acquire(lib, LOCAL_OWNER, cmd("docx", file(b"PK\x03\x04", "paper.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")))
             self.assertEqual(lib.list(LOCAL_OWNER), [])
 
     def test_cli_batch_and_excluded_paths(self) -> None:

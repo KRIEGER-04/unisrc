@@ -2,20 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from pathlib import Path, PurePath
+from pathlib import PurePath
 import re
-import selectors
-import shutil
-import subprocess
-import tempfile
-import time
 
 from docsrc.core.commands import CoreError
-from docsrc.core.filesystem import MAX_ARTIFACT_BYTES
 from docsrc.core.models import Artifact, Coverage, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
 from .render import markdown_text
-from .pdf_text import render_pdf_pages, split_pdf_pages
 from .vtt import parse_webvtt, webvtt_to_prose
+from .structured import structured_document
 
 
 def readable_text(data: bytes) -> str:
@@ -34,55 +28,12 @@ def _packet(asset: Artifact, body: str, coverage: Coverage, producer: str) -> Do
     )
 
 
-def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ARTIFACT_BYTES) -> bytes:
-    """Read at most limit bytes, enforce a wall-clock deadline, never invoke a shell."""
-    deadline = time.monotonic() + timeout
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as process:
-        try:
-            assert process.stdout is not None
-            output = bytearray()
-            with selectors.DefaultSelector() as selector:
-                selector.register(process.stdout, selectors.EVENT_READ)
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not selector.select(remaining):
-                        raise TimeoutError("extraction tool timed out")
-                    part = process.stdout.read1(min(65536, limit + 1 - len(output)))
-                    if not part:
-                        break
-                    output.extend(part)
-                    if len(output) > limit:
-                        raise CoreError("extraction output exceeds byte budget")
-            if process.wait(timeout=max(0.01, deadline - time.monotonic())) != 0:
-                raise CoreError("extraction tool failed")
-            return bytes(output)
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
-
-
-def document(asset: Artifact) -> DocumentPacket:
+def document(asset: Artifact, *, preserve_layout: bool = False, page_markers: bool = False,
+             sections: bool = False) -> DocumentPacket:
     suffix = PurePath(asset.name).suffix.lower()
-    if suffix == ".pdf":
-        if not asset.data.startswith(b"%PDF-"):
-            raise ValueError("invalid PDF signature")
-        tool = shutil.which("pdftotext")
-        if not tool:
-            raise CoreError("PDF extraction requires pdftotext (Poppler)")
-        with tempfile.TemporaryDirectory(prefix="docsrc-pdf-") as directory:
-            path = Path(directory) / "input.pdf"
-            path.write_bytes(asset.data)
-            extracted = bounded_stdout([tool, "-enc", "UTF-8", "-layout", str(path), "-"])
-        pages = split_pdf_pages(extracted.decode("utf-8"))
-        if not pages or not any(p.strip() for p in pages):
-            raise CoreError("PDF has no readable text layer; OCR not performed")
-        body = render_pdf_pages(
-            [markdown_text(page) if page.strip() else "No text layer content extracted."
-             for page in pages], preserve_layout=True, page_markers=True,
-        )
-        return _packet(asset, body + "\n", "partial", "pdf-text-layer")
+    if suffix in {".pdf", ".docx"}:
+        return structured_document(asset, preserve_layout=preserve_layout,
+                                   page_markers=page_markers, sections=sections)
     if suffix not in {".md", ".markdown", ".txt"}:
         raise CoreError("document format not implemented yet")
     if asset.data.startswith((b"%PDF-", b"PK\x03\x04")):

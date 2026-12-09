@@ -85,6 +85,23 @@ class Artifact:
                 "sha256": self.digest, "bytes": len(self.data)}
 
 
+# Renderable managed assets have recognizable, content-addressed filenames.
+_MEDIA_SUFFIX = {
+    "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
+    "image/webp": ".webp", "image/avif": ".avif", "image/heic": ".heic",
+    "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
+}
+
+
+def artifact_storage_name(asset: Artifact) -> str:
+    suffix = ""
+    if asset.role == "section" and asset.media_type == "text/markdown":
+        suffix = ".md"
+    elif asset.role == "media":
+        suffix = _MEDIA_SUFFIX.get(asset.media_type, "")
+    return asset.digest + suffix
+
+
 @dataclass(frozen=True)
 class Provenance:
     producer: str
@@ -127,6 +144,9 @@ class AcquisitionRequest:
     file: Artifact | None = None
     tags: tuple[str, ...] = ()
     reprocess: bool = False
+    preserve_layout: bool = False
+    page_markers: bool = False
+    sections: bool = False
 
     def __post_init__(self) -> None:
         if (self.locator is None) == (self.file is None):
@@ -141,5 +161,5 @@ class AcquisitionRequest:
             raise ValueError("invalid acquisition tags")
         if len(self.evidence) > 63 or not all(isinstance(a, Artifact) for a in self.evidence):
             raise ValueError("invalid acquisition evidence")
-        if not isinstance(self.reprocess, bool):
-            raise ValueError("invalid reprocess flag")
+        if not all(isinstance(flag, bool) for flag in (self.reprocess, self.preserve_layout, self.page_markers, self.sections)):
+            raise ValueError("invalid acquisition option")
