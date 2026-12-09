@@ -26,7 +26,8 @@ const assert = require("node:assert/strict");
   try {
     cli("init","--library",path.join(root,"library"));
     const owner=cli("auth","create","--role","owner","--label","browser fixture");
-    service=spawn(python,[...prefix,"serve","--port","0",...(lan?["--lan",lan]:[])],{stdio:"ignore"});
+    const trusted=process.argv.includes("--trusted");
+    service=spawn(python,[...prefix,"serve","--port","0",...(trusted?["--auth","trusted"]:["--auth","required"]),...(lan?["--lan",lan]:[])],{stdio:"ignore"});
     let origin;
     const deadline=Date.now()+20000;
     while(Date.now()<deadline) {
@@ -45,8 +46,10 @@ const assert = require("node:assert/strict");
     const errors=[];
     page.on("pageerror",error=>errors.push(error.message));
     await page.goto(origin);
-    await page.getByLabel("Access token").fill(owner.token);
-    await page.getByRole("button",{name:"Connect",exact:true}).click();
+    if(!trusted) {
+      await page.getByLabel("Access token").fill(owner.token);
+      await page.getByRole("button",{name:"Connect",exact:true}).click();
+    }
     if(lan){await page.locator("#lan-warning").waitFor({state:"visible"});assert.equal(await page.evaluate(()=>isSecureContext),false);}
     await page.locator("#overview").locator("pre").waitFor();
     assert.equal(await page.locator("#collection-picker").isVisible(),false);
@@ -119,8 +122,13 @@ const assert = require("node:assert/strict");
     await page.waitForFunction(()=>document.getElementById("collection-select").value==="reference");
     await page.getByRole("button",{name:"Library",exact:true}).click();
     await page.locator("#library-results").filter({hasText:"No matching saved sources."}).waitFor();
-    await page.getByRole("button",{name:"Sign out",exact:true}).click();
-    await page.getByLabel("Access token").waitFor();
+    if(!trusted) {
+      await page.getByRole("button",{name:"Sign out",exact:true}).click();
+      await page.getByLabel("Access token").waitFor();
+    } else {
+      assert.equal(await page.locator("#connect").isVisible(),false);
+      if(lan) assert.equal(await page.locator("#trusted-warning").isVisible(),true);
+    }
     assert.deepEqual(errors,[]);
     console.log("Real Chromium dashboard capture/review/version/download/delete flow passed ("+(lan?"LAN HTTP":"loopback HTTP")+")");
   }finally {
