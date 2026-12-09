@@ -74,7 +74,7 @@ async function switchProfile(id: string) {
 async function sha(s: string) { const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)); return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join(''); }
 async function requireConnection() { const opts = await options(), a = await auth(); if (!opts || !a)
     fail('Connect to the server in Settings.'); await checkPermissions(opts.base); return { opts, a }; }
-function publicPending(p: Pending) { return { destination: p.destination, id: p.id, attempts: p.attempts, nextAt: p.nextAt, blocked: p.blocked, message: p.message }; }
+function publicPending(p: Pending) { return { destination: p.destination, base:p.base, id: p.id, attempts: p.attempts, nextAt: p.nextAt, blocked: p.blocked, message: p.message }; }
 function publicReceipt(entry: ReceiptEntry) {
     const r = entry.receipt;
     return { id: r.id, destination: r.destination, checkedAt: entry.checkedAt, stale: entry.stale === true || !entry.checkedAt,
@@ -96,6 +96,7 @@ async function state() {
     const all=await profiles(), selected=await activeProfile();
     return { options: opts, connected: !!(opts && a), capabilities: a?.capabilities, pending: p ? publicPending(p) : undefined, last: recent[0], recent,
         profiles: all.map(({id,label,options})=>({id,label,base:options.base,destination:options.destination})), activeProfile:selected,
+        viewBinding:a?.binding,
         dashboard: opts ? dashboardUrl(opts.base, opts.dashboardPath) : undefined };
 }
 async function connect(raw: unknown, rawToken: unknown, rawName?: unknown, replaceExisting=false) {
@@ -114,6 +115,8 @@ async function connect(raw: unknown, rawToken: unknown, rawName?: unknown, repla
     if(replaceExisting && pending) fail('Resolve the pending capture before replacing a destination.');
     // Never trust identity supplied by a UI; discover the actual endpoint.
     delete opts.installationId; delete opts.principalId; delete opts.authentication;
+    if(pending && !existing?.options.installationId && pending.binding!==await sha(opts.base+'\n'+token))
+        fail('Pending capture belongs to another server/credential. Reconnect with the original credential.');
     const caps=await discover(opts,token);
     if(!caps.destinations.length) fail('Credential has no reference destinations.');
     if(!token && (caps.authentication!=='trusted'||!caps.installationId||!caps.principalId))
@@ -321,7 +324,14 @@ async function dispatch(message: unknown, sender: Sender) {
                 fail('Invalid sensitivity.');
             return extract(target as unknown as Target, mode, s, a.capabilities.limits);
         }
-        case 'submit': return submit(m.draft);
+        case 'submit': {
+            const id=await activeProfile(), a=await auth();
+            // Multiple popup/options tabs may coexist. A stale view cannot
+            // submit to a different profile even when collection names match.
+            if(id!=='default' && (m.profileId!==id || !a || m.viewBinding!==a.binding))
+                fail('Destination changed. Reopen the capture before submitting.');
+            return submit(m.draft);
+        }
         case 'retry': {
             const p = await get<Pending>(session, 'pending');
             if (!p)
