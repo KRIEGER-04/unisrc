@@ -135,6 +135,9 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
                video_max_bytes: int=25*1024**2, get: Fetcher | None=None,
                max_page_bytes: int=MAX_PAGE_BYTES) -> TimelinePage:
     handle=author_handle(author_url)
+    if type(include_thread) is not bool or media not in {"none","images","videos","all"} or any(
+            type(n) is not int or not 1<=n<=25*1024**2 for n in (image_max_bytes,video_max_bytes)):
+        raise ValueError("invalid timeline media/thread options")
     if begin.utcoffset() is None or end.utcoffset() is None or begin>=end:
         raise ValueError("invalid timeline date interval")
     if type(count) is not int or not 1<=count<=MAX_PAGE_SIZE or type(include_replies) is not bool:
@@ -171,6 +174,12 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     other=outside=0
     seen=set()
     for raw_node in results:
+        if not isinstance(raw_node,dict):
+            raise ValueError("invalid timeline result")
+        if raw_node.get("type")=="tombstone":
+            # Unavailable/deleted posts are not new content. A missing status
+            # is never a deletion command.
+            continue
         node=validate_status(raw_node)
         sid=live_node_id(node)
         if sid in seen:
