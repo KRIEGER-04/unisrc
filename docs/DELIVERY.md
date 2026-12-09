@@ -73,6 +73,7 @@ POST /pull with JSON {} returns a single event and a fenced lease:
         "origin_installation": "32 lowercase hex digits",
         "source_id": "32 lowercase hex digits",
         "version_id": "32 lowercase hex digits",
+        "prior_version_id": null,
         "kind": "accepted",
         "accepted_event_id": null,
         "manifest_digest": "SHA-256 hex",
@@ -96,7 +97,10 @@ lease or safely replay; there is no automatic renewal or concurrent leases
 in v1. Revocation notices take priority over pending acceptance; within each
 class preserve sequence. An existing live lease is not preempted by unrelated
 events. There is no guarantee that a consumer sees consecutive sequence
-numbers: scope, backfill and revocation determine its queue.
+numbers: scope, backfill and revocation determine its queue. prior_version_id
+is the actual predecessor version ID or null, preserved even when current-only
+backfill skips historical versions. Consumers must not invent missing predecessors
+or silently assert complete research lineage.
 
 For an accepted event, artifacts are sorted by (role,name), contain the exact
 accepted version's canonical Markdown and registered version artifacts only,
@@ -133,6 +137,14 @@ identity (origin_installation,event.id), independently of serving host or
 lease. On a lost ACK response, retry its original receipt; if local commit
 succeeded but the lease expired, verify the newly leased identical header,
 then ACK the new lease without importing the payload again.
+
+GET /events/EVENT_ID returns schema, the immutable event header, delivery_state
+and current access_state (available or revoked), even after ACK. It is scoped to
+events actually offered to this subscription and requires active subscription
+and serving authority. Availability verifies registered bytes; frozen, retired,
+incoming, paused or integrity-conflicted authorities fail closed. Consumers
+must use this check before consequential research use and periodic reconciliation,
+not infer current access from a historical ACK. No lease or content is returned.
 
 POST /events/EVENT_ID/retry with {"lease_id":"..."} clears the lease and
 schedules bounded exponential backoff (up to one hour). No private error text
