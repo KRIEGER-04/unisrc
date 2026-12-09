@@ -198,7 +198,7 @@ export function baseUrl(raw: string, development: boolean): string {
 }
 export function permissionPattern(base: string): string { const u = new URL(base); return `${u.protocol}//${u.hostname}/*`; }
 export function dashboardUrl(base: string, path: string): string | undefined { if (!path)
-    return undefined; if (!/^\/[A-Za-z0-9_./~-]+$/.test(path) || path.startsWith('//') || path.split('/').some(s => s === '.' || s === '..'))
+    return undefined; if (!/^\/[A-Za-z0-9_./~-]*$/.test(path) || path.startsWith('//') || path.split('/').some(s => s === '.' || s === '..'))
     fail('Dashboard must be a same-origin absolute path without query or fragment.'); return new URL(base).origin + path; }
 export function validateOptions(v: unknown): Options { const o = obj(v); if (typeof o.development !== 'boolean' || typeof o.publicDefault !== 'boolean')
     fail('Invalid settings.'); const base = baseUrl(str(o.base, 2048), o.development); const path = str(o.dashboardPath, 1024, true); dashboardUrl(base, path); const installationId = o.installationId === undefined ? undefined : installationIdentity(o.installationId);
