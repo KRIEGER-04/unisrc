@@ -1,0 +1,174 @@
+import { type Draft, type Mode, type Observation, type Sensitivity, type Target, type Confidence, type Handling, locator } from './contracts.js';
+import { contentObservation, locatorObservation } from './extraction.js';
+import { $, val, notice, action, call, setOptions, text, hide, type ViewState } from './ui.js';
+let state: ViewState;
+let target: Target = { mode: 'auto' };
+let clientKey = crypto.randomUUID();
+let busy = false;
+let receiptOnly = false;
+let refreshing = false;
+const field = (id: string) => $<HTMLInputElement>(id);
+const select = (id: string) => $<HTMLSelectElement>(id);
+function renderReceipts(s: ViewState) {
+    const entries = s.recent ?? [];
+    hide('receiptPanel', !entries.length);
+    hide('newCapture', !receiptOnly || !!s.pending || !s.connected);
+    const rows = $('recentReceipts');
+    rows.replaceChildren();
+    for (const [index, entry] of entries.entries()) {
+        const row = document.createElement('li');
+        row.className = 'receipt-row';
+        const heading = document.createElement('div');
+        heading.className = 'receipt-heading';
+        const label = document.createElement('strong');
+        label.textContent = entry.stale ? 'Status unavailable' : entry.outcome.label;
+        label.className = 'receipt-label';
+        label.dataset.status = entry.stale ? 'stale' : entry.outcome.label;
+        const id = document.createElement('span');
+        id.className = 'hint';
+        id.textContent = entry.id.slice(0, 8);
+        id.title = entry.id;
+        heading.append(label, id);
+        const meta = document.createElement('div');
+        meta.className = 'hint value';
+        meta.textContent = entry.destination + (entry.checkedAt ? ' · ' + new Date(entry.checkedAt).toLocaleString() : ' · Not checked') + (entry.stale && index !== 0 ? ' · Last known: ' + entry.outcome.label : '');
+        const detail = document.createElement('div');
+        detail.className = 'receipt-detail';
+        detail.textContent = (entry.stale ? 'Last known: ' + entry.outcome.label + '. ' : '') + entry.outcome.detail;
+        row.append(heading, meta);
+        if (index === 0) row.append(detail);
+        else row.title = detail.textContent;
+        rows.append(row);
+    }
+    if (s.last) {
+        const i = s.last.items[0]!;
+        text('receiptText', `ID: ${s.last.id}\nDestination: ${s.last.destination}\nLast known server state: ${i.state}${i.reason ? ' (' + i.reason + ')' : ''}${i.version_id ? '\nVersion: ' + i.version_id : ''}${i.reference_state ? '\nReference: ' + i.reference_state : ''}${i.disposition ? '\nDisposition: ' + i.disposition : ''}${i.retention ? '\nRetention: ' + i.retention : ''}${i.accepted_scope ? '\nAccepted scope: ' + i.accepted_scope : ''}${i.coverage ? '\nCoverage: ' + i.coverage : ''}${i.retrieval_state ? '\nRetrieval: ' + i.retrieval_state : ''}${i.handling_intent ? '\nHandling: ' + i.handling_intent : ''}${i.confidence ? '\nHuman confidence: ' + i.confidence : ''}${i.delivery_state ? '\nDelivery: ' + i.delivery_state : ''}`);
+    } else text('receiptText', '');
+    text('receiptFeedback', refreshing ? 'Checking server status…' : entries.some(e => e.stale) ? 'Some statuses could not be refreshed. Last confirmed states are shown.' : '');
+    $<HTMLButtonElement>('refresh').disabled = refreshing || !s.connected;
+}
+function show(s: ViewState, showReceipt = false) {
+    state = s;
+    receiptOnly = showReceipt;
+    text('connection', s.connected ? `Connected · ${s.capabilities?.version === 1 ? 'legacy v1 (limited)' : 'Unisink v2'}` : 'Disconnected');
+    hide('offlinePanel', s.connected);
+    hide('pendingPanel', !s.pending);
+    hide('capturePanel', !s.connected || !!s.pending || showReceipt);
+    hide('dashboard', !s.dashboard);
+    if (s.pending) {
+        text('pendingText', `Capture ${s.pending.id}\nDestination: ${s.pending.destination}\nAttempt ${s.pending.attempts}/5\n${s.pending.message}${s.pending.nextAt > Date.now() ? '\nRetry after ' + new Date(s.pending.nextAt).toLocaleTimeString() : ''}`);
+        $<HTMLButtonElement>('retry').disabled = s.pending.blocked || !s.connected;
+    }
+    renderReceipts(s);
+    const dest = val('destination') || s.options?.destination;
+    setOptions('destination', (s.capabilities?.destinations || []).map(d => ({ label: d.label, value: d.id })), dest);
+    updateConstraints();
+}
+function updateConstraints() {
+    const mode = val('mode') as Mode;
+    const cap = state.capabilities?.destinations.find(d => d.id === val('destination'));
+    hide('contentPanel', mode !== 'content' && mode !== 'paired');
+    hide('urlPanel', mode === 'content');
+    field('url').readOnly = ['auto', 'page', 'selection'].includes(mode) || !!target.linkTarget;
+    select('confidence').disabled = !cap?.assessment;
+    field('rationale').disabled = !cap?.assessment;
+    select('handling').querySelector<HTMLOptionElement>('option[value="stage"]')!.disabled = !cap?.handling.includes('stage');
+    text('sourceLabel', mode === 'content' ? 'Pasted text' : val('url'));
+}
+for (const id of ['destination', 'mode', 'url'])
+    $(id).addEventListener('input', updateConstraints);
+
+action('submit', async () => {
+    if (busy) return;
+    if (!state.capabilities || !state.connected) throw Error('Open Settings to connect.');
+    busy = true;
+    $('capturePanel').inert = true;
+    text('submit', 'Capturing…');
+    notice('Capturing…');
+    try {
+        let mode = val('mode') as Mode;
+        const sensitivity = val('sensitivity') as Sensitivity;
+        let obs: Observation;
+        if (mode === 'content' || mode === 'paired') {
+            obs = contentObservation(val('content'), mode === 'paired' ? val('url') : undefined);
+        } else if (mode === 'bookmark' || mode === 'url') {
+            const url = locator(val('url'));
+            obs = target.observation?.locator === url
+                ? locatorObservation(url, target.observation.metadata.title, target.observation.privateSignals)
+                : locatorObservation(url);
+        } else {
+            if (!target.tabId || !target.url) throw Error(target.error || 'Open a web page or enter a URL under Capture options.');
+            if (mode === 'auto' && target.selectionAvailable) mode = 'selection';
+            if (mode === 'auto' && sensitivity !== 'public') mode = 'page';
+            obs = target.mode === mode && target.observation?.snapshot ? target.observation
+                : await call<Observation>('extract', { target: { tabId: target.tabId, url: target.url, title: target.title }, mode, sensitivity });
+        }
+        const fetch = !!obs.locator && mode !== 'bookmark' && sensitivity === 'public';
+        const draft: Draft = {
+            destination: val('destination'), mode, sensitivity, acquisition: fetch ? 'server_if_allowed' : 'none',
+            note: val('note'), tags: val('tags').split(/[\s,]+/).filter(Boolean),
+            confidence: val('confidence') as Confidence, rationale: val('rationale'), handling: val('handling') as Handling,
+            observation: obs, confirmed: true,
+        };
+        const result = await call<ViewState>('submit', { draft: { ...draft, clientKey } });
+        show(result, true);
+        notice(result.pending ? result.pending.message : 'Capture submitted.');
+    } finally {
+        $('capturePanel').inert = false;
+        text('submit', 'Capture');
+        busy = false;
+    }
+});
+for (const id of ['settings', 'openSettings'])
+    action(id, () => browser.runtime.openOptionsPage());
+action('retry', async () => { notice('Retrying immutable request…'); const s = await call<ViewState>('retry'); show(s, true); notice(s.pending ? 'Receipt not confirmed.' : 'Durable receipt received.'); });
+action('discard', async () => { if (!confirm('Discard the unsent local copy? This does not cancel an already accepted server capture. Check the central server before recreating it.'))
+    return; show(await call<ViewState>('discard', { confirmed: true })); clientKey = crypto.randomUUID(); notice('Local pending copy discarded.'); });
+async function refreshRecent() {
+    if (refreshing || !state.connected || !state.recent?.length) return;
+    refreshing = true;
+    renderReceipts(state);
+    try {
+        const s = await call<ViewState>('refresh');
+        if (!s.connected) show(s, receiptOnly);
+        else {
+            // Do not reset destination, draft, preview or capture form on a status-only refresh.
+            state = { ...state, recent: s.recent, last: s.last };
+            renderReceipts(state);
+        }
+    } catch {
+        const recent = state.recent?.map(r => ({ ...r, stale: true }));
+        state = { ...state, recent, last: recent?.[0] };
+    } finally {
+        refreshing = false;
+        renderReceipts(state);
+    }
+}
+action('refresh', refreshRecent);
+action('newCapture', () => { clientKey = crypto.randomUUID(); for (const id of ['content', 'note', 'tags', 'rationale'])
+    field(id).value = ''; select('confidence').value = 'unassessed'; select('handling').value = 'retain'; show(state, false); notice('New capture.'); });
+action('dashboard', async () => { if (!state.dashboard)
+    throw Error('Dashboard not configured.'); await browser.tabs.create({ url: state.dashboard }); });
+async function init() {
+    state = await call<ViewState>('state');
+    const context = location.hash.slice(1);
+    try {
+        target = await call<Target>('target', context ? { context } : {});
+    }
+    catch (e) {
+        target = { mode: 'auto', error: (e as Error).message };
+    }
+    field('url').value = target.observation?.locator || '';
+    text('pageTitle', target.title || (target.linkTarget ? 'Selected link' : 'Capture input'));
+    select('mode').value = state.capabilities?.version === 1 ? 'bookmark' : target.mode;
+    select('sensitivity').value = target.observation?.privateSignals ? 'restricted' : 'public';
+    show(state);
+    updateConstraints();
+    if (target.error)
+        notice(target.error, true);
+    else if (state.capabilities?.version === 1)
+        notice('Choose Bookmark only or Content only. Retrieval, paired captures, staging and assessment need the newer server contract.');
+    // One refresh on each opening; no timer, alarms or background polling.
+    void refreshRecent();
+}
+void init().catch(e => notice((e as Error).message, true));
