@@ -370,7 +370,7 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.http("GET","/api/v2/connectors",headers=self.bearer())[0],403)
         self.login()
         catalogue=self.owner_call("GET","/api/v2/connectors")
-        self.assertEqual({k["kind"] for k in catalogue["kinds"]},{"rss","pubmed"})
+        self.assertEqual({k["kind"] for k in catalogue["kinds"]},{"rss","pubmed","twitter"})
         definition={"id":"fixture-news","kind":"rss","settings":{"endpoint":"https://example.org/feed"}}
         created=self.owner_call("POST","/api/v2/connectors/configure",{"definition":definition})
         self.assertFalse(created["enabled"])
