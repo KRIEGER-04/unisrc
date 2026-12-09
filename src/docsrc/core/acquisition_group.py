@@ -69,6 +69,8 @@ def cached_plan(library: Library, collection: str, cache_key: str) -> list[dict]
 def create_group(library: Library, actor: Actor, command: IntakeRequest, binding: str,
                  *, packets: tuple[DocumentPacket, ...] | None = None,
                  cached: list[dict] | None = None) -> MultiReceipt:
+    from .collections import require_collection_writable
+    require_collection_writable(library.db,command.collection)
     if (packets is None) == (cached is None):
         raise ValueError("exactly one prepared or cached group is required")
     if packets is not None:
@@ -105,6 +107,8 @@ def create_group(library: Library, actor: Actor, command: IntakeRequest, binding
 
 def finish_group(library: Library, actor: Actor, command: IntakeRequest) -> MultiReceipt:
     actor.require(command.collection, save=True)
+    from .collections import require_collection_writable
+    require_collection_writable(library.db,command.collection)
     args = (actor.id, command.collection, command.request_id)
     require_request(library.db,*args)
     group = group_row(library, actor, command)
