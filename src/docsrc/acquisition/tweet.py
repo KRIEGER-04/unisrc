@@ -105,6 +105,10 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     author_label = author_label.encode()[:512].decode("utf-8", "ignore")
     url = f"https://x.com/{key or 'i'}/status/{status_id}"
     body = "\n\n".join(data["thread_texts"])
+    if not body.strip():
+        raise CoreError("tweet has no readable content or archived media")
+    if record is not None and include_thread and capture["provider"]=="fxtwitter":
+        body += "\n\n> Thread capture: available author thread context; completeness not verified."
     if capture["provider"] == "fxtwitter-timeline":
         body += "\n\n> Timeline capture: focal post and available embedded context; thread completeness not verified."
     if capture["provider"] == "oembed":
