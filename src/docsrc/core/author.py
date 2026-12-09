@@ -22,7 +22,7 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
                  since: str | None=None,until: str | None=None,page_size: int=20,max_pages: int=1,
                  cursor: str | None=None,include_replies: bool=False,include_thread: bool=True,media: str="images",
                  image_max_bytes: int=8*1024**2,video_max_bytes: int=25*1024**2,
-                 admission: AdmissionPolicy=AdmissionPolicy.AUTO_SAVE,reprocess: bool=False) -> dict:
+                 admission: AdmissionPolicy=AdmissionPolicy.AUTO_SAVE,reprocess: bool=False,tags: tuple[str,...]=()) -> dict:
     if not 1<=len(authors)<=MAX_AUTHORS:
         raise ValueError("select 1–16 author profile URLs")
     urls=tuple(dict.fromkeys(canonical_author(url) for url in authors))
@@ -85,7 +85,7 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
                 request_id="author-"+fingerprint([run_id,collection,url,item.identity.external_id,item.revision])
                 try:
                     receipt=acquire(library,actor,IntakeRequest(request_id,collection,admission,
-                        replace(item.request,reprocess=reprocess)))
+                        replace(item.request,reprocess=reprocess,tags=tags)))
                     report["items"].append({"status_id":item.identity.external_id,"url":item.metadata.source_url,**asdict(receipt)})
                 except (IntegrityError,OSError,sqlite3.Error):
                     report["items"].append({"status_id":item.identity.external_id,"request_id":request_id,"status":"uncertain"})
