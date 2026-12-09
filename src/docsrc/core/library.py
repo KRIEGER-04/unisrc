@@ -572,6 +572,8 @@ class Library:
                 if changed != 1:
                     raise IntegrityError("source no longer matches save intent")
                 write_projection(self.db, projection)
+                from .delivery import register_accepted
+                register_accepted(self,plan["collection"],plan["source_id"],plan["version_id"],plan["accepted_at"])
                 if plan["resave_of"] is not None:
                     digest=identity_digest(SourceIdentity(**plan["identity"]))
                     changed=self.db.execute("""DELETE FROM suppressed_identities
