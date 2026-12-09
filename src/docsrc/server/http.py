@@ -19,6 +19,8 @@ from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn
 from docsrc.core.staging import Staging
 from docsrc.core.status import status,operations,recover_operations
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
+from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
+from docsrc.connectors.base import ScheduleDefinition
 from .auth import AuthenticationError,AuthorizationError,SESSION_SECONDS
 from .capture import MAX_REQUEST,MAX_IMAGE_REQUEST,capabilities,capture_status,submit
 from .address import allowed_peer,authority,listener_address
@@ -76,6 +78,17 @@ class MetadataInput(Strict):
     tags: list[str] | None=Field(default=None,max_length=100)
     published_at: str | None=Field(default=None,max_length=128)
     clear_date: bool=False
+
+
+class ConnectorConfigInput(Strict):
+    definition: ScheduleDefinition
+    revision: int | None=Field(default=None,ge=1)
+
+
+class ConnectorControlInput(Strict):
+    revision: int=Field(ge=1)
+    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending)$")
+    digest: str | None=Field(default=None,pattern=r"^[0-9a-f]{64}$")
 
 
 class SearchInput(Strict):
@@ -285,8 +298,30 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,{"items":[capture_status(lib,Actor(r["actor"],frozenset({"reference"})),r["capture_id"]) for r in rows[:limit]],
                             "next_offset":offset+limit if len(rows)>limit else None})
             return
+        scheduler=Scheduler(lib)
+        if path=="/api/v2/connectors" and not post:
+            self._json(200,{"items":scheduler.list(actor),"kinds":scheduler.catalogue()})
+            return
+        if path=="/api/v2/connectors/configure" and post:
+            m=self._model(ConnectorConfigInput)
+            self._json(200,scheduler.configure(actor,m.definition,expected_revision=m.revision))
+            return
+        match=re.fullmatch(r"/api/v2/connectors/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127})/actions",path)
+        if match and post:
+            m=self._model(ConnectorControlInput)
+            if m.action=="poll":
+                result=scheduler.poll(actor,match[1],expected_revision=m.revision)
+            elif m.action=="discard_pending":
+                if m.digest is None:
+                    raise ValueError("batch confirmation digest required")
+                result=scheduler.discard_pending(actor,match[1],m.revision,m.digest)
+            else:
+                result=scheduler.control(actor,match[1],m.revision,enabled=m.action=="resume")
+            self._json(200,result)
+            return
         if path=="/api/v2/overview" and not post:
-            self._json(200,{**status(lib,actor),"scheduler":"not_implemented","delivery":"not_configured"})
+            health=status(lib,actor)
+            self._json(200,{**health,"scheduler":"enabled" if health["enabled_connectors"] else "idle","delivery":"not_configured"})
             return
         if path=="/api/v2/operations" and not post:
             self._json(200,operations(lib,actor))

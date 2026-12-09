@@ -57,6 +57,7 @@ def _blockers(library: Library, collection: str) -> list[str]:
         ("SELECT 1 FROM stage_payloads WHERE collection=? AND status<>'owned'", "unfinished private payload cleanup"),
         ("SELECT 1 FROM stage_candidates WHERE collection=? AND (state IN ('promoting','promoted_cleanup','discarding') OR retrieval='acquiring')", "unfinished review action"),
         ("SELECT 1 FROM deletion_operations WHERE collection=? AND status='pending'", "unfinished source deletion"),
+        ("SELECT 1 FROM connector_batches b JOIN connector_instances i ON i.id=b.instance_id WHERE i.collection=?", "unfinished connector batch; settle it before deletion"),
     ]
     return [message for sql,message in checks if db.execute(sql,(collection,)).fetchone()]
 

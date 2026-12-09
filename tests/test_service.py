@@ -204,6 +204,21 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(data["origin"],self.origin)
         self.assertEqual(len(json.loads(self.cli("library","list").stdout)),1)
 
+    def test_connector_configuration_is_owner_only_and_paused_by_default(self):
+        self.start()
+        self.assertEqual(self.http("GET","/api/v2/connectors",headers=self.bearer())[0],403)
+        self.login()
+        catalogue=self.owner_call("GET","/api/v2/connectors")
+        self.assertEqual({k["kind"] for k in catalogue["kinds"]},{"rss","pubmed"})
+        definition={"id":"fixture-news","kind":"rss","settings":{"endpoint":"https://example.org/feed"}}
+        created=self.owner_call("POST","/api/v2/connectors/configure",{"definition":definition})
+        self.assertFalse(created["enabled"])
+        self.assertEqual(created["revision"],1)
+        self.assertEqual(created["definition"]["admission_default"],"stage")
+        self.assertEqual(self.owner_call("GET","/api/v2/overview")["scheduler"],"idle")
+        self.assertEqual(json.loads(self.cli("connectors","list").stdout)["items"][0]["id"],"fixture-news")
+        self.assertEqual(self.owner_call("GET","/api/v2/connectors")["items"][0]["last_attempt"],None)
+
     def test_owner_settings_metadata_and_recovery_controls(self):
         self.start()
         for path in ("/api/v2/settings","/api/v2/operations"):

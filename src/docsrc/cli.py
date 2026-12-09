@@ -57,6 +57,22 @@ def parser() -> argparse.ArgumentParser:
     auth_actions.add_parser("list")
     revoke = auth_actions.add_parser("revoke")
     revoke.add_argument("credential_id")
+    connectors=commands.add_parser("connectors",help="configure and inspect recurring connectors")
+    connector_actions=connectors.add_subparsers(dest="connector_action",required=True)
+    connector_actions.add_parser("list")
+    connector_actions.add_parser("catalogue")
+    connector_actions.add_parser("export",help="portable JSON definitions; no runtime cursors")
+    configure=connector_actions.add_parser("configure")
+    configure.add_argument("file",type=Path,help="one JSON or TOML ScheduleDefinition")
+    configure.add_argument("--revision",type=int)
+    for action in ("pause","resume","discard-pending"):
+        control=connector_actions.add_parser(action)
+        control.add_argument("connector_id")
+        control.add_argument("--revision",type=int,required=True)
+        if action=="discard-pending": control.add_argument("--confirm",required=True,metavar="BATCH_DIGEST")
+    poll=commands.add_parser("poll",help="run the same recurring connector poll path once")
+    poll.add_argument("--once",action="store_true",required=True)
+    poll.add_argument("connector_id",nargs="?")
     save = commands.add_parser("save", aliases=["stage"], help="save or privately stage URLs, local files or selected directories")
     save.add_argument("inputs", nargs="+")
     profile = save.add_mutually_exclusive_group()
@@ -345,6 +361,34 @@ def review_command(library: Library, args: argparse.Namespace) -> int:
 
 def execute(library: Library, args: argparse.Namespace) -> int:
     installation, db = library.installation,library.db
+    if args.command in {"connectors","poll"}:
+        from .connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
+        from .connectors.base import ScheduleDefinition
+        scheduler=Scheduler(library)
+        if args.command=="poll":
+            items=[scheduler.poll(LOCAL_OWNER,args.connector_id)] if args.connector_id else scheduler.run_due(LOCAL_OWNER,limit=10)
+            emit({"items":items})
+            return int(any(item["error_code"] for item in items))
+        action=args.connector_action
+        if action=="list":
+            emit({"items":scheduler.list(LOCAL_OWNER)})
+        elif action=="catalogue":
+            emit({"kinds":scheduler.catalogue()})
+        elif action=="export":
+            emit({"instances":[item["definition"] for item in scheduler.list(LOCAL_OWNER)]})
+        elif action=="configure":
+            raw=read_regular(args.file,MAX_CONFIG_BYTES)
+            if args.file.suffix.lower()==".toml":
+                import tomllib
+                definition=ScheduleDefinition.model_validate(tomllib.loads(raw.decode()))
+            else:
+                definition=ScheduleDefinition.model_validate_json(raw)
+            emit(scheduler.configure(LOCAL_OWNER,definition,expected_revision=args.revision))
+        elif action=="discard-pending":
+            emit(scheduler.discard_pending(LOCAL_OWNER,args.connector_id,args.revision,args.confirm))
+        else:
+            emit(scheduler.control(LOCAL_OWNER,args.connector_id,args.revision,enabled=action=="resume"))
+        return 0
     if args.command == "auth":
         from .server.auth import Credentials
         credentials=Credentials(db)

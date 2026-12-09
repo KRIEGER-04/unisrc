@@ -109,7 +109,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                     if location:
                         raise Redirect(location)
                 if http_errors and res.status != 200:
-                    raise HTTPError(url, res.status, "provider HTTP error", None, None)
+                    raise HTTPError(url, res.status, "provider HTTP error", res.headers, None)
                 if (
                     res.status != 200
                     or res.getheader("Content-Encoding", "identity").lower()

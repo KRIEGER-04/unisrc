@@ -27,10 +27,13 @@ def status(library: Library, actor: Actor) -> dict:
           "versions": db.execute("SELECT count(*) FROM versions").fetchone()[0],
           "pending_saves": pending, "pending_save_cleanup": cleanup, "pending_acquisition_groups": groups,
           "uncertain_vision_attempts": uncertain_vision,
+          "connectors": db.execute("SELECT count(*) FROM connector_instances").fetchone()[0],
+          "enabled_connectors": db.execute("SELECT count(*) FROM connector_instances WHERE enabled=1").fetchone()[0],
+          "pending_connector_batches": db.execute("SELECT count(*) FROM connector_batches").fetchone()[0],
           "staging": Staging(library).capacity(actor),
           "pending_stage_payload_cleanup": db.execute("SELECT count(*) FROM stage_payloads WHERE status IN ('writing','cleanup')").fetchone()[0],
           "pending_reviews": db.execute("SELECT count(*) FROM review_requests WHERE status='pending'").fetchone()[0],
-          "recovery_required": pending + cleanup + groups + deletions > 0 or bool(db.execute("SELECT 1 FROM review_requests WHERE status='pending' LIMIT 1").fetchone()) or bool(db.execute("SELECT 1 FROM stage_payloads WHERE status IN ('writing','cleanup') LIMIT 1").fetchone())}
+          "recovery_required": pending + cleanup + groups + deletions > 0 or bool(db.execute("SELECT 1 FROM connector_batches LIMIT 1").fetchone()) or bool(db.execute("SELECT 1 FROM review_requests WHERE status='pending' LIMIT 1").fetchone()) or bool(db.execute("SELECT 1 FROM stage_payloads WHERE status IN ('writing','cleanup') LIMIT 1").fetchone())}
 
 
 def operations(library: Library, actor: Actor) -> dict:
@@ -39,6 +42,7 @@ def operations(library: Library, actor: Actor) -> dict:
     db=library.db
     collection="reference"
     queries={
+        "connectors": """SELECT i.id,i.enabled,r.due_at,r.last_attempt,r.last_success,r.lease_until,r.failure_count,r.coverage,r.error_code FROM connector_instances i JOIN connector_runtime r ON i.id=r.instance_id WHERE i.collection=? ORDER BY i.id LIMIT 50""",
         "saves": """SELECT actor,id AS request_id,status,operation_id FROM requests
                      WHERE collection=? AND operation_id IS NOT NULL ORDER BY id LIMIT 50""",
         "acquisitions": """SELECT actor,id AS request_id FROM acquisition_groups
