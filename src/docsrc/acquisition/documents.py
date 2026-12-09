@@ -13,18 +13,18 @@ import time
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES
-from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import Artifact, Coverage, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
 from .render import markdown_text
 
 
-def _text(data: bytes) -> str:
+def readable_text(data: bytes) -> str:
     text = data.decode("utf-8-sig")
     if not text.strip() or any(ord(c) < 32 and c not in "\t\r\n\f" for c in text):
         raise ValueError("expected nonempty UTF-8 text")
     return text
 
 
-def _packet(asset: Artifact, body: str, coverage: str, producer: str) -> DocumentPacket:
+def _packet(asset: Artifact, body: str, coverage: Coverage, producer: str) -> DocumentPacket:
     if not body.strip():
         raise CoreError("no readable content extracted")
     return DocumentPacket(
@@ -85,7 +85,11 @@ def document(asset: Artifact) -> DocumentPacket:
         return _packet(asset, body + "\n", "partial", "pdf-text-layer")
     if suffix not in {".md", ".markdown", ".txt"}:
         raise CoreError("document format not implemented yet")
-    text = _text(asset.data)
+    if asset.data.startswith((b"%PDF-", b"PK\x03\x04")):
+        raise ValueError("binary document supplied as text")
+    text = readable_text(asset.data)
+    if text.startswith("WEBVTT") and re.search(r"(?m)^\d{2}:\d{2}.* --> ", text):
+        raise ValueError("subtitle content requires the WebVTT format")
     body = text if suffix != ".txt" else markdown_text(text)
     return _packet(asset, body, "full_text", "supplied-document")
 
@@ -102,7 +106,7 @@ def _seconds(value: str) -> float:
 
 def subtitles(asset: Artifact) -> DocumentPacket:
     """Preserve original timing and cue text; do not invent missing captions."""
-    text = _text(asset.data).replace("\r\n", "\n").replace("\r", "\n")
+    text = readable_text(asset.data).replace("\r\n", "\n").replace("\r", "\n")
     first, _, rest = text.partition("\n")
     if not re.fullmatch(r"WEBVTT(?:[ \t].*)?", first):
         raise ValueError("expected a WebVTT header")

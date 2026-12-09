@@ -4,6 +4,7 @@ from __future__ import annotations
 from .commands import Actor, Conflict, CoreError, IntakeRequest, Receipt
 from .library import Library
 from .models import AcquisitionRequest, AdmissionPolicy, SourceIdentity, fingerprint
+from subprocess import TimeoutExpired
 from docsrc.acquisition.dispatch import produce, request_fingerprint, validate_request
 
 
@@ -53,6 +54,12 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt:
             return library.reuse_acquisition(actor, command.collection, command.request_id, binding,
                                              cached["version_id"], SourceIdentity(cached["observed_namespace"],
                                                                                 cached["observed_external_id"]))
-    packet = produce(request)
+    try:
+        packet = produce(request)
+    except (OSError, TimeoutExpired) as exc:
+        # Reservation exists, but no save command has started. Retrying the
+        # identical request is safe; this is an acquisition failure, not an
+        # uncertain library write.
+        raise CoreError("retrieval or extraction I/O failed before save") from exc
     return library.save(actor, IntakeRequest(command.request_id, command.collection, command.admission, packet),
                         acquisition_binding=binding)

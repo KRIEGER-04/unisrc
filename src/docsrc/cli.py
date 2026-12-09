@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import json
+import re
 from pathlib import Path
 import sqlite3
 import sys
@@ -57,6 +58,8 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
     profile = "bookmark" if args.bookmark else args.profile
     tags = tuple(dict.fromkeys(args.tag))
     root_id = args.request_id or uuid4().hex
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}", root_id):
+        raise ValueError("invalid request ID")
     excluded = (library.installation.state, library.installation.library)
     batch = len(args.inputs) > 1 or any(
         not value.lower().startswith(("https://", "http://"))
@@ -72,7 +75,15 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
 
     def attempt(label: str, make_request) -> None:
         try:
-            submit(label, make_request())
+            request = make_request()
+        except UnsupportedProfile as exc:
+            outcomes.append({"input": label, "status": "unsupported", "error": str(exc)})
+            return
+        except (CoreError, OSError, ValueError) as exc:
+            outcomes.append({"input": label, "status": "failed", "error": str(exc)})
+            return
+        try:
+            submit(label, request)
         except UnsupportedProfile as exc:
             outcomes.append({"input": label, "status": "unsupported", "error": str(exc)})
         except (IntegrityError, OSError, sqlite3.Error) as exc:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -97,7 +98,7 @@ class AcquisitionIntakeTest(unittest.TestCase):
             lib = Library(i, db)
             item = AcquisitionRequest("https://example.org/story")
             with patch("docsrc.acquisition.web.fetch", side_effect=TimeoutError("fixture timeout")):
-                with self.assertRaises(TimeoutError):
+                with self.assertRaisesRegex(CoreError, "before save"):
                     acquire(lib, LOCAL_OWNER, cmd("web", item))
             self.assertEqual(lib.list(LOCAL_OWNER), [])
             with self.assertRaises(Conflict):
@@ -117,6 +118,49 @@ class AcquisitionIntakeTest(unittest.TestCase):
             lib = Library(i, db)
             with self.assertRaises(ValueError):
                 acquire(lib, LOCAL_OWNER, cmd("bad", file(b"not pdf", "fake.pdf", "application/pdf")))
+            self.assertEqual(lib.list(LOCAL_OWNER), [])
+
+    @unittest.skipUnless(shutil.which("pdftotext"), "Poppler unavailable")
+    def test_real_pdf_text_layer_retains_original(self) -> None:
+        stream = b"BT /F1 12 Tf 20 50 Td (Synthetic source text) Tj ET"
+        objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
+        ]
+        pdf = bytearray(b"%PDF-1.4\n")
+        offsets = []
+        for n, obj in enumerate(objects, 1):
+            offsets.append(len(pdf))
+            pdf.extend(str(n).encode() + b" 0 obj\n" + obj + b"\nendobj\n")
+        start = len(pdf)
+        pdf.extend(b"xref\n0 6\n0000000000 65535 f \n"
+                   + b"".join(f"{v:010d} 00000 n \n".encode() for v in offsets)
+                   + f"trailer\n<< /Root 1 0 R /Size 6 >>\nstartxref\n{start}\n%%EOF\n".encode())
+        item = file(bytes(pdf), "paper.pdf", "application/pdf")
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            result = acquire(lib, LOCAL_OWNER, cmd("pdf", item))
+            self.assertIn(b"Synthetic source text", lib.read_markdown(LOCAL_OWNER, result.source_id))
+            self.assertIn(b"## Page 1", lib.read_markdown(LOCAL_OWNER, result.source_id))
+            self.assertEqual(lib.list(LOCAL_OWNER)[0]["coverage"], "partial")
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, result.source_id, result.version_id,
+                                               "original", "paper.pdf"), bytes(pdf))
+
+    def test_format_checks_and_missing_dependencies(self) -> None:
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            for bad in (file(b"%PDF-1.4 binary", "fake.txt"), file(b"ordinary text", "fake.html", "text/html"),
+                        file(b"text", "fake.pdf", "text/plain")):
+                with self.assertRaises(ValueError):
+                    acquire(lib, LOCAL_OWNER, cmd(sha256(bad.file.data)[:12], bad))
+            with patch("docsrc.acquisition.documents.shutil.which", return_value=None):
+                with self.assertRaisesRegex(CoreError, "requires pdftotext"):
+                    acquire(lib, LOCAL_OWNER, cmd("missing", file(b"%PDF-1.4\n", "paper.pdf", "application/pdf")))
+            with self.assertRaises(UnsupportedProfile):
+                acquire(lib, LOCAL_OWNER, cmd("docx", file(b"PK\x03\x04", "paper.docx", "application/zip")))
             self.assertEqual(lib.list(LOCAL_OWNER), [])
 
     def test_cli_batch_and_excluded_paths(self) -> None:

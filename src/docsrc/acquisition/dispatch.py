@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES
-from docsrc.core.models import AcquisitionRequest, Artifact, DocumentPacket, fingerprint
+from docsrc.core.models import AcquisitionRequest, DocumentPacket, fingerprint
 from .documents import document, subtitles
 from .supplied import bookmark
 from .web import website
@@ -86,6 +86,14 @@ def validate_request(request: AcquisitionRequest) -> str:
     profile = resolve_profile(request)
     if profile not in IMPLEMENTED:
         raise UnsupportedProfile(f"{profile} acquisition is not implemented yet")
+    if request.file is not None:
+        if request.file.role != "original":
+            raise ValueError("supplied file must be an original artifact")
+        suffix = PurePath(request.file.name).suffix.lower()
+        if suffix not in FILE_MEDIA:
+            raise UnsupportedProfile(f"{suffix} extraction is not implemented yet")
+        if request.file.media_type != FILE_MEDIA[suffix]:
+            raise ValueError("supplied media type does not match supported format")
     return profile
 
 

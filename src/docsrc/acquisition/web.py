@@ -9,7 +9,7 @@ from docsrc.core.commands import CoreError
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
 from .network import Redirect, clean_url, fetch
 from .render import markdown_text
-from .documents import document
+from .documents import document, readable_text
 
 MAX_WEB_BYTES = 8 * 1024 * 1024
 MEDIA = ("text/html", "application/xhtml+xml", "text/plain", "application/pdf")
@@ -31,6 +31,7 @@ class PageText(HTMLParser):
         self.main: list[str] = []
         self.title: list[str] = []
         self.metadata: dict[str, str] = {}
+        self.has_markup = False
 
     def _append(self, value: str) -> None:
         if not any(item[1] for item in self.stack):
@@ -40,6 +41,8 @@ class PageText(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(attrs)
+        if tag in self.blocks or tag in {"html", "body", "head", "title", "span", "a"}:
+            self.has_markup = True
         if tag == "meta":
             key = (attributes.get("property") or attributes.get("name") or "").lower()
             content = attributes.get("content") or ""
@@ -125,14 +128,14 @@ def website(request: AcquisitionRequest) -> DocumentPacket:
                        metadata=replace(packet.metadata, source_url=url),
                        provenance=Provenance("web-pdf-text-layer", datetime.now(timezone.utc)))
     if media == "text/plain":
-        body = data.decode("utf-8-sig").strip()
+        body = readable_text(data).strip()
     else:
-        decoded = data.decode("utf-8-sig")
-        if "<" not in decoded or "\x00" in decoded:
-            raise ValueError("response is not readable HTML")
+        decoded = readable_text(data)
         parser = PageText()
         parser.feed(decoded)
         parser.close()
+        if not parser.has_markup:
+            raise ValueError("response is not recognizable HTML")
         body = _visible(parser.main) or _visible(parser.text)
         title = (parser.metadata.get("og:title") or " ".join("".join(parser.title).split())
                  or title)

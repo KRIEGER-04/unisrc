@@ -70,7 +70,7 @@ def file_request(path: Path, profile: str, tags: tuple[str, ...], reprocess: boo
     suffix = path.suffix.lower()
     if suffix not in FILE_PROFILES:
         raise UnsupportedProfile("unsupported file format")
-    if not stat.S_ISREG(path.lstat().st_mode):
+    if path.resolve() != path or not stat.S_ISREG(path.lstat().st_mode):
         raise CoreError("expected a regular local file")
     data = read_regular(path, MAX_ARTIFACT_BYTES)
     asset = Artifact("original", path.name, FILE_MEDIA.get(suffix, "application/octet-stream"), data)
