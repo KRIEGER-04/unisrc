@@ -58,6 +58,9 @@ Each persisted instance has a stable ID, kind, label, logical collection, enable
 
 Connector-owned rules resolve admission for each discovery, not just each instance. A Twitter adapter may auto-save one author's posts, stage another author's posts and request future classification for a third. Reddit rules may distinguish accounts, subreddits or item types. The core receives only the resolved policy and enforces its own authorization/sensitivity constraints. No hardcoded author rules in the generic scheduler. Rules apply prospectively; existing staged/discarded observations do not auto-promote on replay. Classify stages until the optional classifier is authorized and available, and failures leave the item staged.
 
+**Post-MVP relevance classification (operator-approved):** Keep one configured instance per collection; overlapping accounts across instances are valid. A source account is not a relevance guarantee. Items configured for classify are evaluated separately for the intended collection using its owner-managed AGENTS.md-style Markdown rubric, versioned policy, model, relevance-confidence threshold and budget. High-confidence relevant items may auto-save only when explicitly enabled; all other results or failures stage for manual decision. Record the typed judgment, confidence, rationale and exact input/model/policy binding. Manual rerouting to other authorized collections uses durable ordinary admission with separate collection ownership and replay state; no automatic cross-collection promotion or deletion. See [Design §5](DESIGN.md#5-admission-staging-review-and-promotion) for safeguards and acceptance. Shared provider fetching may be optimized later without shared cursor authority or cross-collection data leakage.
+
+
 Example portable connector configuration:
 
 ~~~toml
