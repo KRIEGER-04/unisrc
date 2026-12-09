@@ -127,20 +127,6 @@ def parser() -> argparse.ArgumentParser:
     poll=commands.add_parser("poll",help="run the same recurring connector poll path once")
     poll.add_argument("--once",action="store_true",required=True)
     poll.add_argument("connector_id",nargs="?")
-    author = commands.add_parser("save-author", help="save or stage bounded X/Twitter author timelines")
-    author.add_argument("authors", nargs="+", metavar="AUTHOR_URL")
-    author.add_argument("--since", help="inclusive date (UTC) or timezone-qualified ISO timestamp; default last 7 days")
-    author.add_argument("--until", help="exclusive date (UTC) or timezone-qualified ISO timestamp; default now")
-    author.add_argument("--page-size",type=int,default=20,help="statuses per page (1–100)")
-    author.add_argument("--max-pages",type=int,default=1,help="pages per author (1–20)")
-    author.add_argument("--cursor",help="resume one author's previous page cursor with the same explicit date bounds")
-    author.add_argument("--focal-only",action="store_true",help="use timeline post and embedded context without additional thread retrieval")
-    author.add_argument("--include-replies",action="store_true",help="also discover posts the selected author wrote in reply to others")
-    author.add_argument("--media",choices=("none","images","videos","all"),default="images",help="which media to download; others remain links")
-    author.add_argument("--image-max-mib",type=int,default=8,help="maximum bytes per image in MiB (1–25)")
-    author.add_argument("--video-max-mib",type=int,default=25,help="maximum bytes per video in MiB (1–25)")
-    author.add_argument("--reprocess",action="store_true",help="refresh known tweets/threads even when focal records are unchanged")
-    author.add_argument("--stage",action="store_true",help="stage discoveries without downloading threads/media until review")
     save = commands.add_parser("save", aliases=["stage"], help="save or privately stage URLs, local files or selected directories")
     save.add_argument("inputs", nargs="+")
     profile = save.add_mutually_exclusive_group()
@@ -164,6 +150,17 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--transcript-file", type=Path, help="authorized supplied podcast text or WebVTT transcript")
     save.add_argument("--episode", help="podcast episode GUID or permalink in the selected feed")
     save.add_argument("--podcast-transcript", action="store_true", help="retrieve a unique publisher-declared text transcript, never audio")
+    timeline = save.add_argument_group("X/Twitter author timeline options (auto-detected profile URLs)")
+    timeline.add_argument("--since", help="inclusive date (UTC) or timezone-qualified ISO timestamp; default last 7 days")
+    timeline.add_argument("--until", help="exclusive date (UTC) or timezone-qualified ISO timestamp; default now")
+    timeline.add_argument("--page-size",type=int,help="statuses per page (1–100, default 20)")
+    timeline.add_argument("--max-pages",type=int,help="pages per author (1–20, default 1)")
+    timeline.add_argument("--cursor",help="resume one author's previous page cursor with the same explicit date bounds")
+    timeline.add_argument("--focal-only",action="store_true",help="use timeline post and embedded context without additional thread retrieval")
+    timeline.add_argument("--include-replies",action="store_true",help="also discover posts the selected author wrote in reply to others")
+    timeline.add_argument("--media",choices=("none","images","videos","all"),help="which media to download (default images); others remain links")
+    timeline.add_argument("--image-max-mib",type=int,help="maximum per image in MiB (1–25, default 8)")
+    timeline.add_argument("--video-max-mib",type=int,help="maximum per video in MiB (1–25, default 25)")
     review = commands.add_parser("review", help="review private staged candidates")
     review_actions = review.add_subparsers(dest="review_action", required=True)
     inbox = review_actions.add_parser("list")
@@ -263,6 +260,34 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
     profile = "bookmark" if args.bookmark else args.profile
     args.inputs = [canonical_publication_url(value) if value.startswith(("pmid:", "doi:")) else value for value in args.inputs]
     tags = tuple(parse_cli_tags(args.tag))
+    # Author timelines are bounded discovery batches, not a single acquired
+    # document. Infer them using the same URL profile recognition as the core.
+    # Validate the entire batch before fetching or writing anything.
+    author_inputs = [value for value in args.inputs
+                     if value.lower().startswith(("https://","http://")) and url_profile(value)=="tweet-author"]
+    author_mode = profile=="tweet-author" or profile=="auto" and bool(author_inputs)
+    from .acquisition.tweet_timeline import timeline_options_requested
+    if author_mode:
+        if len(author_inputs)!=len(args.inputs):
+            raise ValueError("author timeline saves require only X/Twitter author profile URLs; save other inputs separately")
+        incompatible=("tags_from_path","resave_deleted","request_id","preserve_layout","page_markers",
+                      "sections","vision_model","language","transcription_model","continuous_context",
+                      "caption_file","caption_kind","record_file","transcript_file","episode","podcast_transcript")
+        if any(getattr(args,name,None) for name in incompatible):
+            raise ValueError("incompatible author timeline option; use date bounds and cursor to resume an author batch")
+        from .core.author import save_authors
+        result=save_authors(library,actor,args.collection,tuple(author_inputs),
+            since=args.since,until=args.until,page_size=20 if args.page_size is None else args.page_size,
+            max_pages=1 if args.max_pages is None else args.max_pages,cursor=args.cursor,
+            include_replies=args.include_replies,include_thread=not args.focal_only,
+            media=args.media if args.media is not None else "images",
+            image_max_bytes=(8 if args.image_max_mib is None else args.image_max_mib)*1024**2,
+            video_max_bytes=(25 if args.video_max_mib is None else args.video_max_mib)*1024**2,
+            admission=admission,reprocess=args.reprocess,tags=tags)
+        emit(result)
+        return int(any(row["error"] for row in result["authors"]))
+    if timeline_options_requested(args):
+        raise ValueError("author timeline options require X/Twitter author profile URLs")
     root_id = args.request_id or uuid4().hex
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}", root_id):
         raise ValueError("invalid request ID")
@@ -557,15 +582,6 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         emit((recover_operations if args.recover else operations)(library,actor,args.collection))
         return 0
     library.recover()
-    if args.command=="save-author":
-        from .core.author import save_authors
-        result=save_authors(library,actor,args.collection,tuple(args.authors),
-            since=args.since,until=args.until,page_size=args.page_size,max_pages=args.max_pages,
-            cursor=args.cursor,include_replies=args.include_replies,include_thread=not args.focal_only,
-            media=args.media,image_max_bytes=args.image_max_mib*1024**2,video_max_bytes=args.video_max_mib*1024**2,
-            admission=AdmissionPolicy.STAGE if args.stage else AdmissionPolicy.AUTO_SAVE,reprocess=args.reprocess)
-        emit(result)
-        return int(any(row["error"] for row in result["authors"]))
     if args.command in {"save","stage"}:
         return save_inputs(library, args, actor)
     elif args.command == "review":
