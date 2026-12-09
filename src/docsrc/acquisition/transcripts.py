@@ -19,7 +19,7 @@ from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, read_regular
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint
 from .documents import subtitles, _timestamp
 from .media_native import (
-    AUDIO_EXTS, VIDEO_EXTS, CAPTION_LANGUAGE, NoCaptionTrack, canonical_video_url,
+    CAPTION_LANGUAGE, NoCaptionTrack, canonical_video_url,
     choose_caption, download_caption, transcribe_file, video_id, youtube_metadata,
 )
 from .native_io import bounded_stdout, conversion_budget, require, sha256_file
@@ -76,14 +76,16 @@ def _safe_metadata(value: object, limit: int) -> str | None:
     return " ".join(value.split()).encode()[:limit].decode("utf-8", "ignore").strip() or None
 
 
-def _caption_text(asset: Artifact, language: str) -> str:
+def _caption_text(asset: Artifact, language: str) -> tuple[str, str | None]:
     # Use exactly the existing WebVTT timing, validation and rolling-caption
     # cleanup; do not introduce another caption normalizer.
     first_lines = asset.data.decode("utf-8-sig").replace("\r\n", "\n").split("\n\n", 1)[0]
     match = re.search(r"(?im)^Language:\s*(\S+)\s*$", first_lines)
-    if match and match[1].casefold() != language.casefold():
+    declared = match[1] if match else None
+    if declared and (not CAPTION_LANGUAGE.fullmatch(declared)
+                     or declared.split("-", 1)[0].casefold() != language.split("-", 1)[0].casefold()):
         raise ValueError("caption language differs from the selected track")
-    return subtitles(asset).markdown.decode()
+    return subtitles(asset).markdown.decode(), declared
 
 
 def youtube(request: AcquisitionRequest) -> DocumentPacket:
@@ -101,7 +103,7 @@ def youtube(request: AcquisitionRequest) -> DocumentPacket:
         track = supplied["creator.vtt" if kind == "manual" else "automatic.vtt"]
         actual_language = language
         provenance = "supplied"
-        body = _caption_text(track, actual_language)
+        body, declared_language = _caption_text(track, actual_language)
     else:
         require("yt-dlp", "Install current yt-dlp for public caption retrieval.")
         with tempfile.TemporaryDirectory(prefix="docsrc-captions-") as folder, conversion_budget(180):
@@ -111,6 +113,7 @@ def youtube(request: AcquisitionRequest) -> DocumentPacket:
                 # No download of executable plugins or video/audio. The
                 # original yt-dlp implementation receives only the canonical ID.
                 data = bounded_stdout(argv, timeout=90, limit=MAX_CAPTION_BYTES,
+                                      env=dict(os.environ, YTDLP_NO_PLUGINS="1"),
                                       cwd=scratch, watch_directory=scratch, file_budget=MAX_CAPTION_BYTES)
                 return subprocess.CompletedProcess(argv, 0, data.decode("utf-8") if capture else None, "")
 
@@ -124,7 +127,7 @@ def youtube(request: AcquisitionRequest) -> DocumentPacket:
         track = Artifact("caption", "creator.vtt" if kind == "manual" else "automatic.vtt", "text/vtt", raw)
         tracks = (track,)
         provenance = "retrieved"
-        body = _caption_text(track, actual_language)
+        body, declared_language = _caption_text(track, actual_language)
     title = _safe_metadata(metadata.get("title"), 4096) or f"YouTube video {sid}"
     channel = _safe_metadata(metadata.get("channel") or metadata.get("uploader"), 512)
     upload_date = metadata.get("upload_date")
@@ -135,7 +138,8 @@ def youtube(request: AcquisitionRequest) -> DocumentPacket:
     kind_label = "creator" if kind == "manual" else "automatic"
     info = _json_artifact("caption-info.json", "provenance", {
         "video_id": sid, "source_url": origin, "track_kind": kind_label,
-        "requested_language": language, "language": actual_language, "origin": provenance,
+        "requested_language": language, "language": actual_language, "declared_language": declared_language,
+        "origin": provenance,
         "selected_caption": track.name, "selected_sha256": track.digest,
         "title": title, "channel": channel, "published_at": published,
     })
@@ -228,19 +232,28 @@ def _decode_audio(source: Path, target: Path, profile: str) -> float:
         "ffprobe", "-v", "error", *options, "-i", str(source),
         "-show_entries", "format=duration:stream=index,codec_type,duration", "-of", "json",
     ], timeout=30, limit=1024*1024))
+    if not isinstance(result, dict):
+        raise CoreError("invalid media stream inventory")
     streams = result.get("streams")
-    if not isinstance(streams, list) or len(streams) > 64:
+    if not isinstance(streams, list) or len(streams) > 64 or any(not isinstance(s, dict) for s in streams):
         raise CoreError("invalid or excessive media stream inventory")
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
     if audio is None:
         raise CoreError("media contains no audio track")
     if profile == "video" and not any(s.get("codec_type") == "video" for s in streams):
         raise CoreError("video profile requires a video stream; use the audio profile for audio-only containers")
-    raw_duration = audio.get("duration") or result.get("format", {}).get("duration")
-    try:
-        duration = float(raw_duration)
-    except (TypeError, ValueError) as exc:
-        raise CoreError("media duration is unavailable") from exc
+    fmt = result.get("format") or {}
+    duration = None
+    for value in (audio.get("duration"), fmt.get("duration") if isinstance(fmt, dict) else None):
+        try:
+            candidate = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(candidate) and candidate > 0:
+            duration = candidate
+            break
+    if duration is None:
+        raise CoreError("media duration is unavailable")
     if not math.isfinite(duration) or not 0 < duration <= MAX_AUDIO_SECONDS:
         raise CoreError("media duration exceeds local transcription budget or is invalid")
     bounded_stdout([

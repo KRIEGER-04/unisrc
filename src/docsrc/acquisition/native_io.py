@@ -10,6 +10,7 @@ from pathlib import Path
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import time
 from typing import Iterator, Mapping
@@ -68,9 +69,14 @@ def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ART
         total = 0
         with os.scandir(watch_directory) as entries:
             for i, entry in enumerate(entries, 1):
-                if i > 64 or not entry.is_file(follow_symlinks=False):
+                try:
+                    status = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    # Native writers can atomically rename a temporary file.
+                    continue
+                if i > 64 or not stat.S_ISREG(status.st_mode):
                     raise CoreError("unexpected native conversion scratch output")
-                total += entry.stat(follow_symlinks=False).st_size
+                total += status.st_size
                 if total > file_budget:
                     raise CoreError("native conversion scratch output exceeds byte budget")
 

@@ -52,7 +52,7 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
         with db:
             db.execute("INSERT INTO acquisition_requests(actor,collection,id,binding,cache_key) VALUES (?, ?, ?, ?, ?)",
                        (*args, binding, cache_key))
-    # Exact local inputs and verified native tweet IDs are reused by default.
+    # Exact local inputs and native tweet/video IDs are reused by default.
     # Ordinary mutable website URLs continue to retrieve on a new request.
     if multiple and cache_key is not None and not request.reprocess:
         group_cache = cached_plan(library, command.collection, cache_key)
@@ -82,6 +82,8 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
         # identical request is safe; this is an acquisition failure, not an
         # uncertain library write.
         raise CoreError("retrieval or extraction I/O failed before save") from exc
+    if profile in {"audio", "video"} and acquisition_cache_key(request, profile) != cache_key:
+        raise CoreError("configured transcription processor changed before save")
     if isinstance(packet, tuple):
         if not multiple:
             raise CoreError("unexpected multi-document result")
