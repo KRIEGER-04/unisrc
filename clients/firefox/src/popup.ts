@@ -51,11 +51,11 @@ function show(s: ViewState, showReceipt = false) {
     state = s;
     receiptOnly = showReceipt;
     const profiles=s.profiles??[], selected=profiles.find(p=>p.id===s.activeProfile);
-    text('connection',s.connected?'Connected · '+(selected?.label??s.options?.destination??'Docsrc'):'Disconnected');
+    text('connection',s.connected?'Connected · '+(selected?.label??'Docsrc'):'Disconnected');
     hide('profilePicker',profiles.length<=1);
-    setOptions('profileSelect',profiles.map(p=>({value:p.id,label:p.label+' · '+p.destination+' · '+p.base})),s.activeProfile);
+    setOptions('profileSelect',profiles.map(p=>({value:p.id,label:p.label+' · '+p.base})),s.activeProfile);
     select('profileSelect').disabled=!!s.pending||busy;
-    text('activeDestination',s.options?.base?(s.options.destination+' · '+s.options.base):'');
+    text('activeDestination',s.options?.base?((s.options.destination||'Choose collection')+' · '+s.options.base):'');
     hide('activeDestination',!s.options?.base);
     hide('offlinePanel', s.connected);
     hide('pendingPanel', !s.pending);
@@ -66,9 +66,12 @@ function show(s: ViewState, showReceipt = false) {
         $<HTMLButtonElement>('retry').disabled = s.pending.blocked || !s.connected;
     }
     renderReceipts(s);
-    const dest = s.options?.destination || val('destination');
-    setOptions('destination', (s.capabilities?.destinations || []).map(d => ({ label: d.label, value: d.id })), dest);
-    hide('collectionPicker',(s.capabilities?.destinations.length??0)<=1);
+    const dest=s.options?.destination??'',available=s.capabilities?.destinations??[];
+    setOptions('destination',[...(dest?[]:[{label:'Choose collection',value:''}]),...available.map(d=>({label:d.label,value:d.id}))],dest);
+    hide('collectionPicker',!s.connected||available.length===1&&!!dest);
+    select('destination').disabled=!!s.pending||busy;
+    $<HTMLButtonElement>('submit').disabled=!s.viewBinding||busy;
+    if(s.connectionError) notice(s.connectionError,true);
     updateConstraints();
 }
 select('profileSelect').addEventListener('change',async()=>{
@@ -77,8 +80,23 @@ select('profileSelect').addEventListener('change',async()=>{
         const s=await call<ViewState>('switchProfile',{id:val('profileSelect')});
         clientKey=crypto.randomUUID();
         show(s,false);
-        notice(s.connected?'Destination selected.':'Reconnect this destination in Settings.');
+        notice(s.connected?'Server selected.':s.connectionError??'Reconnect this server in Settings.');
     } catch(e) { show(state,receiptOnly); notice((e as Error).message,true); }
+});
+select('destination').addEventListener('change',async()=>{
+    if(busy||state.pending||!val('destination')) return;
+    const previous=state;
+    busy=true;
+    select('profileSelect').disabled=true;
+    select('destination').disabled=true;
+    $<HTMLButtonElement>('submit').disabled=true;
+    try {
+        const s=await call<ViewState>('remember',{profileId:state.activeProfile,destination:val('destination')});
+        clientKey=crypto.randomUUID();
+        show(s,false);
+        notice('Collection selected.');
+    } catch(e) {show(previous,receiptOnly);notice((e as Error).message,true);}
+    finally {busy=false;select('profileSelect').disabled=!!state.pending;select('destination').disabled=!!state.pending;$<HTMLButtonElement>('submit').disabled=!state.viewBinding;}
 });
 function updateConstraints() {
     const mode = val('mode') as Mode;
@@ -91,15 +109,17 @@ function updateConstraints() {
     select('handling').querySelector<HTMLOptionElement>('option[value="stage"]')!.disabled = !cap?.handling.includes('stage');
     text('sourceLabel', mode === 'content' ? 'Pasted text' : val('url'));
 }
-for (const id of ['destination', 'mode', 'url'])
+for (const id of ['mode', 'url'])
     $(id).addEventListener('input', updateConstraints);
 
 action('submit', async () => {
     if (busy) return;
-    if (!state.capabilities || !state.connected) throw Error('Open Settings to connect.');
+    if (!state.capabilities || !state.connected || !state.viewBinding) throw Error('Select a server and collection first.');
     busy = true;
     $('capturePanel').inert = true;
     select('profileSelect').disabled=true;
+    select('destination').disabled=true;
+    const binding=state.viewBinding,profileId=state.activeProfile,destination=val('destination');
     text('submit', 'Capturing…');
     notice('Capturing…');
     try {
@@ -122,12 +142,12 @@ action('submit', async () => {
         }
         const fetch = !!obs.locator && mode !== 'bookmark' && sensitivity === 'public';
         const draft: Draft = {
-            destination: val('destination'), mode, sensitivity, acquisition: fetch ? 'server_if_allowed' : 'none',
+            destination, mode, sensitivity, acquisition: fetch ? 'server_if_allowed' : 'none',
             note: val('note'), tags: val('tags').split(/[\s,]+/).filter(Boolean),
             confidence: val('confidence') as Confidence, rationale: val('rationale'), handling: val('handling') as Handling,
             observation: obs, confirmed: true,
         };
-        const result = await call<ViewState>('submit', { draft: { ...draft, clientKey },profileId:state.activeProfile,viewBinding:state.viewBinding });
+        const result = await call<ViewState>('submit', { draft: { ...draft, clientKey },profileId,viewBinding:binding });
         show(result, true);
         notice(result.pending ? result.pending.message : 'Capture submitted.');
     } finally {
@@ -135,6 +155,7 @@ action('submit', async () => {
         text('submit', 'Capture');
         busy = false;
         select('profileSelect').disabled=!!state.pending;
+        select('destination').disabled=!!state.pending;
     }
 });
 for (const id of ['settings', 'openSettings'])
@@ -147,8 +168,11 @@ async function refreshRecent() {
     refreshing = true;
     renderReceipts(state);
     try {
-        const s = await call<ViewState>('refresh');
-        if (!s.connected) show(s, receiptOnly);
+        const profileId=state.activeProfile,binding=state.viewBinding;
+        const s = await call<ViewState>('refresh',{profileId,viewBinding:binding});
+        if(state.activeProfile!==profileId||state.viewBinding!==binding) return;
+        if(s.activeProfile!==profileId||s.viewBinding!==binding) show(s,receiptOnly);
+        else if (!s.connected) show(s, receiptOnly);
         else {
             // Do not reset destination, draft, preview or capture form on a status-only refresh.
             state = { ...state, recent: s.recent, last: s.last };
@@ -178,15 +202,13 @@ async function init() {
     }
     field('url').value = target.observation?.locator || '';
     text('pageTitle', target.title || (target.linkTarget ? 'Selected link' : 'Capture input'));
-    select('mode').value = state.capabilities?.version === 1 ? 'bookmark' : target.mode;
+    select('mode').value = target.mode;
     select('sensitivity').value = target.observation?.privateSignals ? 'restricted' : 'public';
     show(state);
     updateConstraints();
     if (target.error)
         notice(target.error, true);
-    else if (state.capabilities?.version === 1)
-        notice('Choose Bookmark only or Content only. Retrieval, paired captures, staging and assessment need the newer server contract.');
-    // One refresh on each opening; no timer, alarms or background polling.
+     // One refresh on each opening; no timer, alarms or background polling.
     void refreshRecent();
 }
 void init().catch(e => notice((e as Error).message, true));
