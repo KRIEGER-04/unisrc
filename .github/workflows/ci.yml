@@ -30,6 +30,14 @@ jobs:
           npm ci
           npm run lint
           npm test
+      - name: Package unsigned Firefox development build
+        run: |
+          cd clients/firefox/dist
+          zip -q -r "$RUNNER_TEMP/docsrc-firefox.zip" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docsrc-firefox-unsigned
+          path: ${{ runner.temp }}/docsrc-firefox.zip
   browser:
     runs-on: ubuntu-24.04
     steps:
@@ -49,3 +57,6 @@ jobs:
       - run: node tests/browser_capture.cjs --lan
       - run: node tests/browser_capture.cjs --trusted
       - run: node tests/browser_capture.cjs --lan --trusted
+      - working-directory: clients/firefox
+        run: npm ci && npm run build
+      - run: node tests/firefox_popup.cjs
