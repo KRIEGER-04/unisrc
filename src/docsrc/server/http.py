@@ -14,7 +14,7 @@ from urllib.parse import parse_qs,urlsplit
 
 from pydantic import BaseModel,ConfigDict,Field,ValidationError
 from docsrc.core.catalog import Catalog,Selection
-from docsrc.core.commands import CoreError,Conflict,IntegrityError,ReviewCommand
+from docsrc.core.commands import Actor,CoreError,Conflict,IntegrityError,ReviewCommand
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn
 from docsrc.core.staging import Staging
 from docsrc.core.status import status
@@ -235,6 +235,18 @@ class Handler(BaseHTTPRequestHandler):
         if principal.role!="owner":
             raise AuthorizationError("owner access required")
         # Owner endpoints are typed commands, not access to paths or shell.
+        if path=="/api/v2/captures" and not post:
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
+            if set(q)-{"limit","offset"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid capture page")
+            limit=int(q.get("limit",["25"])[0]);offset=int(q.get("offset",["0"])[0])
+            if not 1<=limit<=50 or not 0<=offset<=1000000:
+                raise ValueError("invalid capture page")
+            rows=lib.db.execute("""SELECT actor,capture_id FROM capture_requests WHERE collection='reference'
+                ORDER BY received_at DESC,capture_id LIMIT ? OFFSET ?""",(limit+1,offset)).fetchall()
+            self._json(200,{"items":[capture_status(lib,Actor(r["actor"],frozenset({"reference"})),r["capture_id"]) for r in rows[:limit]],
+                            "next_offset":offset+limit if len(rows)>limit else None})
+            return
         if path=="/api/v2/overview" and not post:
             self._json(200,{**status(lib,actor),"scheduler":"not_implemented","delivery":"not_configured"})
             return
@@ -302,6 +314,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("invalid staging query")
             self._json(200,staging.list(actor,state=q.get("state",["inbox"])[0],
                                        limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0])))
+            return
+        match=re.fullmatch(r"/api/v2/staging/("+HEX+r")/artifact",path)
+        if match and not post:
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=4)
+            if not {"revision","role","name"}<=set(q) or set(q)-{"revision","role","name","output"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid staged artifact selector")
+            data=staging.read_artifact(actor,match[1],int(q["revision"][0]),q["role"][0],q["name"][0],
+                                       output=int(q.get("output",["1"])[0]))
+            self._send(200,data,"application/octet-stream",{"Content-Disposition":'attachment; filename="staged-artifact.bin"'})
             return
         match=re.fullmatch(r"/api/v2/staging/("+HEX+r")(?:/(actions))?",path)
         if match:

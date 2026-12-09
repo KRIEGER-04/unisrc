@@ -397,6 +397,10 @@ def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict
     else:
         status=capture_status(library,actor,meta["capture_id"])
         if status["items"][0]["processing_state"] in {"registered","needs_review","dismissed"}:
+            if status["items"][0]["retention"]=="available":
+                with db:
+                    db.execute("UPDATE capture_requests SET note=?,rationale=? WHERE actor=? AND collection=? AND capture_id=?",
+                               (meta["note"],meta["rationale"],actor.id,command.collection,cid))
             return status
     try:
         acquire(library,actor,command)
