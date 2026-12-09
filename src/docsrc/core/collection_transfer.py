@@ -109,9 +109,7 @@ def _row_manifest(db: sqlite3.Connection, collection: str) -> dict:
 
 
 def _check_quiescent(db: sqlite3.Connection, collection: str) -> list[str]:
-    # Existing lifecycle blockers already cover unfinished save/review/delete,
-    # private payload cleanup and frozen connector batches.
-    # _blockers accepts a Library and uses only its db.
+    # Additional blockers beyond the existing lifecycle checks.
     checks = [
         ("SELECT 1 FROM connector_instances WHERE collection=? AND enabled=1",
          "pause all collection connectors before transfer"),
@@ -235,7 +233,7 @@ def _check_registry(db: sqlite3.Connection) -> None:
     if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
         raise CoreError("unsupported collection bundle schema")
     _check_tables(db)
-    if db.execute("PRAGMA integrity_check").fetchall()[0][0] != "ok":
+    if [r[0] for r in db.execute("PRAGMA integrity_check")] != ["ok"]:
         raise IntegrityError("transfer registry integrity check failed")
     if db.execute("PRAGMA foreign_key_check").fetchone():
         raise IntegrityError("transfer registry has invalid foreign keys")
@@ -344,10 +342,15 @@ def export_transfer(library: Library, collection: str, bundle: Path, confirmed: 
 def _open_bundle(bundle: Path) -> Iterator[tuple[sqlite3.Connection, dict]]:
     checked_dir(bundle)
     manifest = json.loads(read_regular(bundle / "manifest.json", MAX_MANIFEST))
-    if not isinstance(manifest, dict) or manifest.get("format") != FORMAT or manifest.get("schema_version") != SCHEMA_VERSION:
+    fields = {"format", "transfer_id", "source_installation", "commitment", "registry",
+              "collection", "schema_version", "tables", "files", "stage_directories", "snapshot_digest"}
+    if (not isinstance(manifest, dict) or set(manifest) != fields or manifest.get("format") != FORMAT or
+            manifest.get("schema_version") != SCHEMA_VERSION or
+            not all(isinstance(manifest.get(k), str) for k in
+                    ("collection", "transfer_id", "source_installation", "commitment", "snapshot_digest"))):
         raise CoreError("invalid or incompatible collection bundle")
     collection = validate_collection_id(manifest["collection"])
-    if not HEX_ID.fullmatch(manifest["transfer_id"]) or not HEX_ID.fullmatch(manifest["source_installation"]) or not DIGEST.fullmatch(manifest["commitment"]):
+    if not HEX_ID.fullmatch(manifest["transfer_id"]) or not HEX_ID.fullmatch(manifest["source_installation"]) or not DIGEST.fullmatch(manifest["commitment"]) or not DIGEST.fullmatch(manifest["snapshot_digest"]):
         raise IntegrityError("invalid collection transfer identity")
     registry = bundle / "registry.sqlite3"
     if _registry_digest(registry) != manifest["registry"]:
@@ -368,15 +371,15 @@ def _open_bundle(bundle: Path) -> Iterator[tuple[sqlite3.Connection, dict]]:
         for table in EXCLUDED:
             if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
                 raise IntegrityError("bundle contains excluded installation or derived state")
-        for table in SCOPE:
-            if db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] != manifest["tables"][table]["count"]:
-                raise IntegrityError("bundle contains extra or missing rows")
         roots = {"library": bundle / "library", "state": bundle / "state"}
         for root in roots.values():
             checked_dir(root)
         snapshot = _snapshot(db, collection, roots)
         if any(manifest.get(k) != v for k, v in snapshot.items()):
             raise IntegrityError("collection bundle snapshot mismatch")
+        for table in SCOPE:
+            if db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] != snapshot["tables"][table]["count"]:
+                raise IntegrityError("bundle contains extra or missing rows")
         # Validate quiescence independent of the manifest. A bundle has no
         # outstanding filesystem operations, enabled collectors or leases.
         fake = Library(Installation(manifest["source_installation"], roots["state"], roots["library"]), db)
@@ -399,8 +402,8 @@ def import_transfer(bundle: Path, target: Path) -> dict:
         raise Conflict("collection import requires a nonexistent target root")
     checked_dir(target.parent)
     for parent in target.parents:
-        if os.path.lexists(parent / ".docsrc/installation.json"):
-            raise Conflict("target cannot be inside an existing managed library")
+        if os.path.lexists(parent / ".docsrc/installation.json") or os.path.lexists(parent / "registry.sqlite3"):
+            raise Conflict("target cannot be inside an existing installation or managed library")
     with _open_bundle(bundle) as (source, manifest):
         collection = manifest["collection"]
         id = uuid4().hex
@@ -447,7 +450,9 @@ def import_transfer(bundle: Path, target: Path) -> dict:
 
 
 def _matching_handoff(row, handoff: dict) -> None:
-    expected = _handoff(dict(row), handoff.get("target_installation", ""))
+    if not isinstance(handoff, dict) or not isinstance(handoff.get("target_installation"), str):
+        raise Conflict("invalid handoff")
+    expected = _handoff(dict(row), handoff["target_installation"])
     if (handoff != expected or not HEX_ID.fullmatch(expected["target_installation"]) or
             expected["target_installation"] == row["source_installation"] or
             (row["target_installation"] is not None and row["target_installation"] != expected["target_installation"])):
