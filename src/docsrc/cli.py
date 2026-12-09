@@ -13,7 +13,8 @@ from uuid import uuid4
 from .acquisition.batch import discover, file_request
 from .acquisition.dispatch import UnsupportedProfile, produce, url_profile
 from .core.intake import acquire
-from .core.commands import CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand, WriterActive
+from .core.collections import create_collection, list_collections, local_collection_actor
+from .core.commands import Actor, CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand, WriterActive
 from .core.staging import Staging
 from .core.deletion import plan_delete, delete, withdraw, withdrawn
 from .core.installation import default_state, initialize, open_installation
@@ -43,7 +44,13 @@ def selection(args: argparse.Namespace) -> Selection:
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="docsrc")
     p.add_argument("--installation", type=Path, default=default_state(), help="private state directory")
+    p.add_argument("--collection", default="reference", help="explicit domain collection for library, capture, review and export operations")
     commands = p.add_subparsers(dest="command", required=True)
+    collections = commands.add_parser("collections", help="manage domain collections (trusted local operator)")
+    collection_actions = collections.add_subparsers(dest="collection_action", required=True)
+    collection_actions.add_parser("list")
+    create = collection_actions.add_parser("create")
+    create.add_argument("collection_id")
     init = commands.add_parser("init")
     init.add_argument("--library", type=Path)
     serve = commands.add_parser("serve",help="run the authenticated local service")
@@ -190,7 +197,7 @@ def emit(value: object) -> None:
     print(json.dumps(value, ensure_ascii=True, indent=2))
 
 
-def save_inputs(library: Library, args: argparse.Namespace) -> int:
+def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int:
     admission = AdmissionPolicy.STAGE if args.command == "stage" else AdmissionPolicy.AUTO_SAVE
     profile = "bookmark" if args.bookmark else args.profile
     args.inputs = [canonical_publication_url(value) if value.startswith(("pmid:", "doi:")) else value for value in args.inputs]
@@ -206,7 +213,7 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
     if args.resave_deleted and (batch or admission!=AdmissionPolicy.AUTO_SAVE):
         raise ValueError("--resave-deleted requires one explicit Save input")
     roots = explicit_import_roots([value for value in args.inputs if not value.lower().startswith(("https://","http://"))])
-    trie,depth,_ = build_path_tag_trie(Catalog(library).vocabulary(LOCAL_OWNER)) if args.tags_from_path else ({},1,0)
+    trie,depth,_ = build_path_tag_trie(Catalog(library).vocabulary(actor,args.collection)) if args.tags_from_path else ({},1,0)
     def local_request(path: Path) -> AcquisitionRequest:
         relative=source_relpath_for_import(path,roots)
         specs=effective_source_tags(tags,relpath=relative,tags_from_path=args.tags_from_path,
@@ -269,8 +276,8 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
 
     def submit(label: str, request: AcquisitionRequest) -> None:
         request_id = ("batch-" + fingerprint({"batch": root_id, "input": label})) if batch else root_id
-        result = acquire(library, LOCAL_OWNER, IntakeRequest(
-            request_id, "reference", admission, request,args.resave_deleted))
+        result = acquire(library, actor, IntakeRequest(
+            request_id, args.collection, admission, request,args.resave_deleted))
         outcomes.append({"input": label, **asdict(result)})
 
     def attempt(label: str, make_request) -> None:
@@ -320,18 +327,18 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
     return 0 if all(o["status"] in good for o in outcomes) else 1
 
 
-def review_command(library: Library, args: argparse.Namespace) -> int:
+def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> int:
     staging = Staging(library)
     staging.recover()
     action = args.review_action
     if action == "list":
-        emit(staging.list(LOCAL_OWNER,state=args.state,limit=args.limit,offset=args.offset))
+        emit(staging.list(actor,args.collection,state=args.state,limit=args.limit,offset=args.offset))
     elif action == "show":
-        emit(staging.show(LOCAL_OWNER,args.candidate_id))
+        emit(staging.show(actor,args.candidate_id,args.collection))
     elif action == "capacity":
-        emit(staging.capacity(LOCAL_OWNER))
+        emit(staging.capacity(actor,args.collection))
     elif action == "limits":
-        emit(staging.configure_limits(LOCAL_OWNER,"reference",max_items=args.max_items,max_bytes=args.max_bytes))
+        emit(staging.configure_limits(actor,args.collection,max_items=args.max_items,max_bytes=args.max_bytes))
     else:
         root_id = args.request_id or uuid4().hex
         if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}",root_id):
@@ -351,9 +358,9 @@ def review_command(library: Library, args: argparse.Namespace) -> int:
                 {"batch":root_id,"candidate":candidate,"revision":revision,"action":action})
             commands.append(ReviewCommand(request_id,candidate,revision,action,getattr(args,"allow_hosted_vision",False)))
         if len(commands)==1:
-            emit(asdict(staging.review(LOCAL_OWNER,commands[0])))
+            emit(asdict(staging.review(actor,commands[0],args.collection)))
         else:
-            results=staging.bulk(LOCAL_OWNER,tuple(commands))
+            results=staging.bulk(actor,tuple(commands),args.collection)
             emit({"batch_id":root_id,"items":results})
             return int(any(r["status"] in {"failed","uncertain"} for r in results))
     return 0
@@ -361,6 +368,18 @@ def review_command(library: Library, args: argparse.Namespace) -> int:
 
 def execute(library: Library, args: argparse.Namespace) -> int:
     installation, db = library.installation,library.db
+    # Installation-wide commands retain the existing reference-only service
+    # contract until the scoped credential/scheduler slice is implemented.
+    if args.command in {"collections","auth","connectors","poll","status","operations"}:
+        if args.collection != "reference":
+            raise CoreError("this installation-wide command does not accept --collection")
+    if args.command == "collections":
+        if args.collection_action == "list":
+            emit({"items": list_collections(db)})
+        else:
+            emit({"id": create_collection(db,args.collection_id)})
+        return 0
+    actor = local_collection_actor(db,args.collection)
     if args.command in {"connectors","poll"}:
         from .connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
         from .connectors.base import ScheduleDefinition
@@ -402,13 +421,13 @@ def execute(library: Library, args: argparse.Namespace) -> int:
     # Planning must not execute existing recovery or modify the registry.
     if args.command == "delete":
         if args.plan:
-            result=plan_delete(library,LOCAL_OWNER,args.source_id)
+            result=plan_delete(library,actor,args.source_id,args.collection)
             emit(result)
             return int(not result["can_delete"])
-        emit(delete(library,LOCAL_OWNER,args.source_id,args.confirm))
+        emit(delete(library,actor,args.source_id,args.confirm,args.collection))
         return 0
     if args.command == "withdraw":
-        emit(withdraw(library,LOCAL_OWNER,args.source_id,args.version))
+        emit(withdraw(library,actor,args.source_id,args.version,args.collection))
         return 0
     if args.command == "status":
         from .core.status import status
@@ -420,50 +439,50 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         return 0
     library.recover()
     if args.command in {"save","stage"}:
-        return save_inputs(library, args)
+        return save_inputs(library, args, actor)
     elif args.command == "review":
-        return review_command(library,args)
+        return review_command(library,args,actor)
     elif args.command == "export":
-        result,update=prepare_export(library,LOCAL_OWNER,ExportOptions(
-            selection(args),args.timeline,args.query,args.tokens,args.raw,args.no_citations,args.new_since,args.checkpoint))
+        result,update=prepare_export(library,actor,ExportOptions(
+            selection(args),args.timeline,args.query,args.tokens,args.raw,args.no_citations,args.new_since,args.checkpoint),args.collection)
         sys.stdout.write(result.markdown)
         sys.stdout.flush()
         if update is not None:
-            commit_checkpoint(library,LOCAL_OWNER,update)
+            commit_checkpoint(library,actor,update,args.collection)
         print(json.dumps({k:v for k,v in asdict(result).items() if k!="markdown"}),file=sys.stderr)
     elif args.action == "list":
-        emit(library.list(LOCAL_OWNER))
+        emit(library.list(actor,args.collection))
     elif args.action == "withdrawn":
-        emit(withdrawn(library,LOCAL_OWNER))
+        emit(withdrawn(library,actor,args.collection))
     elif args.action == "search":
-        emit(Catalog(library).search(LOCAL_OWNER,selection(args),query=args.query,limit=args.limit,offset=args.offset))
+        emit(Catalog(library).search(actor,selection(args),args.collection,query=args.query,limit=args.limit,offset=args.offset))
     elif args.action == "authors":
-        emit(Catalog(library).authors(LOCAL_OWNER))
+        emit(Catalog(library).authors(actor,args.collection))
     elif args.action == "tags":
-        emit(Catalog(library).tags(LOCAL_OWNER))
+        emit(Catalog(library).tags(actor,args.collection))
     elif args.action == "reconcile":
-        result=Catalog(library).rebuild(LOCAL_OWNER)
+        result=Catalog(library).rebuild(actor,args.collection)
         emit(result)
         return 1 if result["issues"] else 0
     elif args.action == "tag-vocabulary":
         catalog=Catalog(library)
         if args.add or args.remove:
-            emit({"tags":catalog.configure_vocabulary(LOCAL_OWNER,tuple(parse_cli_tags(args.add or args.remove)),remove=bool(args.remove))})
+            emit({"tags":catalog.configure_vocabulary(actor,tuple(parse_cli_tags(args.add or args.remove)),remove=bool(args.remove),collection=args.collection)})
         else:
-            emit({"tags":catalog.vocabulary(LOCAL_OWNER)})
+            emit({"tags":catalog.vocabulary(actor,args.collection)})
     elif args.action == "metadata":
         edit=MetadataEdit(args.source_id,args.version,args.request_id or uuid4().hex,title=args.title,
             authors=() if args.clear_authors else tuple(args.author) if args.author is not None else None,
             tags=() if args.clear_tags else tuple(parse_cli_tags(args.tag)) if args.tag is not None else None,
             published_at=args.published_at,clear_date=args.clear_date)
-        emit(asdict(correct_metadata(library,LOCAL_OWNER,edit)))
+        emit(asdict(correct_metadata(library,actor,edit,args.collection)))
     elif args.action == "show":
-        sys.stdout.buffer.write(library.read_markdown(LOCAL_OWNER, args.source_id, version_id=args.version))
+        sys.stdout.buffer.write(library.read_markdown(actor, args.source_id, args.collection, version_id=args.version))
     elif args.action == "versions":
-        emit(library.versions(LOCAL_OWNER, args.source_id))
+        emit(library.versions(actor, args.source_id, args.collection))
     elif args.action == "alias":
-        library.add_alias(LOCAL_OWNER, args.source_id,
-                          SourceIdentity(args.namespace, args.external_id), args.evidence)
+        library.add_alias(actor, args.source_id,
+                          SourceIdentity(args.namespace, args.external_id), args.evidence, args.collection)
         emit({"source_id": args.source_id, "namespace": args.namespace,
               "external_id": args.external_id, "status": "registered"})
     return 0
@@ -473,6 +492,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser().parse_args(argv)
     try:
+        if args.command in {"serve","init","inspect"} and args.collection != "reference":
+            raise CoreError("this command does not accept --collection")
         if args.command == "serve":
             from .server.runtime import serve
             serve(args.installation,args.port,lan=args.lan)
