@@ -16,6 +16,7 @@ class TwitterAccount(Config):
     media: Literal["none","images","videos","all"] = "images"
     image_max_bytes: int = Field(default=8*1024**2,ge=1,le=25*1024**2)
     video_max_bytes: int = Field(default=25*1024**2,ge=1,le=25*1024**2)
+    include_thread: bool = True
     include_replies: bool = False
     admission: AdmissionPolicy | None = None
 
@@ -77,7 +78,7 @@ class TwitterConnector:
         account=config.accounts[account_index]
         page=fetch_page(account.author_url,begin=begin,end=context.end,
             count=min(config.page_size,context.limits.items),cursor=current,
-            include_replies=account.include_replies,media=account.media,
+            include_replies=account.include_replies,include_thread=account.include_thread,media=account.media,
             image_max_bytes=account.image_max_bytes,video_max_bytes=account.video_max_bytes,
             get=context.fetch,max_page_bytes=min(MAX_PAGE_BYTES,context.limits.bytes))
         discoveries=tuple(Discovery(
