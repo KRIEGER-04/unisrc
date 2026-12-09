@@ -98,10 +98,11 @@ def resolve_profile(request: AcquisitionRequest) -> str:
 
 
 def validate_request(request: AcquisitionRequest) -> str:
-    artifacts = (*request.evidence, *((request.file,) if request.file else ()))
+    artifacts = (*request.evidence, *request.observation_assets, *((request.file,) if request.file else ()))
     if any(len(a.data) > MAX_ARTIFACT_BYTES for a in artifacts) or sum(len(a.data) for a in artifacts) > MAX_PACKET_BYTES:
         raise CoreError("acquisition input exceeds byte budget")
-    if len({(a.role, a.name) for a in artifacts}) != len(artifacts):
+    if any(len({(a.role, a.name) for a in group}) != len(group)
+           for group in ((*request.evidence, *((request.file,) if request.file else ())), request.observation_assets)):
         raise ValueError("duplicate acquisition evidence role/name")
     profile = resolve_profile(request)
     if profile not in IMPLEMENTED:
@@ -116,6 +117,8 @@ def validate_request(request: AcquisitionRequest) -> str:
         feed_endpoint(request.locator)
     if any(a.role == "feed_response" for a in request.evidence) and profile not in {"feed", "podcast"}:
         raise ValueError("supplied feed response requires a feed or podcast profile")
+    if profile == "podcast" and request.podcast_transcript and any(a.role == "transcript" for a in request.evidence):
+        raise ValueError("select supplied or published transcript, not both")
     if profile == "feed" and any(a.role == "transcript" for a in request.evidence):
         raise ValueError("supplied episode transcript requires a podcast profile")
     if profile == "podcast" and request.episode is None:
@@ -163,6 +166,7 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
         "processor": PROCESSOR_REVISION, "profile": profile,
         "locator": request.locator, "file": request.file.manifest() if request.file else None,
         "evidence": [a.manifest() for a in request.evidence], "tags": request.tags,
+        "observation_assets": [a.manifest() for a in request.observation_assets],
         "preserve_layout": request.preserve_layout, "page_markers": request.page_markers,
         "sections": request.sections, "vision_model": request.vision_model,
         "language": request.language, "transcription_model": request.transcription_model,
@@ -203,9 +207,11 @@ def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacke
     if profile in {"feed", "podcast"}:
         packets = feed(request, podcast=profile == "podcast")
         extras = tuple(a for a in request.evidence if a.role not in {"feed_response", "transcript"})
-        return tuple(replace(p, metadata=replace(p.metadata, tags=request.tags), assets=(*p.assets, *extras)) for p in packets)
+        return tuple(replace(p, metadata=replace(p.metadata, tags=request.tags), assets=(*p.assets, *extras),
+                             observation_assets=(*p.observation_assets, *request.observation_assets)) for p in packets)
     if profile in VISION_PROFILES:
-        return tuple(replace(p, metadata=replace(p.metadata, tags=request.tags), assets=(*p.assets, *request.evidence))
+        return tuple(replace(p, metadata=replace(p.metadata, tags=request.tags), assets=(*p.assets, *request.evidence),
+                             observation_assets=(*p.observation_assets, *request.observation_assets))
                      for p in screenshot(request, profile))
     if profile == "bookmark":
         assert request.locator is not None
@@ -237,7 +243,6 @@ def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacke
                               page_markers=request.page_markers, sections=request.sections)
     consumed = {"youtube": {"caption"}, "publication": {"provider_record"}, "reddit": {"provider_record"}}.get(profile, set())
     evidence = tuple(a for a in request.evidence if a.role not in consumed)
-    observations = tuple(a for a in evidence if a.role == "provider_response" and a.name == "feed.xml")
-    assets = tuple(a for a in evidence if a not in observations)
     return replace(packet, metadata=replace(packet.metadata, tags=request.tags),
-                   assets=(*packet.assets, *assets), observation_assets=(*packet.observation_assets, *observations))
+                   assets=(*packet.assets, *evidence),
+                   observation_assets=(*packet.observation_assets, *request.observation_assets))

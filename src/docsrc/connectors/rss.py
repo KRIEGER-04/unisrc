@@ -140,7 +140,8 @@ class RSSConnector:
                 admission = AdmissionPolicy.STAGE
             if config.acquisition != "provider_record" and metadata.source_url and not retracted:
                 item = AcquisitionRequest(metadata.source_url,
-                    "auto" if config.acquisition == "fetch_link" else "bookmark", (artifact, feed_evidence))
+                    "auto" if config.acquisition == "fetch_link" else "bookmark",
+                    observation_assets=(artifact, feed_evidence))
             else:
                 if config.acquisition != "provider_record":
                     admission = AdmissionPolicy.STAGE

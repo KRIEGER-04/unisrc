@@ -219,6 +219,21 @@ class ProviderTest(unittest.TestCase):
                 acquire(lib,LOCAL_OWNER,self.command("tombstone",FEED_URL))
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["version_id"],first.items[0].version_id)
 
+    def test_feed_link_retrieval_does_not_confuse_discovery_with_target_record(self):
+        raw = b"<rss><channel><item><guid>paper</guid><title>Paper</title><link>" + PUBMED.encode() + b"</link></item></channel></rss>"
+        now = datetime.now(UTC)
+        context = PollContext("fixture",None,now,now+timedelta(seconds=60),now,now,
+                              "available",AdmissionPolicy.AUTO_SAVE,PollLimits(),lambda *_:raw)
+        discovery = RSSConnector().poll(RSSSettings(endpoint=FEED_URL,acquisition="fetch_link"),context).items[0]
+        self.assertEqual(discovery.input.evidence,())
+        self.assertEqual(len(discovery.input.observation_assets),2)
+        with open_installation(self.state) as (i,db), patch("docsrc.acquisition.providers.fetch",return_value=XML) as fetch:
+            lib=Library(i,db)
+            receipt=acquire(lib,LOCAL_OWNER,IntakeRequest("linked","reference",AdmissionPolicy.AUTO_SAVE,discovery.input))
+            fetch.assert_called_once()
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,receipt.source_id,receipt.version_id,"provider_record","pubmed.xml"),XML)
+            self.assertEqual(lib.read_observation_artifact(LOCAL_OWNER,"reference","linked","provider_response","feed.xml"),raw)
+
     def test_cli_supplied_record(self):
         path=self.root/"record.xml"
         path.write_bytes(XML)

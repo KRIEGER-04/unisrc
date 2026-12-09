@@ -159,6 +159,7 @@ class AcquisitionRequest:
     continuous_context: bool = False
     episode: str | None = None
     podcast_transcript: bool = False
+    observation_assets: tuple[Artifact, ...] = ()
 
     def __post_init__(self) -> None:
         if (self.locator is None) == (self.file is None):
@@ -171,7 +172,7 @@ class AcquisitionRequest:
             raise ValueError("invalid acquisition profile")
         if len(self.tags) > 100 or any(not t.strip() or len(t.encode()) > 512 for t in self.tags):
             raise ValueError("invalid acquisition tags")
-        if len(self.evidence) > 63 or not all(isinstance(a, Artifact) for a in self.evidence):
+        if len(self.evidence) + len(self.observation_assets) > 63 or not all(isinstance(a, Artifact) for a in (*self.evidence, *self.observation_assets)):
             raise ValueError("invalid acquisition evidence")
         if self.vision_model is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:+-]{1,120}", self.vision_model):
             raise ValueError("vision model must be an explicit provider/model name")
