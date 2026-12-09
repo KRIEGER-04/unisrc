@@ -22,7 +22,8 @@ MEDIA_TYPES = {
 }
 
 
-def tweet(locator: str) -> DocumentPacket:
+def tweet(locator: str, *, record: Artifact | None = None, media_mode: str = "all",
+          image_max_bytes: int = MAX_ARTIFACT_BYTES, video_max_bytes: int = MAX_ARTIFACT_BYTES) -> DocumentPacket:
     status_id = live_status_id(locator)
     started = time.monotonic()
     remaining = MAX_PACKET_BYTES - 8 * 1024 * 1024
@@ -30,21 +31,22 @@ def tweet(locator: str) -> DocumentPacket:
     rate_limit: HTTPError | None = None
     media: dict[str, Artifact] = {}
 
-    def transport(url: str, *, media: bool = False, retries: int = 2) -> bytes:
+    def transport(url: str, *, media: bool = False, retries: int = 2, limit: int | None = None) -> bytes:
         nonlocal remaining, requests, rate_limit
         if rate_limit is not None:
             raise rate_limit
         if requests >= MAX_REQUESTS or remaining <= 0 or time.monotonic() - started > 120:
             raise CoreError("tweet acquisition budget exhausted")
         requests += 1
+        cap=min(remaining,MAX_ARTIFACT_BYTES,limit if limit is not None else MAX_ARTIFACT_BYTES)
         try:
             data = live_http(url, media=media, retries=retries,
-                             limit=min(remaining, MAX_ARTIFACT_BYTES))
+                             limit=cap)
         except HTTPError as exc:
             if exc.code == 429:
                 rate_limit = exc
             raise
-        if not data or len(data) > min(remaining, MAX_ARTIFACT_BYTES):
+        if not data or len(data) > cap:
             raise CoreError("tweet response exceeds budget or is empty")
         remaining -= len(data)
         return data
@@ -72,13 +74,19 @@ def tweet(locator: str) -> DocumentPacket:
         return f"[Media not archived](<{url}>)"
 
     now = datetime.now(timezone.utc)
-    settings = dict(LIVE_TWEET_SETTINGS, mediaWidth=0)
+    kinds={"none":(),"images":("image",),"videos":("video",),"all":("image","video")}[media_mode]
+    settings = dict(LIVE_TWEET_SETTINGS, mediaWidth=0, downloadMediaKinds=kinds,
+                    imageMaxBytes=image_max_bytes,videoMaxBytes=video_max_bytes)
+    if record is not None:
+        # Timeline objects already contain focal text/quotes. Avoid per-status
+        # translation or thread requests, and never claim complete threads.
+        settings["translateToLanguage"]=""
     fetcher = LiveTweetFetcher(
         settings, transport=transport, archive_media=archive, embed_local=embed_local,
         clock=now.isoformat, warn=lambda _message: None,
         escape_text=markdown_text, remote_embed=remote_embed,
     )
-    data = fetcher.fetch(locator)
+    data = fetcher.fetch(locator) if record is None else fetcher.from_timeline(locator,json.loads(record.data))
     if live_status_id(data["url"]) != status_id:
         raise ValueError("tweet identity changed during acquisition")
     capture = data["capture"]
@@ -93,8 +101,12 @@ def tweet(locator: str) -> DocumentPacket:
     author_label = author_label.encode()[:512].decode("utf-8", "ignore")
     url = f"https://x.com/{key or 'i'}/status/{status_id}"
     body = "\n\n".join(data["thread_texts"])
+    if capture["provider"] == "fxtwitter-timeline":
+        body += "\n\n> Timeline capture: focal post and available embedded context; thread completeness not verified."
     if capture["provider"] == "oembed":
         body = markdown_text(body) + "\n\n> Partial capture: oEmbed may omit media or truncate text."
+    if any(m.get("skipped") for m in capture["media"]):
+        body += "\n\n> Some media retained as links according to download policy."
     if any(m.get("error") for m in capture["media"]):
         body += "\n\n> Media archive incomplete. Available attachments are retained."
     if not body.strip():
