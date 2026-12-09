@@ -11,7 +11,26 @@ A lightweight document acquisition and library application for personal use and 
 
 [Technical design](docs/DESIGN.md) · [Acquisition profiles](docs/ACQUISITION.md) · [Connector contract](docs/CONNECTORS.md) · [Implementation plan](docs/IMPLEMENTATION.md) · [Installation target](deploy/README.md)
 
-Implementation is in development. The acquisition modules and their tests are in tools/ and tests/; service assets and the browser client are in src/docsrc/server/static/ and clients/firefox/. The intended workflow is:
+Implementation is in development.
+
+### Currently available (first U1/U2 slice)
+
+Install with `pip install -e .` (Python 3.12+). The unified CLI now supports a private installation, saving supplied UTF-8 Markdown/text and explicit bookmarks, verified Markdown reads, and registry status:
+
+```sh
+docsrc --installation /path/to/private-state init --library /path/to/library
+docsrc --installation /path/to/private-state save note.md
+docsrc --installation /path/to/private-state save https://example.org/ --bookmark
+docsrc --installation /path/to/private-state library list
+docsrc --installation /path/to/private-state library show SOURCE_ID
+docsrc --installation /path/to/private-state status
+```
+
+The first slice registers initial versions and exact duplicate/replayed saves. Changed revisions fail closed pending version replacement; other acquisition profiles, staging, service and delivery are not wired into this CLI yet. Do not point it at an existing production library for development tests.
+
+### Intended workflow
+
+ The acquisition modules and their tests are in tools/ and tests/; service assets and the browser client are in src/docsrc/server/static/ and clients/firefox/. The intended workflow is:
 
 ```sh
 docsrc init

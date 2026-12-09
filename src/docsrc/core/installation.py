@@ -1,0 +1,198 @@
+"""Private installation binding and one local writer authority."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import sys
+from typing import Iterator
+from uuid import uuid4
+
+from .commands import Conflict, CoreError, IntegrityError
+from .filesystem import checked_dir, fsync_dir, read_regular, write_new
+from .schema import SCHEMA, SCHEMA_VERSION
+
+
+def default_state() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/Docsrc"
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "docsrc"
+
+
+def default_library() -> Path:
+    return Path.home() / "Documents/Docsrc"
+
+
+def normalized_root(path: Path) -> Path:
+    path = path.expanduser()
+    if path.is_symlink():
+        raise Conflict("installation and library roots cannot be symlinks")
+    return path.resolve()
+
+
+def ensure_separate(state: Path, library: Path) -> None:
+    if state == library or state in library.parents or library in state.parents:
+        raise Conflict("state and library roots must not overlap")
+
+
+@contextmanager
+def writer_lock(state: Path) -> Iterator[None]:
+    checked_dir(state)
+    if state.stat().st_uid != os.getuid() or state.stat().st_mode & 0o077:
+        raise CoreError("state directory must be private and owned by the current user")
+    fd = os.open(state / "instance.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise IntegrityError("invalid installation lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Conflict("installation writer is active; no competing local write") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def connect(state: Path, *, create: bool = False) -> sqlite3.Connection:
+    path = state / "registry.sqlite3"
+    if create and not path.exists():
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+            fsync_dir(state)
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise IntegrityError("registry is not a regular file")
+    except FileNotFoundError as exc:
+        raise CoreError("installation is not initialized; run docsrc init") from exc
+    db = sqlite3.connect(path, timeout=5)
+    db.row_factory = sqlite3.Row
+    try:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=FULL")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if create and version == 0:
+            db.executescript(SCHEMA)
+            db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            db.commit()
+        elif version != SCHEMA_VERSION:
+            raise CoreError("unsupported registry schema version")
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+@dataclass(frozen=True)
+class Installation:
+    id: str
+    state: Path
+    library: Path
+
+    @property
+    def work(self) -> Path:
+        return self.state / "work"
+
+    @property
+    def marker(self) -> Path:
+        return self.library / ".docsrc/installation.json"
+
+    def verify_binding(self) -> None:
+        ensure_separate(self.state, self.library)
+        checked_dir(self.library)
+        checked_dir(self.library / ".docsrc")
+        checked_dir(self.work)
+        if read_regular(self.marker, 4096) != marker_bytes(self.id):
+            raise Conflict("library belongs to another installation")
+
+
+def marker_bytes(id: str) -> bytes:
+    return (json.dumps({"installation_id": id}, sort_keys=True) + "\n").encode()
+
+
+def prevent_nested_libraries(library: Path) -> None:
+    for parent in library.parents:
+        if os.path.lexists(parent / ".docsrc/installation.json"):
+            raise Conflict("library overlaps an existing managed root")
+    for directory, dirs, _ in os.walk(library, followlinks=False):
+        if Path(directory) != library and os.path.lexists(Path(directory) / ".docsrc/installation.json"):
+            raise Conflict("library contains another managed root")
+        dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(directory) / d).is_symlink()]
+
+
+def initialize(state: Path, library: Path | None = None) -> Installation:
+    state = normalized_root(state)
+    if library is not None:
+        ensure_separate(state, normalized_root(library))
+    for parent in state.parents:
+        if os.path.lexists(parent / ".docsrc/installation.json"):
+            raise Conflict("state directory cannot be inside a managed library")
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with writer_lock(state):
+        db = connect(state, create=True)
+        try:
+            row = db.execute("SELECT id, library, bound FROM installation WHERE singleton=1").fetchone()
+            if row:
+                chosen = normalized_root(Path(row["library"]))
+                if library is not None and normalized_root(library) != chosen:
+                    raise Conflict("installation already has a different library")
+                installation = Installation(row["id"], state, chosen)
+                if row["bound"]:
+                    installation.verify_binding()
+                    return installation
+            else:
+                chosen = normalized_root(library or default_library())
+                ensure_separate(state, chosen)
+                chosen.mkdir(parents=True, exist_ok=True)
+                checked_dir(chosen)
+                prevent_nested_libraries(chosen)
+                if os.path.lexists(chosen / ".docsrc/installation.json"):
+                    raise Conflict("library already belongs to an installation")
+                installation = Installation(uuid4().hex, state, chosen)
+                with db:
+                    db.execute("INSERT INTO installation (singleton,id,library) VALUES (1, ?, ?)",
+                               (installation.id, str(chosen)))
+                    db.execute("INSERT INTO collections VALUES ('reference')")
+            ensure_separate(state, installation.library)
+            checked_dir(installation.library)
+            checked_dir(installation.library / ".docsrc", create=True)
+            checked_dir(installation.work, create=True)
+            if not os.path.lexists(installation.marker):
+                try:
+                    write_new(installation.marker, marker_bytes(installation.id))
+                except FileExistsError:
+                    pass
+            installation.verify_binding()
+            with db:
+                db.execute("UPDATE installation SET bound=1 WHERE singleton=1")
+            return installation
+        finally:
+            db.close()
+
+
+@contextmanager
+def open_installation(state: Path) -> Iterator[tuple[Installation, sqlite3.Connection]]:
+    state = normalized_root(state)
+    if not state.is_dir():
+        raise CoreError("installation is not initialized; run docsrc init")
+    with writer_lock(state):
+        db = connect(state)
+        try:
+            row = db.execute("SELECT id, library, bound FROM installation WHERE singleton=1").fetchone()
+            if row is None or not row["bound"]:
+                raise CoreError("installation is not initialized; run docsrc init")
+            installation = Installation(row["id"], state, Path(row["library"]))
+            installation.verify_binding()
+            yield installation, db
+        finally:
+            db.close()

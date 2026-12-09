@@ -5,6 +5,9 @@ description = "Private document acquisition and library application"
 requires-python = ">=3.12"
 dependencies = ["pydantic==2.14.4"]
 
+[project.scripts]
+docsrc = "docsrc.cli:main"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
