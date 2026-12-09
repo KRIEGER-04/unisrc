@@ -78,6 +78,14 @@ def create_group(library: Library, actor: Actor, command: IntakeRequest, binding
             source,_,_=choose_source(library,command.collection,packet,source)
             if source is not None:
                 require_active(library.db,source["id"],command.collection)
+    if cached is not None:
+        for entry in cached:
+            identity=SourceIdentity(**entry["identity"])
+            require_identity(library.db,command.collection,identity)
+            owner=library.db.execute("SELECT source_id FROM versions WHERE id=?",(entry["cached_version"],)).fetchone()
+            if owner is None:
+                raise IntegrityError("cached acquisition version is missing")
+            require_active(library.db,owner["source_id"],command.collection)
     work_id, plan = _store_packets(library, packets) if packets is not None else (None, cached)
     assert plan
     args = (actor.id, command.collection, command.request_id)

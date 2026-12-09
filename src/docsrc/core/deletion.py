@@ -136,6 +136,8 @@ def _linked_staging(library: Library, collection: str, source_id: str, identitie
     db=library.db
     candidates=[]
     directories=[]
+    originals={r[0] for r in db.execute("""SELECT DISTINCT a.sha256 FROM artifacts a
+        JOIN versions v ON v.id=a.version_id WHERE v.source_id=? AND a.role='original'""",(source_id,))}
     for row in db.execute("""SELECT * FROM stage_candidates WHERE collection=? AND state IN ('inbox','filtered')
                             ORDER BY id""",(collection,)).fetchall():
         payloads=db.execute("SELECT * FROM stage_payloads WHERE candidate_id=? ORDER BY id",(row["id"],)).fetchall()
@@ -157,6 +159,9 @@ def _linked_staging(library: Library, collection: str, source_id: str, identitie
                     request=decode_request(library.installation.staging/payload["id"],plan["request"])
                     hint=acquisition_identity(request)
                     linked |= hint in identities
+                    if (hint is None and request.file is not None and request.file.digest in originals
+                            and row["prepared_payload"] is None):
+                        blockers.append("unacquired candidate "+row["id"]+" shares exact source evidence; review or discard explicitly")
             if not linked:
                 continue
             if mixed:

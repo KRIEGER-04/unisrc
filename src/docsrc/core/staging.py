@@ -205,7 +205,9 @@ class Staging:
             raise CoreError("unknown collection")
         request = command.input
         if isinstance(request, AcquisitionRequest):
-            validate_request(request)
+            profile=validate_request(request)
+            if profile not in {"audio","video"}:
+                require_cache(self.db,command.collection,acquisition_cache_key(request,profile))
             from docsrc.acquisition.identity_hint import acquisition_identity
             hint = acquisition_identity(request)
             if hint is not None:
