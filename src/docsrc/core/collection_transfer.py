@@ -45,7 +45,8 @@ DIRECT = (
     "staging_limits", "stage_payloads", "stage_candidates", "stage_requests",
     "review_requests", "lifecycle_events", "suppressed_identities",
     "suppressed_acquisitions", "revoked_requests", "deletion_operations",
-    "capture_requests", "connector_instances",
+    "capture_requests", "connector_instances", "delivery_events",
+    "consumer_subscriptions", "consumer_deliveries",
 )
 SCOPE = {
     "collections": "id=?",
@@ -61,7 +62,7 @@ SCOPE = {
     "replacement_cleanup": "operation_id IN (SELECT operation_id FROM requests WHERE collection=?)",
 }
 EXCLUDED = {
-    "installation", "service_credentials", "collection_transfers",
+    "installation", "service_credentials", "collection_transfers", "consumer_credentials",
     "library_catalog", "library_authors", "library_tags", "library_keywords",
 }
 
@@ -116,6 +117,10 @@ def _check_quiescent(db: sqlite3.Connection, collection: str) -> list[str]:
         ("""SELECT 1 FROM connector_runtime r JOIN connector_instances i ON i.id=r.instance_id
             WHERE i.collection=? AND r.lease_until IS NOT NULL""",
          "connector lease must be cleared"),
+        ("SELECT 1 FROM consumer_subscriptions WHERE collection=? AND state='active'",
+         "pause all consumer subscriptions before transfer"),
+        ("SELECT 1 FROM consumer_deliveries WHERE collection=? AND state='leased'",
+         "clear consumer leases before transfer"),
         ("SELECT 1 FROM review_requests WHERE collection=? AND status='pending'",
          "unfinished review request"),
         ("SELECT 1 FROM sources WHERE collection=? AND visibility='deleting'",
