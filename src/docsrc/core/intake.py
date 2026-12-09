@@ -19,6 +19,7 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
     if command.admission != AdmissionPolicy.AUTO_SAVE or not isinstance(command.input, AcquisitionRequest):
         raise CoreError("acquisition requires an authorized Save request")
     library.recover()
+    library.require_promotion_fence(command.collection)
     request = command.input
     if request.vision_model is not None and not actor.can_use_hosted_vision:
         raise CoreError("hosted vision is not authorized for this actor")

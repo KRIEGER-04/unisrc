@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 from typing import Any, TYPE_CHECKING
 from uuid import uuid4
 
@@ -108,6 +109,8 @@ class Staging:
             raise CoreError("staging capacity exceeded; review or discard existing candidates")
         payload_id = uuid4().hex
         directory = self.root / payload_id
+        if os.path.lexists(directory):
+            raise IntegrityError("staging scratch path is already occupied")
         # Intent precedes creation. An interrupted writer owns this private
         # scratch directory; no unregistered library path is ever adopted.
         with self.db:
@@ -263,8 +266,12 @@ class Staging:
             outputs = []
             # Bounded aggregate preview, not one unbounded body per packet.
             remaining = 8192
-            for item in plan["packets"]:
+            result["output_count"] = len(plan["packets"])
+            for item in plan["packets"] if preview else plan["packets"][:5]:
                 output = {k: item[k] for k in ("identity", "metadata", "coverage", "provenance")}
+                if not preview:
+                    output["metadata"] = {**item["metadata"], "authors": item["metadata"]["authors"][:8]}
+                    output["provenance"] = {"producer":item["provenance"]["producer"]}
                 if preview:
                     m = item["markdown"]
                     data = verify(directory / m["sha256"], m["sha256"], m["size"])
@@ -391,6 +398,7 @@ class Staging:
             baseline = self._baseline(collection,packets)
             if action == "promote":
                 actor.require(collection,save=True)
+                self.library.require_promotion_fence(collection)
                 if baseline != json.loads(row["baseline"]):
                     raise Conflict("accepted source changed since review; refresh and review again")
 
@@ -452,7 +460,7 @@ class Staging:
         for command in commands:
             try:
                 results.append(asdict(self.review(actor,command,collection)))
-            except (CoreError,ValueError,OSError) as exc:
+            except (CoreError,ValueError,OSError,sqlite3.Error) as exc:
                 results.append({"candidate_id":command.candidate_id,"request_id":command.request_id,
-                                "status":"uncertain" if isinstance(exc,(IntegrityError,OSError)) else "failed","error":str(exc)})
+                                "status":"uncertain" if isinstance(exc,(IntegrityError,OSError,sqlite3.Error)) else "failed","error":str(exc)})
         return results
