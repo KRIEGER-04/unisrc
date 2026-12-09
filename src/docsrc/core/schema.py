@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -112,6 +112,20 @@ CREATE TABLE IF NOT EXISTS observations (
     PRIMARY KEY (actor, collection, request_id),
     FOREIGN KEY (actor, collection, request_id) REFERENCES requests(actor, collection, id)
 );
+CREATE TABLE IF NOT EXISTS observation_artifacts (
+    actor TEXT NOT NULL,
+    collection TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    name TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size INTEGER NOT NULL CHECK (size >= 0),
+    PRIMARY KEY (actor, collection, request_id, role, name),
+    FOREIGN KEY (actor, collection, request_id) REFERENCES observations(actor, collection, request_id)
+);
+CREATE INDEX IF NOT EXISTS observation_artifacts_by_path ON observation_artifacts(path);
 CREATE TABLE IF NOT EXISTS save_intents (
     id TEXT PRIMARY KEY REFERENCES requests(operation_id),
     plan TEXT NOT NULL

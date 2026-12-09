@@ -72,7 +72,7 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(len(new.items), 1)
         self.assertIsInstance(new.items[0].input, AcquisitionRequest)
         self.assertEqual(new.items[0].input.locator, "https://example.org/1")
-        self.assertTrue(new.items[0].input.evidence)
+        self.assertTrue(new.items[0].input.observation_assets)
         with self.assertRaises(ValueError):
             connector.poll(cfg, context(lambda *a: b"<!DOCTYPE feed><feed/>"))
 

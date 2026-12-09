@@ -129,11 +129,13 @@ class DocumentPacket:
     assets: tuple[Artifact, ...]
     coverage: Coverage
     provenance: Provenance
+    observation_assets: tuple[Artifact, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.markdown, bytes) or not self.markdown.decode("utf-8").strip():
             raise ValueError("expected nonempty UTF-8 Markdown")
-        if len({(a.role, a.name) for a in self.assets}) != len(self.assets):
+        if any(len({(a.role, a.name) for a in group}) != len(group)
+               for group in (self.assets, self.observation_assets)):
             raise ValueError("duplicate artifact role/name")
         if self.coverage not in {"metadata_only", "feed_item_only", "bibliographic_record",
                                  "bookmark", "excerpt", "partial", "full_text", "transcript", "image"}:
@@ -155,6 +157,9 @@ class AcquisitionRequest:
     language: str | None = None
     transcription_model: str | None = None
     continuous_context: bool = False
+    episode: str | None = None
+    podcast_transcript: bool = False
+    observation_assets: tuple[Artifact, ...] = ()
 
     def __post_init__(self) -> None:
         if (self.locator is None) == (self.file is None):
@@ -167,13 +172,15 @@ class AcquisitionRequest:
             raise ValueError("invalid acquisition profile")
         if len(self.tags) > 100 or any(not t.strip() or len(t.encode()) > 512 for t in self.tags):
             raise ValueError("invalid acquisition tags")
-        if len(self.evidence) > 63 or not all(isinstance(a, Artifact) for a in self.evidence):
+        if len(self.evidence) + len(self.observation_assets) > 63 or not all(isinstance(a, Artifact) for a in (*self.evidence, *self.observation_assets)):
             raise ValueError("invalid acquisition evidence")
         if self.vision_model is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:+-]{1,120}", self.vision_model):
             raise ValueError("vision model must be an explicit provider/model name")
         if self.language is not None and not re.fullmatch(r"[A-Za-z]{2,32}(?:[- ][A-Za-z0-9]{1,32}){0,3}", self.language):
             raise ValueError("invalid language option")
+        if self.episode is not None and (not self.episode.strip() or len(self.episode.encode()) > 2048 or any(ord(c) < 32 for c in self.episode)):
+            raise ValueError("invalid episode identifier")
         if self.transcription_model is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.transcription_model):
             raise ValueError("transcription model must be a configured local model name")
-        if not all(isinstance(flag, bool) for flag in (self.reprocess, self.preserve_layout, self.page_markers, self.sections, self.continuous_context)):
+        if not all(isinstance(flag, bool) for flag in (self.reprocess, self.preserve_layout, self.page_markers, self.sections, self.continuous_context, self.podcast_transcript)):
             raise ValueError("invalid acquisition option")

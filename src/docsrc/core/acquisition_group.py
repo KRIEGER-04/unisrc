@@ -25,7 +25,7 @@ def _json(value: object) -> str:
 
 
 def _store_packets(library: Library, packets: tuple[DocumentPacket, ...]) -> tuple[str, list[dict]]:
-    if not 1 <= len(packets) <= 16 or len({p.identity for p in packets}) != len(packets):
+    if not 1 <= len(packets) <= 100 or len({p.identity for p in packets}) != len(packets):
         raise CoreError("invalid multi-document result count or duplicate identity")
     blobs: dict[str, bytes] = {}
     plan = []
@@ -41,6 +41,8 @@ def _store_packets(library: Library, packets: tuple[DocumentPacket, ...]) -> tup
             "provenance": {**asdict(packet.provenance), "observed_at": packet.provenance.observed_at.isoformat()},
             "assets": [{"role": a.role, "name": a.name, "media_type": a.media_type, **store(a.data)}
                        for a in packet.assets],
+            "observation_assets": [{"role": a.role, "name": a.name, "media_type": a.media_type, **store(a.data)}
+                                   for a in packet.observation_assets],
         })
     if sum(map(len, blobs.values())) > MAX_PACKET_BYTES:
         raise CoreError("multi-document result exceeds private byte budget")
@@ -65,6 +67,7 @@ def _read_packet(work: Path, plan: dict) -> DocumentPacket:
         read(plan["markdown"]),
         tuple(Artifact(a["role"], a["name"], a["media_type"], read(a)) for a in plan["assets"]),
         plan["coverage"], Provenance(p["producer"], datetime.fromisoformat(p["observed_at"]), p["detail"]),
+        tuple(Artifact(a["role"], a["name"], a["media_type"], read(a)) for a in plan["observation_assets"]),
     )
 
 

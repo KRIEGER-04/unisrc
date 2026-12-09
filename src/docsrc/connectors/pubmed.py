@@ -12,9 +12,9 @@ from pydantic import Field
 
 from docsrc.acquisition.render import markdown_text
 from docsrc.core.models import (
-    Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, sha256,
+    Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity,
 )
-from .base import Config, Discovery, PollContext, PollResult
+from .base import Config, Discovery, Fetcher, PollContext, PollResult
 
 HOST = "eutils.ncbi.nlm.nih.gov"
 EFETCH = f"https://{HOST}/entrez/eutils/efetch.fcgi"
@@ -51,14 +51,23 @@ def _text(node: ET.Element | None) -> str:
     return " ".join("".join(node.itertext()).split()) if node is not None else ""
 
 
-def parse_record(pmid: str, raw: bytes, observed_at: datetime) -> DocumentPacket:
+def record_doi(entry: ET.Element) -> str | None:
+    ids = entry.findall("PubmedData/ArticleIdList/ArticleId")
+    dois = {normalized_doi(n.text or "") for n in ids if n.get("IdType") == "doi"} - {None}
+    return next(iter(dois)) if len(dois) == 1 else None
+
+
+def parse_record(pmid: str, raw: bytes, observed_at: datetime, *, expected_doi: str | None = None) -> DocumentPacket:
     checked_pmid(pmid)
     if not raw or len(raw) > MAX_RECORD:
         raise ValueError("invalid PubMed record size")
     text = raw.decode("utf-8-sig")
     if "<!ENTITY" in text:
         raise ValueError("embedded XML entities are unsupported")
-    root = ET.fromstring(text)
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise ValueError("invalid PubMed XML") from exc
     entries = root.findall("PubmedArticle")
     if root.tag != "PubmedArticleSet" or len(entries) != 1 or len(root) != 1:
         raise ValueError("expected exactly one PubMed journal record")
@@ -68,8 +77,9 @@ def parse_record(pmid: str, raw: bytes, observed_at: datetime) -> DocumentPacket
     ids = entry.findall("PubmedData/ArticleIdList/ArticleId")
     if any(n.text != pmid for n in ids if n.get("IdType") == "pubmed"):
         raise ValueError("inconsistent PubMed identifiers")
-    dois = {normalized_doi(n.text or "") for n in ids if n.get("IdType") == "doi"} - {None}
-    doi = next(iter(dois)) if len(dois) == 1 else None
+    doi = record_doi(entry)
+    if expected_doi is not None and doi != expected_doi:
+        raise ValueError("PubMed DOI evidence does not match the requested DOI")
     article = entry.find("MedlineCitation/Article")
     title = _text(article.find("ArticleTitle")) if article is not None else ""
     title = title.encode()[:2048].decode("utf-8", "ignore").strip() or f"PubMed {pmid}"
@@ -103,6 +113,14 @@ def parse_record(pmid: str, raw: bytes, observed_at: datetime) -> DocumentPacket
         "bibliographic_record", Provenance("pubmed_efetch", observed_at))
 
 
+def fetch_record(pmid: str, get: Fetcher, observed_at: datetime,
+                 *, expected_doi: str | None = None) -> DocumentPacket:
+    checked_pmid(pmid)
+    raw = get(EFETCH + "?" + urlencode({"db": "pubmed", "id": pmid,
+              "retmode": "xml"}), MAX_RECORD, HOST)
+    return parse_record(pmid, raw, observed_at, expected_doi=expected_doi)
+
+
 class PubMedSettings(Config):
     query: str = Field(min_length=1, max_length=1024)
 
@@ -130,9 +148,7 @@ class PubMedConnector:
         for pmid in ids:
             checked_pmid(pmid)
             time.sleep(0.35)
-            raw = context.fetch(EFETCH + "?" + urlencode({"db": "pubmed", "id": pmid,
-                "retmode": "xml"}), MAX_RECORD, HOST)
-            packet = parse_record(pmid, raw, context.end)
-            result.append(Discovery(pmid, sha256(raw), context.end, packet.identity,
+            packet = fetch_record(pmid, context.fetch, context.end)
+            result.append(Discovery(pmid, packet.assets[0].digest, context.end, packet.identity,
                 packet.metadata, context.admission_default, packet))
         return PollResult(tuple(result), None, "provider_window")
