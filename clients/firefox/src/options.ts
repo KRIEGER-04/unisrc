@@ -1,5 +1,5 @@
 import { baseUrl, permissionPattern, validateOptions, validateToken, type Options } from './contracts.js';
-import { $, val, checked, notice, action, call, setOptions, hide, type ViewState } from './ui.js';
+import { $, val, checked, notice, action, call, setOptions, hide, text, type ViewState } from './ui.js';
 let state: ViewState = {connected:false};
 function show(s: ViewState) {
     state=s;
