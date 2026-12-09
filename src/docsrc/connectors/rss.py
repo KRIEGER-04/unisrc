@@ -20,6 +20,7 @@ DC = "{http://purl.org/dc/elements/1.1/}"
 TOMBSTONE = "{http://purl.org/atompub/tombstones/1.0}deleted-entry"
 MAX_FEED = 1024 * 1024
 MAX_ITEM = 512 * 1024
+PODCAST = "{https://podcastindex.org/namespace/1.0}"
 
 
 class RSSSettings(Config):
@@ -55,6 +56,36 @@ def _bounded(text: str, limit: int = 512) -> str:
     return text.encode()[:limit].decode("utf-8", "ignore").strip()
 
 
+def item_key(node: ET.Element) -> str:
+    key = node.findtext("guid") or node.findtext(ATOM + "id") or node.get("ref") or node.findtext("link")
+    if not key or not key.strip() or len(key.encode()) > 2048 or any(ord(c) < 32 for c in key):
+        raise ValueError("missing bounded feed identity")
+    return key
+
+
+def feed_nodes(raw: bytes, limit: int = 100) -> list[ET.Element]:
+    if not raw or len(raw) > MAX_FEED:
+        raise ValueError("feed exceeds byte budget")
+    text = raw.decode("utf-8-sig")
+    if "<!DOCTYPE" in text or "<!ENTITY" in text:
+        raise ValueError("unsupported feed declaration")
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise ValueError("invalid feed XML") from exc
+    if root.tag == "rss" and root.find("channel") is not None:
+        nodes = root.findall("channel/item")
+    elif root.tag == ATOM + "feed":
+        nodes = [n for n in root if n.tag in {ATOM + "entry", TOMBSTONE}]
+    else:
+        raise ValueError("unrecognized feed")
+    if len(nodes) > min(limit, 100):
+        raise ValueError("feed exceeds batch budget")
+    if len({item_key(node) for node in nodes}) != len(nodes):
+        raise ValueError("ambiguous duplicate feed identity")
+    return nodes
+
+
 def _details(node: ET.Element) -> tuple[DocumentMetadata, str, bool]:
     authors = tuple(dict.fromkeys(_bounded(n.text.strip()) for n in
         node.findall("author") + node.findall(DC + "creator") + node.findall(ATOM + "author/" + ATOM + "name")
@@ -85,28 +116,13 @@ class RSSConnector:
 
     def poll(self, config: RSSSettings, context: PollContext) -> PollResult:
         raw = context.fetch(config.endpoint, MAX_FEED, urlsplit(config.endpoint).hostname or "")
-        if not raw or len(raw) > MAX_FEED:
-            raise ValueError("feed exceeds byte budget")
-        text = raw.decode("utf-8-sig")
-        if "<!DOCTYPE" in text or "<!ENTITY" in text:
-            raise ValueError("unsupported feed declaration")
-        root = ET.fromstring(text)
-        if root.tag == "rss" and root.find("channel") is not None:
-            nodes = root.findall("channel/item")
-        elif root.tag == ATOM + "feed":
-            nodes = [n for n in root if n.tag in {ATOM + "entry", TOMBSTONE}]
-        else:
-            raise ValueError("unrecognized feed")
-        if len(nodes) > min(context.limits.items, 100):
-            raise ValueError("feed exceeds batch budget")
+        nodes = feed_nodes(raw, context.limits.items)
         feed_evidence = Artifact("provider_response", "feed.xml", "application/xml", raw)
         discoveries = []
         revisions = []
         skip = set(context.cursor.get("baseline", [])) if isinstance(context.cursor, dict) else set()
         for node in nodes:
-            key = node.findtext("guid") or node.findtext(ATOM + "id") or node.get("ref") or node.findtext("link")
-            if not key or len(key.encode()) > 2048:
-                raise ValueError("missing bounded feed identity")
+            key = item_key(node)
             payload = ET.tostring(node, encoding="utf-8")
             if len(payload) > MAX_ITEM:
                 raise ValueError("feed item exceeds budget")

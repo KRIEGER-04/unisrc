@@ -157,6 +157,8 @@ class AcquisitionRequest:
     language: str | None = None
     transcription_model: str | None = None
     continuous_context: bool = False
+    episode: str | None = None
+    podcast_transcript: bool = False
 
     def __post_init__(self) -> None:
         if (self.locator is None) == (self.file is None):
@@ -175,7 +177,9 @@ class AcquisitionRequest:
             raise ValueError("vision model must be an explicit provider/model name")
         if self.language is not None and not re.fullmatch(r"[A-Za-z]{2,32}(?:[- ][A-Za-z0-9]{1,32}){0,3}", self.language):
             raise ValueError("invalid language option")
+        if self.episode is not None and (not self.episode.strip() or len(self.episode.encode()) > 2048 or any(ord(c) < 32 for c in self.episode)):
+            raise ValueError("invalid episode identifier")
         if self.transcription_model is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.transcription_model):
             raise ValueError("transcription model must be a configured local model name")
-        if not all(isinstance(flag, bool) for flag in (self.reprocess, self.preserve_layout, self.page_markers, self.sections, self.continuous_context)):
+        if not all(isinstance(flag, bool) for flag in (self.reprocess, self.preserve_layout, self.page_markers, self.sections, self.continuous_context, self.podcast_transcript)):
             raise ValueError("invalid acquisition option")

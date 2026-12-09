@@ -19,6 +19,7 @@ from .core.library import Library
 from .core.models import AcquisitionRequest, AdmissionPolicy, Artifact, SourceIdentity, fingerprint
 from .core.filesystem import read_regular
 from .acquisition.transcripts import MAX_CAPTION_BYTES
+from .acquisition.providers import canonical_publication_url
 
 
 def parser() -> argparse.ArgumentParser:
@@ -44,6 +45,8 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--continuous-context", action="store_true", help="condition Whisper windows on previous text")
     save.add_argument("--caption-file", type=Path, help="explicitly supplied WebVTT for one YouTube URL; no retrieval")
     save.add_argument("--caption-kind", choices=("creator", "automatic"), help="provenance of a supplied WebVTT track")
+    save.add_argument("--episode", help="podcast episode GUID or permalink in the selected feed")
+    save.add_argument("--podcast-transcript", action="store_true", help="retrieve a unique publisher-declared text transcript, never audio")
     inspect = commands.add_parser("inspect", help="inspect local document structure without saving")
     inspect.add_argument("input", type=Path)
     inspect.add_argument("--profile", default="auto")
@@ -75,6 +78,7 @@ def emit(value: object) -> None:
 
 def save_inputs(library: Library, args: argparse.Namespace) -> int:
     profile = "bookmark" if args.bookmark else args.profile
+    args.inputs = [canonical_publication_url(value) if value.startswith(("pmid:", "doi:")) else value for value in args.inputs]
     tags = tuple(dict.fromkeys(args.tag))
     root_id = args.request_id or uuid4().hex
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}", root_id):
@@ -130,7 +134,8 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
                 attempt(value, lambda: AcquisitionRequest(value, profile, evidence=supplied, tags=tags, reprocess=args.reprocess,
                     preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections,
                     vision_model=args.vision_model, language=args.language,
-                    transcription_model=args.transcription_model, continuous_context=args.continuous_context))
+                    transcription_model=args.transcription_model, continuous_context=args.continuous_context,
+                    episode=args.episode, podcast_transcript=args.podcast_transcript))
                 continue
             for item in discover(Path(value), excluded):
                 if item.error:

@@ -17,6 +17,7 @@ from .tweet_identity import live_status_id
 from .images import IMAGE_MEDIA, image, screenshot, validate_image
 from .media_native import AUDIO_EXTS, VIDEO_EXTS, canonical_video_url, video_id
 from .transcripts import MEDIA_TYPES, caption_language, supplied_captions, local_model, transcription_language, transcribe, youtube
+from .providers import canonical_publication_url, publication_locator, canonical_reddit_url, reddit_id, feed_endpoint, publication, feed, reddit
 
 
 class UnsupportedProfile(CoreError):
@@ -25,7 +26,7 @@ class UnsupportedProfile(CoreError):
 
 # Bump when a processor's output semantics change. Cache keys include the selected
 # profile and exact bytes/options, never just a filesystem name or modification time.
-PROCESSOR_REVISION = "6"
+PROCESSOR_REVISION = "7"
 
 FILE_PROFILES = {
     ".txt": "document", ".md": "document", ".markdown": "document",
@@ -47,12 +48,14 @@ FILE_MEDIA = {
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
 
-IMPLEMENTED = frozenset({"bookmark", "website", "document", "subtitles", "tweet", "book", "image", "tweet-screenshot", "clipping", "youtube", "audio", "video"})
-MULTI_PROFILES = frozenset({"tweet-screenshot", "clipping"})
+IMPLEMENTED = frozenset({"bookmark", "website", "document", "subtitles", "tweet", "book", "image", "tweet-screenshot", "clipping", "youtube", "audio", "video", "publication", "feed", "podcast", "reddit"})
+MULTI_PROFILES = frozenset({"tweet-screenshot", "clipping", "feed", "podcast"})
+VISION_PROFILES = frozenset({"tweet-screenshot", "clipping"})
 
 
 def url_profile(locator: str) -> str:
-    host = (urlsplit(locator).hostname or "").lower()
+    parsed = urlsplit(locator)
+    host = (parsed.hostname or "").lower()
     if host in {"youtu.be", "youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"} or host.endswith(".youtube.com"):
         return "youtube"
     if host in {"x.com", "twitter.com"} or host.endswith((".x.com", ".twitter.com")):
@@ -61,6 +64,8 @@ def url_profile(locator: str) -> str:
         return "reddit"
     if host in {"doi.org", "pubmed.ncbi.nlm.nih.gov", "dx.doi.org"}:
         return "publication"
+    if parsed.path.lower().endswith((".rss", ".atom")) or parsed.path.rstrip("/").lower().endswith(("/rss", "/feed", "/atom")):
+        return "feed"
     return "website"
 
 
@@ -69,6 +74,8 @@ def resolve_profile(request: AcquisitionRequest) -> str:
         detected = url_profile(request.locator)
         profile = detected if request.profile == "auto" else request.profile
         if profile == "bookmark":
+            return profile
+        if profile in {"feed", "podcast"} and detected in {"website", "feed"}:
             return profile
         if profile != detected and detected != "website":
             raise UnsupportedProfile(f"URL requires the {detected} profile")
@@ -101,6 +108,16 @@ def validate_request(request: AcquisitionRequest) -> str:
         raise UnsupportedProfile(f"{profile} acquisition is not implemented yet")
     if profile == "tweet":
         live_status_id(request.locator)
+    if profile == "publication":
+        publication_locator(request.locator)
+    if profile == "reddit":
+        reddit_id(request.locator)
+    if profile in {"feed", "podcast"}:
+        feed_endpoint(request.locator)
+    if profile == "podcast" and request.episode is None:
+        raise ValueError("podcast requires --episode GUID or permalink")
+    if profile != "podcast" and (request.episode is not None or request.podcast_transcript):
+        raise ValueError("podcast options require the podcast profile")
     if profile == "youtube":
         video_id(request.locator)
         caption_language(request)
@@ -113,11 +130,11 @@ def validate_request(request: AcquisitionRequest) -> str:
         transcription_language(request)
     elif request.transcription_model is not None or request.continuous_context:
         raise ValueError("local transcription options require the audio or video profile")
-    if request.language is not None and profile not in {"youtube", "audio", "video"}:
+    if request.language is not None and profile not in {"youtube", "audio", "video", "podcast"}:
         raise ValueError("language option requires a caption or transcription profile")
-    if request.vision_model is not None and profile not in MULTI_PROFILES:
+    if request.vision_model is not None and profile not in VISION_PROFILES:
         raise ValueError("hosted vision is only used for explicit semantic screenshot profiles")
-    if profile in MULTI_PROFILES and not request.vision_model:
+    if profile in VISION_PROFILES and not request.vision_model:
         raise CoreError("semantic screenshot processing requires explicit --vision-model provider/model")
     suffix = PurePath(request.file.name).suffix.lower() if request.file else ""
     if (request.preserve_layout or request.page_markers) and suffix != ".pdf":
@@ -132,7 +149,7 @@ def validate_request(request: AcquisitionRequest) -> str:
             raise UnsupportedProfile(f"{suffix} extraction is not implemented yet")
         if request.file.media_type != FILE_MEDIA[suffix]:
             raise ValueError("supplied media type does not match supported format")
-        if profile == "image" or profile in MULTI_PROFILES:
+        if profile == "image" or profile in VISION_PROFILES:
             validate_image(request.file)
     return profile
 
@@ -146,6 +163,7 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
         "sections": request.sections, "vision_model": request.vision_model,
         "language": request.language, "transcription_model": request.transcription_model,
         "continuous_context": request.continuous_context,
+        "episode": request.episode, "podcast_transcript": request.podcast_transcript,
     })
 
 
@@ -154,6 +172,10 @@ def acquisition_cache_key(request: AcquisitionRequest, profile: str) -> str | No
     if profile == "tweet":
         sid = live_status_id(request.locator)
         return request_fingerprint(replace(request, locator=f"https://x.com/i/status/{sid}"), profile)
+    if profile == "publication":
+        return request_fingerprint(replace(request, locator=canonical_publication_url(request.locator)), profile)
+    if profile == "reddit":
+        return request_fingerprint(replace(request, locator=canonical_reddit_url(request.locator)), profile)
     if profile == "youtube":
         return request_fingerprint(replace(request, locator=canonical_video_url(request.locator),
                                            language=caption_language(request)), profile)
@@ -164,7 +186,7 @@ def acquisition_cache_key(request: AcquisitionRequest, profile: str) -> str | No
             key = request_fingerprint(replace(request, file=canonical_file, language=transcription_language(request),
                                               transcription_model=model.name), profile)
             return fingerprint({"input": key, "model_revision": model.revision})
-        if profile in MULTI_PROFILES or profile == "image":
+        if profile in VISION_PROFILES or profile == "image":
             # Rename alone does not justify rerunning image OCR or paid vision.
             canonical_file = replace(request.file, name="image" + PurePath(request.file.name).suffix.lower())
             return request_fingerprint(replace(request, file=canonical_file), profile)
@@ -174,7 +196,11 @@ def acquisition_cache_key(request: AcquisitionRequest, profile: str) -> str | No
 
 def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacket, ...]:
     profile = validate_request(request)
-    if profile in MULTI_PROFILES:
+    if profile in {"feed", "podcast"}:
+        packets = feed(request, podcast=profile == "podcast")
+        extras = tuple(a for a in request.evidence if a.role not in {"feed_response", "transcript"})
+        return tuple(replace(p, metadata=replace(p.metadata, tags=request.tags), assets=(*p.assets, *extras)) for p in packets)
+    if profile in VISION_PROFILES:
         return tuple(replace(p, metadata=replace(p.metadata, tags=request.tags), assets=(*p.assets, *request.evidence))
                      for p in screenshot(request, profile))
     if profile == "bookmark":
@@ -187,6 +213,10 @@ def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacke
         packet = tweet(request.locator)
     elif profile == "youtube":
         packet = youtube(request)
+    elif profile == "publication":
+        packet = publication(request)
+    elif profile == "reddit":
+        packet = reddit(request)
     else:
         assert request.file is not None
         if profile in {"audio", "video"}:
@@ -201,6 +231,7 @@ def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacke
         else:
             packet = document(request.file, preserve_layout=request.preserve_layout,
                               page_markers=request.page_markers, sections=request.sections)
-    evidence = tuple(a for a in request.evidence if not (profile == "youtube" and a.role == "caption"))
+    consumed = {"youtube": {"caption"}, "publication": {"provider_record"}, "reddit": {"provider_record"}}.get(profile, set())
+    evidence = tuple(a for a in request.evidence if a.role not in consumed)
     return replace(packet, metadata=replace(packet.metadata, tags=request.tags),
                    assets=(*packet.assets, *evidence))
