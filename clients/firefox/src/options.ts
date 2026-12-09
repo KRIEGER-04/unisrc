@@ -10,7 +10,7 @@ function show(s: ViewState) {
     $('removeProfile').hidden=!current;
     $<HTMLInputElement>('profile-name').value=current?.label??'';
     $<HTMLInputElement>('base').value=s.options?.base??'http://127.0.0.1:8765';
-    $<HTMLInputElement>('dev').checked=s.options?.development??true;
+    $<HTMLInputElement>('dev').checked=s.options?.development??false;
     $<HTMLInputElement>('dashboard').value=s.options?.dashboardPath??'/';
     $<HTMLInputElement>('collection').value=s.options?.destination??'';
     $<HTMLInputElement>('token').value='';
@@ -24,7 +24,7 @@ $('profiles').addEventListener('change',async()=>{
             // newly verified profile has been successfully connected.
             for(const id of ['profile-name','collection','token']) $<HTMLInputElement>(id).value='';
             $<HTMLInputElement>('base').value='http://127.0.0.1:8765';
-            $<HTMLInputElement>('dev').checked=true;
+            $<HTMLInputElement>('dev').checked=false;
             $<HTMLInputElement>('dashboard').value='/';
             hide('removeProfile',true);
         }
@@ -39,14 +39,13 @@ async function connect(replace=false) {
     if(!profile) throw Error('Enter a name for this destination.');
     const token=val('token') ? validateToken(val('token')) : '';
     const pattern=permissionPattern(o.base);
-    const alreadyGranted=await browser.permissions.contains({origins:[pattern]});
     // Request only the selected host grant in this user gesture.
-    const granted=alreadyGranted||await browser.permissions.request({origins:[pattern]});
+    const granted=await browser.permissions.request({origins:[pattern]});
     if(!granted) throw Error('Host permission denied.');
     try {
         show(await call<ViewState>('connect',{options:o,token,profile,replace}));
     } catch(e) {
-        if(!alreadyGranted&&!(state.profiles??[]).some(p=>permissionPattern(p.base)===pattern))
+        if(!(state.profiles??[]).some(p=>permissionPattern(p.base)===pattern))
             await browser.permissions.remove({origins:[pattern]}).catch(()=>false);
         throw e;
     }
