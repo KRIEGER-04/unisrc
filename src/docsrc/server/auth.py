@@ -1,0 +1,131 @@
+"""Owner-managed opaque credentials and bounded, process-local browser sessions."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import re
+import secrets
+import sqlite3
+import time
+from uuid import uuid4
+
+from docsrc.core.commands import Actor, CoreError, LOCAL_OWNER
+
+TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
+SESSION_SECONDS = 900
+MAX_SESSIONS = 128
+
+
+class AuthenticationError(CoreError):
+    pass
+
+
+class AuthorizationError(CoreError):
+    pass
+
+
+def _digest(token: str) -> str:
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass(frozen=True)
+class Principal:
+    credential_id: str
+    role: str
+    actor: Actor
+
+
+class Credentials:
+    def __init__(self, db: sqlite3.Connection):
+        self.db = db
+
+    def create(self, role: str, label: str) -> dict:
+        if role not in {"owner","capture"} or not isinstance(label,str) or not label.strip() or len(label.encode())>120 or any(ord(c)<32 or ord(c)==127 for c in label):
+            raise ValueError("invalid credential role or label")
+        id = uuid4().hex
+        token = secrets.token_urlsafe(32)
+        with self.db:
+            self.db.execute("INSERT INTO service_credentials VALUES (?,?,?,?,?,NULL)",
+                            (id,role,label,_digest(token),_now()))
+        # The plaintext is returned exactly once, only on the trusted CLI.
+        return {"credential_id":id,"role":role,"label":label,"token":token}
+
+    def list(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            "SELECT id AS credential_id,role,label,created_at,revoked_at FROM service_credentials ORDER BY created_at,id")]
+
+    def revoke(self, credential_id: str) -> dict:
+        with self.db:
+            changed=self.db.execute("UPDATE service_credentials SET revoked_at=coalesce(revoked_at,?) WHERE id=?",
+                                    (_now(),credential_id)).rowcount
+        if not changed:
+            raise CoreError("unknown service credential")
+        return {"credential_id":credential_id,"status":"revoked"}
+
+    @staticmethod
+    def _principal(row) -> Principal:
+        # Owners represent the same local operator as offline CLI. Each
+        # capture credential is a separate restricted request principal.
+        actor = LOCAL_OWNER if row["role"]=="owner" else Actor(
+            "capture-"+row["id"],frozenset({"reference"}),can_save=True,can_stage=True)
+        return Principal(row["id"],row["role"],actor)
+
+    def authenticate(self, token: str) -> Principal:
+        if not isinstance(token,str) or not TOKEN.fullmatch(token):
+            raise AuthenticationError("credential required")
+        row=self.db.execute("SELECT * FROM service_credentials WHERE token_digest=? AND revoked_at IS NULL",
+                            (_digest(token),)).fetchone()
+        if row is None:
+            raise AuthenticationError("credential rejected")
+        return self._principal(row)
+
+    def active(self, credential_id: str) -> Principal:
+        row=self.db.execute("SELECT * FROM service_credentials WHERE id=? AND revoked_at IS NULL",
+                            (credential_id,)).fetchone()
+        if row is None:
+            raise AuthenticationError("session credential revoked")
+        return self._principal(row)
+
+
+@dataclass(frozen=True)
+class Session:
+    credential_id: str
+    csrf: str
+    expires: float
+
+
+class Sessions:
+    def __init__(self, credentials: Credentials):
+        self.credentials = credentials
+        self.sessions: dict[str,Session] = {}
+
+    def start(self, principal: Principal) -> tuple[str,Session]:
+        if principal.role!="owner":
+            raise AuthorizationError("dashboard requires an owner credential")
+        now=time.monotonic()
+        self.sessions={k:v for k,v in self.sessions.items() if v.expires>now}
+        if len(self.sessions)>=MAX_SESSIONS:
+            raise CoreError("session capacity exceeded")
+        token=secrets.token_urlsafe(32)
+        session=Session(principal.credential_id,secrets.token_urlsafe(32),now+SESSION_SECONDS)
+        self.sessions[_digest(token)]=session
+        return token,session
+
+    def authenticate(self, token: str) -> tuple[Principal,Session]:
+        if not TOKEN.fullmatch(token):
+            raise AuthenticationError("session required")
+        key=_digest(token)
+        session=self.sessions.get(key)
+        if session is None or session.expires<=time.monotonic():
+            self.sessions.pop(key,None)
+            raise AuthenticationError("session expired")
+        return self.credentials.active(session.credential_id),session
+
+    def logout(self, token: str) -> None:
+        if TOKEN.fullmatch(token):
+            self.sessions.pop(_digest(token),None)

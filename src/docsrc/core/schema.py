@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -273,6 +273,14 @@ CREATE TABLE IF NOT EXISTS deletion_files (
     size INTEGER NOT NULL,
     phase TEXT NOT NULL CHECK (phase IN ('pending','moving','quarantined','done')),
     PRIMARY KEY (operation_id,ordinal)
+);
+CREATE TABLE IF NOT EXISTS service_credentials (
+    id TEXT PRIMARY KEY,
+    role TEXT NOT NULL CHECK (role IN ('owner','capture')),
+    label TEXT NOT NULL,
+    token_digest TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT
 );
 CREATE TABLE IF NOT EXISTS save_intents (
     id TEXT PRIMARY KEY REFERENCES requests(operation_id),
