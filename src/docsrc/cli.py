@@ -99,6 +99,18 @@ def parser() -> argparse.ArgumentParser:
     auth_actions.add_parser("list")
     revoke = auth_actions.add_parser("revoke")
     revoke.add_argument("credential_id")
+    consumers=commands.add_parser("consumers",help="manage collection-scoped downstream subscriptions")
+    consumer_actions=consumers.add_subparsers(dest="consumer_action",required=True)
+    consumer_actions.add_parser("list")
+    consumer_create=consumer_actions.add_parser("create")
+    consumer_create.add_argument("name")
+    consumer_create.add_argument("--backfill",choices=("from_now","current"),required=True)
+    for action in ("pause","resume","revoke"):
+        control=consumer_actions.add_parser(action)
+        control.add_argument("subscription_id")
+        control.add_argument("--revision",type=int,required=True)
+    token=consumer_actions.add_parser("token")
+    token.add_argument("subscription_id")
     connectors=commands.add_parser("connectors",help="configure and inspect recurring connectors")
     connector_actions=connectors.add_subparsers(dest="connector_action",required=True)
     connector_actions.add_parser("list")
@@ -498,6 +510,19 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         return 0
     args.collection = select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
     actor = local_collection_actor(db,args.collection)
+    if args.command=="consumers":
+        from .core import delivery
+        action=args.consumer_action
+        if action=="list":
+            result={"items":delivery.list_subscriptions(library,actor,args.collection)}
+        elif action=="create":
+            result=delivery.create_subscription(library,actor,args.collection,args.name,args.backfill)
+        elif action=="token":
+            result=delivery.issue_token(library,actor,args.collection,args.subscription_id)
+        else:
+            result=delivery.control_subscription(library,actor,args.collection,args.subscription_id,args.revision,action)
+        emit(result)
+        return 0
     # Planning must not execute existing recovery or modify the registry.
     if args.command == "delete":
         if args.plan:
