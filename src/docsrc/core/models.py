@@ -129,11 +129,13 @@ class DocumentPacket:
     assets: tuple[Artifact, ...]
     coverage: Coverage
     provenance: Provenance
+    observation_assets: tuple[Artifact, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.markdown, bytes) or not self.markdown.decode("utf-8").strip():
             raise ValueError("expected nonempty UTF-8 Markdown")
-        if len({(a.role, a.name) for a in self.assets}) != len(self.assets):
+        if any(len({(a.role, a.name) for a in group}) != len(group)
+               for group in (self.assets, self.observation_assets)):
             raise ValueError("duplicate artifact role/name")
         if self.coverage not in {"metadata_only", "feed_item_only", "bibliographic_record",
                                  "bookmark", "excerpt", "partial", "full_text", "transcript", "image"}:

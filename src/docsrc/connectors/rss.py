@@ -85,7 +85,7 @@ class RSSConnector:
 
     def poll(self, config: RSSSettings, context: PollContext) -> PollResult:
         raw = context.fetch(config.endpoint, MAX_FEED, urlsplit(config.endpoint).hostname or "")
-        if len(raw) > MAX_FEED:
+        if not raw or len(raw) > MAX_FEED:
             raise ValueError("feed exceeds byte budget")
         text = raw.decode("utf-8-sig")
         if "<!DOCTYPE" in text or "<!ENTITY" in text:
@@ -99,6 +99,7 @@ class RSSConnector:
             raise ValueError("unrecognized feed")
         if len(nodes) > min(context.limits.items, 100):
             raise ValueError("feed exceeds batch budget")
+        feed_evidence = Artifact("provider_response", "feed.xml", "application/xml", raw)
         discoveries = []
         revisions = []
         skip = set(context.cursor.get("baseline", [])) if isinstance(context.cursor, dict) else set()
@@ -137,7 +138,8 @@ class RSSConnector:
                 body.extend([markdown_text(description) if description else "Feed metadata only.", "",
                     "Coverage: feed item (not verified full article)."])
                 item = DocumentPacket(identity, metadata, "\n".join(body).encode(), (artifact,),
-                    "feed_item_only", Provenance("rss_atom", context.end, "XML item serialization from feed response"))
+                    "feed_item_only", Provenance("rss_atom", context.end, "XML item serialization from feed response"),
+                    (feed_evidence,))
             discoveries.append(Discovery(key, revision, context.end, identity, metadata,
                 admission, item, "retracted" if retracted else "upsert"))
         if context.initial_mode == "from_now" and context.cursor is None:

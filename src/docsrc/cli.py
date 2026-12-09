@@ -178,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
             library = Library(installation, db)
             if args.command == "status":
                 pending = db.execute("SELECT count(*) FROM save_intents").fetchone()[0]
-                cleanup = db.execute("SELECT count(*) FROM requests WHERE status='saved' AND operation_id IS NOT NULL").fetchone()[0]
+                cleanup = db.execute("SELECT count(*) FROM requests WHERE status IN ('saved','duplicate') AND operation_id IS NOT NULL").fetchone()[0]
                 groups = db.execute("SELECT count(*) FROM acquisition_groups WHERE completed_at IS NULL").fetchone()[0]
                 uncertain_vision = db.execute(
                     """SELECT count(*) FROM acquisition_requests a WHERE a.vision_attempted=1

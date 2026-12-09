@@ -31,12 +31,13 @@ def _json(value: object) -> str:
 
 def packet_fingerprint(packet: DocumentPacket) -> str:
     """Meaningful revision bytes and metadata, independent of observed identity/time."""
-    if len(packet.markdown) > MAX_ARTIFACT_BYTES or len(packet.assets) > 64:
+    all_assets = (*packet.assets, *packet.observation_assets)
+    if len(packet.markdown) > MAX_ARTIFACT_BYTES or len(all_assets) > 64:
         raise CoreError("packet exceeds size or artifact count limit")
-    if (sum(len(a.data) for a in packet.assets) + len(packet.markdown) > MAX_PACKET_BYTES
-            or any(len(a.data) > MAX_ARTIFACT_BYTES for a in packet.assets)):
+    if (sum(len(a.data) for a in all_assets) + len(packet.markdown) > MAX_PACKET_BYTES
+            or any(len(a.data) > MAX_ARTIFACT_BYTES for a in all_assets)):
         raise CoreError("packet exceeds byte limit")
-    if any(a.role == MARKDOWN_ROLE for a in packet.assets):
+    if any(a.role == MARKDOWN_ROLE for a in all_assets):
         raise ValueError("the markdown artifact role is reserved")
     if len(packet.provenance.producer) > 128 or len(packet.provenance.detail.encode()) > 4096:
         raise ValueError("provenance exceeds limit")
@@ -147,6 +148,11 @@ class Library:
         if row is None:
             raise IntegrityError("receipt is not finalized")
         self._verify_version(row["version_id"])
+        for entry in self.db.execute(
+            "SELECT path,sha256,size FROM observation_artifacts WHERE actor=? AND collection=? AND request_id=?",
+            (actor.id, collection, request_id),
+        ):
+            verify(self._path(entry["path"]), entry["sha256"], entry["size"])
         # IDs, status and digest remain stable; the exact revision may now reside
         # at its registered history path instead of the current note.
         return Receipt(request_id, row["status"], row["source_id"], row["version_id"],
@@ -193,6 +199,19 @@ class Library:
             }, asdict(identity))
         return self._receipt(actor, collection, request_id)
 
+    def read_observation_artifact(self, actor: Actor, collection: str, request_id: str,
+                                  role: str, name: str) -> bytes:
+        """Exact observation bytes are private to the request actor and collection."""
+        actor.require(collection)
+        row = self.db.execute(
+            """SELECT path,sha256,size FROM observation_artifacts
+               WHERE actor=? AND collection=? AND request_id=? AND role=? AND name=?""",
+            (actor.id, collection, request_id, role, name),
+        ).fetchone()
+        if row is None:
+            raise CoreError("unknown observation artifact")
+        return verify(self._path(row["path"]), row["sha256"], row["size"])
+
     def _asset(self, collection: str, asset: Artifact) -> tuple[str, bool]:
         # A shared object has a collection-scoped digest path. Its logical name
         # and media type belong to each version's artifact manifest.
@@ -201,7 +220,8 @@ class Library:
         owners = self.db.execute(
             """SELECT a.sha256,a.size,s.collection FROM artifacts a
                JOIN versions v ON v.id=a.version_id JOIN sources s ON s.id=v.source_id
-               WHERE a.path=?""", (path,),
+               WHERE a.path=? UNION ALL SELECT sha256,size,collection FROM observation_artifacts
+               WHERE path=?""", (path, path),
         ).fetchall()
         target = self._path(path, create=True)
         if owners:
@@ -228,6 +248,7 @@ class Library:
             "detail": packet.provenance.detail,
         }
         binding = fingerprint({"content": content_key, "identity": observed_identity,
+                               "observation_assets": [a.manifest() for a in sorted(packet.observation_assets, key=lambda a: (a.role, a.name))],
                                "admission": request.admission.value,
                                "producer": provenance["producer"], "detail": provenance["detail"]})
         args = (actor.id, request.collection, request.request_id)
@@ -252,6 +273,7 @@ class Library:
         alias_to_add = None
         version_id, op = uuid4().hex, uuid4().hex
         previous = None
+        duplicate = False
         if source:
             source_id = source["id"]
             canonical = SourceIdentity(source["namespace"], source["external_id"])
@@ -274,47 +296,61 @@ class Library:
                 if promote_from or alias_to_add:
                     raise IntegrityError("new tweet identity evidence requires a distinct accepted version")
                 self._verify_version(version["id"])
-                with self.db:
-                    self.db.execute(
-                        "INSERT INTO requests VALUES (?, ?, ?, ?, 'duplicate', ?, NULL)",
-                        (*args, binding, version["id"]),
-                    )
-                    self._observe(*args, version["id"], provenance, observed_identity)
-                return self._receipt(actor, request.collection, request.request_id)
-            current = source["current_version_id"]
-            self._verify_version(current)
-            old = self.db.execute(
-                "SELECT * FROM artifacts WHERE version_id=? AND role='markdown'", (current,)
-            ).fetchone()
-            base = str(PurePosixPath(old["path"]).parent)
-            previous = {"version_id": current, "path": old["path"], "sha256": old["sha256"],
-                        "size": old["size"], "history": f"{base}/.version-{current}.md",
-                        "displaced": f"{base}/.replace-{op}.md"}
-            for name in ("history", "displaced"):
-                if os.path.lexists(self._path(previous[name])):
-                    raise Conflict("replacement path is already occupied")
+                if not packet.observation_assets:
+                    with self.db:
+                        self.db.execute(
+                            "INSERT INTO requests VALUES (?, ?, ?, ?, 'duplicate', ?, NULL)",
+                            (*args, binding, version["id"]),
+                        )
+                        self._observe(*args, version["id"], provenance, observed_identity)
+                    return self._receipt(actor, request.collection, request.request_id)
+                # Reuse the accepted content revision but publish new exact
+                # observation evidence through the very same save intent.
+                duplicate = True
+                version_id = version["id"]
+                base = ""
+            else:
+                current = source["current_version_id"]
+                self._verify_version(current)
+                old = self.db.execute(
+                    "SELECT * FROM artifacts WHERE version_id=? AND role='markdown'", (current,)
+                ).fetchone()
+                base = str(PurePosixPath(old["path"]).parent)
+                previous = {"version_id": current, "path": old["path"], "sha256": old["sha256"],
+                            "size": old["size"], "history": f"{base}/.version-{current}.md",
+                            "displaced": f"{base}/.replace-{op}.md"}
+                for name in ("history", "displaced"):
+                    if os.path.lexists(self._path(previous[name])):
+                        raise Conflict("replacement path is already occupied")
         else:
             source_id = uuid4().hex
             canonical = packet.identity
             base = f"{request.collection}/{canonical.namespace}/{source_id}"
 
         manifest: list[dict[str, Any]] = []
+        observation_manifest: list[dict[str, Any]] = []
         contents: list[bytes | None] = []
-        for asset in sorted(packet.assets, key=lambda a: (a.role, a.name)):
-            path, reused = self._asset(request.collection, asset)
-            manifest.append({"role": asset.role, "name": asset.name, "media_type": asset.media_type,
-                             "path": path, "relative_to_note": posixpath.relpath(path, base),
-                             "sha256": asset.digest, "size": len(asset.data)})
-            contents.append(None if reused else asset.data)
-        markdown = _note(packet, canonical, source_id, version_id, manifest)
-        manifest.append({"role": MARKDOWN_ROLE, "name": "document.md", "media_type": "text/markdown",
-                         "path": f"{base}/document.md", "sha256": sha256(markdown),
-                         "size": len(markdown)})
-        contents.append(markdown)
+
+        def prepare(assets: tuple[Artifact, ...], entries: list[dict[str, Any]]) -> None:
+            for asset in sorted(assets, key=lambda a: (a.role, a.name)):
+                path, reused = self._asset(request.collection, asset)
+                entries.append({"role": asset.role, "name": asset.name, "media_type": asset.media_type,
+                                "path": path, "relative_to_note": posixpath.relpath(path, base or "."),
+                                "sha256": asset.digest, "size": len(asset.data)})
+                contents.append(None if reused else asset.data)
+
+        if not duplicate:
+            prepare(packet.assets, manifest)
+            markdown = _note(packet, canonical, source_id, version_id, manifest)
+            manifest.append({"role": MARKDOWN_ROLE, "name": "document.md", "media_type": "text/markdown",
+                             "path": f"{base}/document.md", "sha256": sha256(markdown),
+                             "size": len(markdown)})
+            contents.append(markdown)
+        prepare(packet.observation_assets, observation_manifest)
         work = self.installation.work / op
         work.mkdir(mode=0o700)
         fsync_dir(work.parent)
-        for index, (entry, content) in enumerate(zip(manifest, contents, strict=True)):
+        for index, (entry, content) in enumerate(zip([*manifest, *observation_manifest], contents, strict=True)):
             target = self._path(entry["path"], create=True)
             if entry["role"] == MARKDOWN_ROLE and previous is None and os.path.lexists(target):
                 raise Conflict("refusing to adopt an untracked note")
@@ -326,7 +362,7 @@ class Library:
             "observed_identity": observed_identity, "previous": previous,
             "fingerprint": content_key, "metadata": asdict(packet.metadata), "coverage": packet.coverage,
             "provenance": provenance, "accepted_at": datetime.now(timezone.utc).isoformat(),
-            "manifest": manifest,
+            "manifest": manifest, "observation_manifest": observation_manifest, "duplicate": duplicate,
             "tweet_match": tweet_match, "promote_from": promote_from,
             "alias_to_add": alias_to_add, "match_reason": match_reason,
         }
@@ -363,7 +399,7 @@ class Library:
         work = self.installation.work / op
         checked_dir(work)
         previous = plan["previous"]
-        for index, entry in enumerate(plan["manifest"]):
+        for index, entry in enumerate([*plan["manifest"], *plan["observation_manifest"]]):
             target = self._path(entry["path"], create=True)
             if entry["role"] == MARKDOWN_ROLE and previous:
                 # Validate prepared replacement before displacing the current file.
@@ -379,75 +415,80 @@ class Library:
             fsync_dir(target.parent)
         args = (plan["actor"], plan["collection"], plan["request_id"])
         with self.db:
-            if previous:
+            if not plan["duplicate"]:
+                if previous:
+                    changed = self.db.execute(
+                        """UPDATE artifacts SET path=? WHERE version_id=? AND role='markdown'
+                           AND path=? AND sha256=? AND size=?""",
+                        (previous["history"], previous["version_id"], previous["path"],
+                         previous["sha256"], previous["size"]),
+                    ).rowcount
+                    if changed != 1:
+                        raise IntegrityError("prior manifest no longer matches replacement intent")
+                    self.db.execute("INSERT INTO replacement_cleanup VALUES (?, ?, ?, ?)",
+                                    (op, previous["displaced"], previous["sha256"], previous["size"]))
+                else:
+                    self.db.execute("INSERT INTO sources (id,collection,namespace,external_id) VALUES (?, ?, ?, ?)",
+                                    (plan["source_id"], plan["collection"], plan["identity"]["namespace"],
+                                     plan["identity"]["external_id"]))
+                if plan["promote_from"]:
+                    previous_identity = plan["promote_from"]
+                    # The existing source ID/path wins. Provider-native status
+                    # becomes its canonical identity, retaining the provisional alias.
+                    self.db.execute("DELETE FROM aliases WHERE collection=? AND namespace=? AND external_id=? AND source_id=?",
+                                    (plan["collection"], plan["identity"]["namespace"], plan["identity"]["external_id"],
+                                     plan["source_id"]))
+                    changed = self.db.execute(
+                        """UPDATE sources SET namespace=?,external_id=? WHERE id=? AND collection=?
+                           AND namespace=? AND external_id=?""",
+                        (plan["identity"]["namespace"], plan["identity"]["external_id"], plan["source_id"],
+                         plan["collection"], previous_identity["namespace"], previous_identity["external_id"]),
+                    ).rowcount
+                    if changed != 1:
+                        raise IntegrityError("tweet identity promotion no longer matches its intent")
+                    self.db.execute("INSERT INTO aliases VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                    (plan["collection"], previous_identity["namespace"], previous_identity["external_id"],
+                                     plan["source_id"], "native-tweet-matcher", plan["match_reason"], plan["accepted_at"]))
+                if plan["alias_to_add"]:
+                    alias = plan["alias_to_add"]
+                    self.db.execute("INSERT INTO aliases VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                    (plan["collection"], alias["namespace"], alias["external_id"],
+                                     plan["source_id"], "native-tweet-matcher", plan["match_reason"], plan["accepted_at"]))
+                if plan["tweet_match"] is not None:
+                    match = plan["tweet_match"]
+                    self.db.execute(
+                        """INSERT INTO tweet_match_index VALUES (?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(source_id) DO UPDATE SET status_id=excluded.status_id,
+                           author_key=excluded.author_key,timestamp_minute=excluded.timestamp_minute,
+                           timestamp_date=excluded.timestamp_date,text=excluded.text""",
+                        (plan["source_id"], match.get("status_id"), match.get("author_key") or "",
+                         match.get("timestamp_minute"), match.get("timestamp_date"), match.get("text") or ""),
+                    )
+                self.db.execute("INSERT INTO versions VALUES (?, ?, ?, ?, ?, ?)",
+                                (plan["version_id"], plan["source_id"], plan["fingerprint"],
+                                 _json(plan["metadata"]), plan["coverage"], plan["accepted_at"]))
+                for entry in plan["manifest"]:
+                    self.db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                    (plan["version_id"], entry["role"], entry["name"], entry["media_type"],
+                                     entry["path"], entry["sha256"], entry["size"]))
                 changed = self.db.execute(
-                    """UPDATE artifacts SET path=? WHERE version_id=? AND role='markdown'
-                       AND path=? AND sha256=? AND size=?""",
-                    (previous["history"], previous["version_id"], previous["path"],
-                     previous["sha256"], previous["size"]),
+                    """UPDATE sources SET current_version_id=? WHERE id=? AND current_version_id IS ?""",
+                    (plan["version_id"], plan["source_id"], previous["version_id"] if previous else None),
                 ).rowcount
                 if changed != 1:
-                    raise IntegrityError("prior manifest no longer matches replacement intent")
-                self.db.execute("INSERT INTO replacement_cleanup VALUES (?, ?, ?, ?)",
-                                (op, previous["displaced"], previous["sha256"], previous["size"]))
-            else:
-                self.db.execute("INSERT INTO sources (id,collection,namespace,external_id) VALUES (?, ?, ?, ?)",
-                                (plan["source_id"], plan["collection"], plan["identity"]["namespace"],
-                                 plan["identity"]["external_id"]))
-            if plan["promote_from"]:
-                previous_identity = plan["promote_from"]
-                # The existing source ID/path wins. Provider-native status
-                # becomes its canonical identity, retaining the provisional alias.
-                self.db.execute("DELETE FROM aliases WHERE collection=? AND namespace=? AND external_id=? AND source_id=?",
-                                (plan["collection"], plan["identity"]["namespace"], plan["identity"]["external_id"],
-                                 plan["source_id"]))
-                changed = self.db.execute(
-                    """UPDATE sources SET namespace=?,external_id=? WHERE id=? AND collection=?
-                       AND namespace=? AND external_id=?""",
-                    (plan["identity"]["namespace"], plan["identity"]["external_id"], plan["source_id"],
-                     plan["collection"], previous_identity["namespace"], previous_identity["external_id"]),
-                ).rowcount
-                if changed != 1:
-                    raise IntegrityError("tweet identity promotion no longer matches its intent")
-                self.db.execute("INSERT INTO aliases VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                (plan["collection"], previous_identity["namespace"], previous_identity["external_id"],
-                                 plan["source_id"], "native-tweet-matcher", plan["match_reason"], plan["accepted_at"]))
-            if plan["alias_to_add"]:
-                alias = plan["alias_to_add"]
-                self.db.execute("INSERT INTO aliases VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                (plan["collection"], alias["namespace"], alias["external_id"],
-                                 plan["source_id"], "native-tweet-matcher", plan["match_reason"], plan["accepted_at"]))
-            if plan["tweet_match"] is not None:
-                match = plan["tweet_match"]
-                self.db.execute(
-                    """INSERT INTO tweet_match_index VALUES (?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(source_id) DO UPDATE SET status_id=excluded.status_id,
-                       author_key=excluded.author_key,timestamp_minute=excluded.timestamp_minute,
-                       timestamp_date=excluded.timestamp_date,text=excluded.text""",
-                    (plan["source_id"], match.get("status_id"), match.get("author_key") or "",
-                     match.get("timestamp_minute"), match.get("timestamp_date"), match.get("text") or ""),
-                )
-            self.db.execute("INSERT INTO versions VALUES (?, ?, ?, ?, ?, ?)",
-                            (plan["version_id"], plan["source_id"], plan["fingerprint"],
-                             _json(plan["metadata"]), plan["coverage"], plan["accepted_at"]))
-            for entry in plan["manifest"]:
-                self.db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                (plan["version_id"], entry["role"], entry["name"], entry["media_type"],
-                                 entry["path"], entry["sha256"], entry["size"]))
+                    raise IntegrityError("source no longer matches save intent")
             changed = self.db.execute(
-                """UPDATE sources SET current_version_id=? WHERE id=? AND current_version_id IS ?""",
-                (plan["version_id"], plan["source_id"], previous["version_id"] if previous else None),
-            ).rowcount
-            if changed != 1:
-                raise IntegrityError("source no longer matches save intent")
-            changed = self.db.execute(
-                """UPDATE requests SET status='saved',version_id=?
+                """UPDATE requests SET status=?,version_id=?
                    WHERE actor=? AND collection=? AND id=? AND status='pending' AND operation_id=?""",
-                (plan["version_id"], *args, op),
+                ("duplicate" if plan["duplicate"] else "saved", plan["version_id"], *args, op),
             ).rowcount
             if changed != 1:
                 raise IntegrityError("save intent no longer owns its request")
             self._observe(*args, plan["version_id"], plan["provenance"], plan["observed_identity"])
+            for entry in plan["observation_manifest"]:
+                self.db.execute("INSERT INTO observation_artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                (*args, entry["role"], entry["name"], entry["media_type"], entry["path"],
+                                 entry["sha256"], entry["size"]))
             self.db.execute("DELETE FROM save_intents WHERE id=?", (op,))
         self._cleanup(op)
 
@@ -470,13 +511,13 @@ class Library:
             shutil.rmtree(work)
             fsync_dir(work.parent)
         with self.db:
-            self.db.execute("UPDATE requests SET operation_id=NULL WHERE operation_id=? AND status='saved'", (op,))
+            self.db.execute("UPDATE requests SET operation_id=NULL WHERE operation_id=? AND status IN ('saved','duplicate')", (op,))
 
     def recover(self) -> None:
         for row in self.db.execute("SELECT id,plan FROM save_intents ORDER BY id").fetchall():
             self._finish(row["id"], json.loads(row["plan"]))
         for row in self.db.execute(
-            "SELECT operation_id FROM requests WHERE status='saved' AND operation_id IS NOT NULL"
+            "SELECT operation_id FROM requests WHERE status IN ('saved','duplicate') AND operation_id IS NOT NULL"
         ).fetchall():
             self._cleanup(row["operation_id"])
 
