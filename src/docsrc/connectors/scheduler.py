@@ -129,14 +129,15 @@ class Scheduler:
         return row
 
     def _view(self,row) -> dict:
+        batch=self.db.execute("SELECT state,plan FROM connector_batches WHERE instance_id=?",(row["id"],)).fetchone()
         return {"id":row["id"],"definition":json.loads(row["definition"]),"revision":row["config_revision"],
                 "generation":row["generation"],"enabled":bool(row["enabled"]),
                 "due_at":row["due_at"],"last_attempt":row["last_attempt"],"last_success":row["last_success"],
                 "lease_until":row["lease_until"],"failure_count":row["failure_count"],"coverage":row["coverage"],
                 "counts":json.loads(row["counts"]),"error_code":row["error_code"],
                 "window_begin":row["window_begin"],"window_end":row["window_end"],
-                "pending_batch":bool(self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=? AND state='ready'",
-                                                   (row["id"],)).fetchone())}
+                "pending_batch":bool(batch and batch["state"]=="ready"),
+                "batch_digest":fingerprint(json.loads(batch["plan"])) if batch and batch["state"]=="ready" else None}
 
     def list(self,actor: Actor) -> list[dict]:
         return [self._view(self._row(r["id"])) for r in self.db.execute(
@@ -145,6 +146,8 @@ class Scheduler:
 
     def configure(self,actor: Actor,definition: ScheduleDefinition,*,expected_revision: int | None=None) -> dict:
         self._owner(actor,definition.collection)
+        if not self.db.execute("SELECT 1 FROM collections WHERE id=?",(definition.collection,)).fetchone():
+            raise CoreError("unknown connector collection")
         normalized,adapter,config=validate(definition,self.registry)
         encoded=_json(normalized.model_dump(mode="json"))
         if len(encoded.encode())>MAX_CONFIG_BYTES:
@@ -186,6 +189,46 @@ class Scheduler:
                             (int(enabled),instance_id))
             self.db.execute("""UPDATE connector_runtime SET lease_epoch=lease_epoch+1,lease_until=NULL,
                               due_at=? WHERE instance_id=?""",(_stamp(self.clock()),instance_id))
+        return self._view(self._row(instance_id))
+
+    def discard_pending(self,actor: Actor,instance_id: str,expected_revision: int,digest: str) -> dict:
+        """Explicitly discard unadmitted inputs; do not advance the cursor."""
+        row=self._row(instance_id)
+        self._owner(actor,row["collection"])
+        if row["enabled"] or row["lease_until"] is not None or row["config_revision"]!=expected_revision:
+            raise Conflict("pause the connector and inspect its revision before discarding")
+        self.library.recover()
+        batch=self.db.execute("SELECT * FROM connector_batches WHERE instance_id=? AND state='ready'",
+                              (instance_id,)).fetchone()
+        if batch is None or fingerprint(json.loads(batch["plan"]))!=digest:
+            raise Conflict("pending connector batch changed")
+        plan=json.loads(batch["plan"])
+        principal="connector-"+row["generation"]
+        collection=row["collection"]
+        entries=[]
+        for entry in plan["items"]:
+            if self.db.execute("SELECT 1 FROM connector_items WHERE instance_id=? AND item_key=?",
+                               (instance_id,entry["item_key"])).fetchone():
+                continue
+            args=(principal,collection,entry["request_id"])
+            if self.db.execute("SELECT 1 FROM acquisition_groups WHERE actor=? AND collection=? AND id=? AND completed_at IS NULL",args).fetchone():
+                raise Conflict("finish the existing acquisition group first")
+            request=self.db.execute("SELECT status,operation_id FROM requests WHERE actor=? AND collection=? AND id=?",args).fetchone()
+            stage=self.db.execute("""SELECT c.state FROM stage_requests r JOIN stage_candidates c ON c.id=r.candidate_id
+                                    WHERE r.actor=? AND r.collection=? AND r.id=?""",args).fetchone()
+            if request and (request["operation_id"] or request["status"]=="pending"):
+                raise Conflict("finish the existing save intent first")
+            if stage and stage["state"] not in {"inbox","filtered","promoted","discarded"}:
+                raise Conflict("finish the existing review first")
+            disposition=request["status"] if request else ({"inbox":"staged"}.get(stage["state"],stage["state"]) if stage else "discarded")
+            entries.append((instance_id,entry["item_key"],entry["binding"],entry["request_id"],
+                            entry["admission"],disposition,entry["observed_at"]))
+        with self.db:
+            self.db.executemany("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?)",entries)
+            self.db.execute("UPDATE connector_batches SET state='cleanup',plan='{}' WHERE instance_id=?",(instance_id,))
+            self.db.execute("UPDATE connector_instances SET config_revision=config_revision+1 WHERE id=?",(instance_id,))
+            self.db.execute("UPDATE connector_runtime SET error_code='operator_discarded_pending',lease_epoch=lease_epoch+1 WHERE instance_id=?",(instance_id,))
+        recover_batches(self.library)
         return self._view(self._row(instance_id))
 
     def due(self, *, limit: int=1) -> list[str]:
@@ -432,6 +475,7 @@ class Scheduler:
         return self._view(self._row(lease.instance_id))
 
     def poll(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None) -> dict:
+        self._owner(actor,self._row(instance_id)["collection"])
         self.library.recover()
         lease=self._claim(actor,instance_id,expected_revision)
         try:
@@ -458,4 +502,4 @@ class Scheduler:
             return self._fail(lease,exc)
 
     def run_due(self,actor: Actor,*,limit: int=1) -> list[dict]:
-        return [self.poll(actor,id) for id in self.due(limit=limit)]
+        return [self.poll(actor,id) for id in self.due(limit=limit) if self._row(id)["collection"] in actor.collections]

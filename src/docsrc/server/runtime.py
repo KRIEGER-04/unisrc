@@ -8,9 +8,12 @@ from pathlib import Path
 import secrets
 import selectors
 import signal
+import sqlite3
+import time
 from uuid import uuid4
 
-from docsrc.core.commands import CoreError
+from docsrc.core.commands import CoreError,LOCAL_OWNER
+from docsrc.connectors.scheduler import Scheduler
 from docsrc.core.filesystem import fsync_dir,write_new
 from docsrc.core.installation import open_installation
 from docsrc.core.library import Library
@@ -35,8 +38,9 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None) -> None:
         raise ValueError("invalid service port")
     with open_installation(state) as (installation,db):
         lib=Library(installation,db)
-        # No automatic acquisition/provider calls on startup. Incomplete
-        # core work remains visible and recoverable via ordinary commands.
+        # Only explicitly enabled connectors are due. No new provider work
+        # occurs merely because an installation exists.
+        scheduler=Scheduler(lib)
         credentials=Credentials(db)
         app=Application(lib,credentials,Sessions(credentials),uuid4().hex,secrets.token_urlsafe(32))
         descriptor=installation.state/DESCRIPTOR
@@ -68,6 +72,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None) -> None:
             with selectors.DefaultSelector() as selector:
                 selector.register(http,selectors.EVENT_READ)
                 selector.register(local,selectors.EVENT_READ)
+                next_poll=0.0
                 while not stop:
                     # Synchronous handlers use the exact same SQLite
                     # connection and writer authority. There is no second
@@ -76,6 +81,14 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None) -> None:
                         if stop:
                             break
                         key.fileobj.handle_request()
+                    if not stop and time.monotonic()>=next_poll:
+                        try:
+                            scheduler.run_due(LOCAL_OWNER,limit=1)
+                        except (CoreError,OSError,ValueError,sqlite3.Error):
+                            # A core recovery or lease conflict must not kill
+                            # the local service; operation state stays visible.
+                            pass
+                        next_poll=time.monotonic()+1
         finally:
             if http is not None:
                 http.server_close()

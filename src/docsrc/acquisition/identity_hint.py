@@ -26,7 +26,7 @@ def acquisition_identity(request: AcquisitionRequest) -> SourceIdentity | None:
         return SourceIdentity("youtube_video",video_id(locator))
     if profile=="publication":
         namespace,identifier=publication_locator(locator)
-        return SourceIdentity(namespace,identifier)
+        return SourceIdentity("pubmed" if namespace=="pmid" else namespace,identifier)
     if profile=="reddit":
         return SourceIdentity("reddit_post",reddit_id(locator))
     if profile=="bookmark":

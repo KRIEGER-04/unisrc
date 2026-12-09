@@ -111,10 +111,79 @@ async function showPage(page) {
   else if(page==="capture-page")await captures();
   else if(page==="staging-page")await list();
   else if(page==="library-page")await library();
+  else if(page==="connectors-page")await connectors();
   else if(page==="settings-page")await settings();
   else if(page==="operations-page")await operations();
 }
 for(const b of document.querySelectorAll("[data-panel]"))b.onclick=report(()=>showPage(b.dataset.panel));
+let connectorKinds=[];
+async function connectors() {
+  const data=await call("/api/v2/connectors");
+  connectorKinds=data.kinds;
+  const panel=field("connector-list");panel.replaceChildren();
+  field("connector-editor").replaceChildren();
+  for(const item of data.items) {
+    const row=append(panel,"section","");
+    append(row,"h3",item.definition.label||item.id);
+    append(row,"p",[item.definition.kind,item.enabled?"Enabled":"Paused",
+      item.error_code||item.coverage||"Not polled",item.pending_batch?"Frozen pending batch":null].filter(Boolean).join(" · "));
+    append(row,"p","Next due: "+item.due_at+" · Last successful page: "+(item.last_success||"never"));
+    append(row,"pre",JSON.stringify(item.counts,null,2));
+    button(row,"Edit",()=>connectorEditor(item));
+    const act=async(action,digest)=>{const result=await call("/api/v2/connectors/"+item.id+"/actions",
+      {revision:item.revision,action,...(digest?{digest}:{})});await connectors();
+      field("status").textContent=result.error_code||("Connector "+action+" completed.");};
+    button(row,item.enabled?"Pause":"Resume",()=>act(item.enabled?"pause":"resume"));
+    button(row,"Run once",()=>act("poll"));
+    if(!item.enabled&&item.pending_batch)button(row,"Discard pending batch",async()=>{
+      if(confirm("Discard unadmitted frozen inputs without advancing the cursor? Accepted/staged items remain."))await act("discard_pending",item.batch_digest);
+    });
+  }
+  if(!data.items.length)append(panel,"p","No connectors configured.");
+}
+field("connector-new").onclick=report(()=>connectorEditor(null));
+function connectorEditor(item) {
+  const panel=field("connector-editor");panel.replaceChildren();
+  append(panel,"h3",item?"Edit connector":"Create paused connector");
+  const form=append(panel,"form","");
+  function labeled(label,tag,value) {
+    const l=append(form,"label",label+" ");const el=append(l,tag,"");
+    if(value!==undefined)el.value=value;
+    return el;
+  }
+  const definition=item?.definition||{};
+  const id=labeled("ID","input",definition.id||"");id.required=true;id.disabled=!!item;
+  const kind=labeled("Kind","select");
+  for(const entry of connectorKinds)kind.append(new Option(entry.label,entry.kind));
+  kind.value=definition.kind||connectorKinds[0]?.kind;kind.disabled=!!item;
+  const label=labeled("Label","input",definition.label||"");
+  const interval=labeled("Interval (seconds)","input",definition.interval_seconds||3600);interval.type="number";interval.min="300";interval.max="604800";
+  const mode=labeled("Initial collection","select");
+  const days=labeled("Backfill days","input",definition.backfill_days||7);days.type="number";days.min="1";days.max="90";
+  const admission=labeled("Admission","select");
+  for(const [v,l] of [["stage","Stage"],["auto_save","Save"],["classify","Classify (stages)"]])admission.append(new Option(l,v));
+  admission.value=definition.admission_default||"stage";
+  const settings=labeled("Provider settings (JSON)","textarea");settings.rows=8;settings.required=true;
+  const schema=append(form,"pre","");
+  function updateKind(){
+    const model=connectorKinds.find(x=>x.kind===kind.value);
+    mode.replaceChildren(...model.start_modes.map(v=>new Option(v,v)));
+    mode.value=definition.initial_mode||"from_now";mode.disabled=!!item;
+    days.disabled=!!item||mode.value!=="backfill";
+    const defaults=Object.fromEntries(Object.entries(model.settings_schema.properties||{}).map(([k,v])=>[k,v.default??(v.type==="object"?{}:"")]));
+    settings.value=JSON.stringify(item?definition.settings:defaults,null,2);
+    schema.textContent=JSON.stringify(model.settings_schema,null,2);
+  }
+  kind.onchange=updateKind;mode.onchange=()=>{days.disabled=!!item||mode.value!=="backfill";};updateKind();
+  append(form,"button","Save connector");
+  form.onsubmit=report(async()=>{
+    const updated={...definition,id:id.value,kind:kind.value,label:label.value,interval_seconds:Number(interval.value),
+      initial_mode:mode.value,backfill_days:mode.value==="backfill"?Number(days.value):null,
+      admission_default:admission.value,settings:JSON.parse(settings.value)};
+    await call("/api/v2/connectors/configure",{definition:updated,revision:item?.revision??null});
+    await connectors();field("status").textContent="Connector configuration saved.";
+  });
+}
 function chooseInput() {
   const kind=field("kind").value;
   field("capture-content").hidden=kind==="image";
