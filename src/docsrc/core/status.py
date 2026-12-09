@@ -41,6 +41,9 @@ def status(library: Library, actor: Actor, collection: str = "reference") -> dic
           "staging": Staging(library).capacity(actor,collection),
           "pending_stage_payload_cleanup": stage_cleanup,
           "pending_reviews": reviews,
+          "consumer_subscriptions": count("SELECT count(*) FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'"),
+          "pending_deliveries": count("SELECT count(*) FROM consumer_deliveries WHERE collection=? AND state IN ('pending','leased')"),
+          "acknowledged_deliveries": count("SELECT count(*) FROM consumer_deliveries WHERE collection=? AND state='acked'"),
           "recovery_required": pending + cleanup + groups + deletions + batches + reviews + stage_cleanup > 0}
 
 
