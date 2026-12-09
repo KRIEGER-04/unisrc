@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -343,7 +343,9 @@ CREATE TABLE IF NOT EXISTS service_credentials (
     label TEXT NOT NULL,
     token_digest TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
-    revoked_at TEXT
+    revoked_at TEXT,
+    collection TEXT REFERENCES collections(id),
+    CHECK ((role='owner' AND collection IS NULL) OR (role='capture' AND collection IS NOT NULL))
 );
 CREATE TABLE IF NOT EXISTS save_intents (
     id TEXT PRIMARY KEY REFERENCES requests(operation_id),
