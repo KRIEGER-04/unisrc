@@ -11,6 +11,7 @@ import re
 import sqlite3
 
 from .commands import Actor, CoreError, LOCAL_OWNER
+from .filesystem import checked_dir
 
 # Collection IDs are also managed path components and portable identifiers.
 _COLLECTION_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -53,9 +54,11 @@ def local_installation_actor(db: sqlite3.Connection) -> Actor:
     return replace(LOCAL_OWNER, collections=frozenset(list_collections(db)))
 
 
-def create_collection(db: sqlite3.Connection, collection: str) -> str:
+def create_collection(db: sqlite3.Connection, collection: str, *, library: Path | None = None) -> str:
     """Idempotently create an empty domain collection under writer authority."""
     validate_collection_id(collection)
+    if library is not None:
+        checked_dir(library / collection, create=True)
     with db:
         db.execute("INSERT INTO collections(id) VALUES (?) ON CONFLICT(id) DO NOTHING", (collection,))
     return collection
