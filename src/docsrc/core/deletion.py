@@ -1,0 +1,439 @@
+"""Source-independent withdrawal, confirmed deletion plans and durable removal.
+
+Caller owns the installation writer authority. The confirmation digest binds
+all registered versions, ownership references, observations and linked private
+candidates. Files are moved to an operation-owned quarantine before unlink.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from docsrc.acquisition.identity_hint import acquisition_identity
+from .catalog import clear_projection
+from .commands import Actor, Conflict, CoreError, IntegrityError
+from .deletion_io import directory, exists, inspect_file, path_parts, quarantine, remove_empty, verify_at
+from .models import SourceIdentity, fingerprint
+from .prepared import decode_request, decode_packet
+from .retention import identity_digest
+
+if TYPE_CHECKING:
+    from .library import Library
+
+MAX_FILES=10000
+
+
+def _json(value: object) -> str:
+    return json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=True)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _authorize(actor: Actor, collection: str) -> None:
+    actor.require(collection,save=True)
+    if not actor.can_delete:
+        raise CoreError("source retention management is not authorized")
+
+
+def _source(library: Library, collection: str, source_id: str):
+    row=library.db.execute("SELECT * FROM sources WHERE id=? AND collection=?",(source_id,collection)).fetchone()
+    if row is None:
+        raise CoreError("unknown source")
+    return row
+
+
+def _blockers(library: Library, collection: str) -> list[str]:
+    db=library.db
+    checks=[
+        ("SELECT 1 FROM requests WHERE collection=? AND operation_id IS NOT NULL", "unfinished save or save cleanup"),
+        ("SELECT 1 FROM acquisition_groups WHERE collection=? AND completed_at IS NULL", "unfinished acquisition group"),
+        ("SELECT 1 FROM stage_payloads WHERE collection=? AND status<>'owned'", "unfinished private payload cleanup"),
+        ("SELECT 1 FROM stage_candidates WHERE collection=? AND (state IN ('promoting','promoted_cleanup','discarding') OR retrieval='acquiring')", "unfinished review action"),
+        ("SELECT 1 FROM deletion_operations WHERE collection=? AND status='pending'", "unfinished source deletion"),
+    ]
+    return [message for sql,message in checks if db.execute(sql,(collection,)).fetchone()]
+
+
+def _manifest_digest(library: Library, version: str) -> str:
+    return fingerprint([dict(a) for a in library._artifacts(version)])
+
+
+def _event(library: Library, collection: str, source_id: str, version: str, kind: str) -> None:
+    library.db.execute("INSERT OR IGNORE INTO lifecycle_events VALUES (?,?,?,?,?,?,?)",
+                       (uuid4().hex,collection,source_id,version,kind,_manifest_digest(library,version),_now()))
+
+
+def withdraw(library: Library, actor: Actor, source_id: str, expected_version: str,
+             collection: str="reference") -> dict:
+    _authorize(actor,collection)
+    source=_source(library,collection,source_id)
+    if source["current_version_id"]!=expected_version:
+        raise Conflict("current version changed; inspect before withdrawing")
+    if source["visibility"]=="withdrawn":
+        return {"source_id":source_id,"status":"withdrawn","version_id":expected_version}
+    if source["visibility"]!="active" or _blockers(library,collection):
+        raise Conflict("settle unfinished operations before withdrawal")
+    with library.db:
+        # Historical receipts and exact bytes remain, but normal reads are fenced.
+        for row in library.db.execute("SELECT id FROM versions WHERE source_id=?",(source_id,)).fetchall():
+            _event(library,collection,source_id,row["id"],"withdraw")
+        library.db.execute("UPDATE sources SET visibility='withdrawn' WHERE id=?",(source_id,))
+        clear_projection(library.db,source_id)
+    return {"source_id":source_id,"status":"withdrawn","version_id":expected_version}
+
+
+def withdrawn(library: Library, actor: Actor, collection: str="reference") -> list[dict]:
+    _authorize(actor,collection)
+    return [dict(row) for row in library.db.execute("""SELECT id AS source_id,current_version_id AS version_id
+        FROM sources WHERE collection=? AND visibility='withdrawn' ORDER BY id LIMIT 1000""",(collection,))]
+
+
+def _request_rows(library: Library, source_id: str) -> list[dict]:
+    return [dict(row) for row in library.db.execute("""SELECT r.actor,r.collection,r.id,r.version_id,r.binding,
+          a.parent_id,a.cache_key,a.relative_path
+          FROM requests r JOIN versions v ON v.id=r.version_id
+          LEFT JOIN acquisition_requests a ON (a.actor,a.collection,a.id)=(r.actor,r.collection,r.id)
+          WHERE v.source_id=? ORDER BY r.actor,r.id""",(source_id,))]
+
+
+def _identity_set(library: Library, source) -> set[SourceIdentity]:
+    db=library.db
+    values={SourceIdentity(source["namespace"],source["external_id"])}
+    for row in db.execute("SELECT namespace,external_id FROM aliases WHERE source_id=?",(source["id"],)):
+        values.add(SourceIdentity(row[0],row[1]))
+    for row in db.execute("""SELECT o.observed_namespace,o.observed_external_id FROM observations o
+        JOIN versions v ON v.id=o.version_id WHERE v.source_id=?""",(source["id"],)):
+        values.add(SourceIdentity(row[0],row[1]))
+    return values
+
+
+def _stage_entries(plan: dict) -> dict[str,int]:
+    blobs: dict[str,int]={}
+    if plan["kind"]=="packets":
+        entries=[entry for p in plan["packets"] for entry in [p["markdown"],*p["assets"],*p["observation_assets"]]]
+    elif plan["kind"]=="request":
+        r=plan["request"]
+        entries=[*r["evidence"],*r["observation_assets"]]+([r["file"]] if r["file"] else [])
+    else:
+        raise IntegrityError("unknown staged payload format")
+    for e in entries:
+        digest,size=e["sha256"],e["size"]
+        if not re.fullmatch(r"[0-9a-f]{64}",digest) or (digest in blobs and blobs[digest]!=size):
+            raise IntegrityError("invalid private payload digest")
+        blobs[digest]=size
+    return blobs
+
+
+def _linked_staging(library: Library, collection: str, source_id: str, identities: set[SourceIdentity],
+                    files: list[dict], blockers: list[str]) -> tuple[list[dict],list[str]]:
+    db=library.db
+    candidates=[]
+    directories=[]
+    for row in db.execute("""SELECT * FROM stage_candidates WHERE collection=? AND state IN ('inbox','filtered')
+                            ORDER BY id""",(collection,)).fetchall():
+        payloads=db.execute("SELECT * FROM stage_payloads WHERE candidate_id=? ORDER BY id",(row["id"],)).fetchall()
+        linked=False
+        mixed=False
+        try:
+            baseline=json.loads(row["baseline"]) if row["baseline"] is not None else []
+            for payload in payloads:
+                plan=json.loads(payload["plan"])
+                if plan["kind"]=="packets":
+                    matches=[]
+                    for i,p in enumerate(plan["packets"]):
+                        matches.append(SourceIdentity(**p["identity"]) in identities or
+                                       (i<len(baseline) and baseline[i] is not None and baseline[i][0]==source_id))
+                    if any(matches):
+                        linked=True
+                        mixed |= not all(matches)
+                else:
+                    request=decode_request(library.installation.staging/payload["id"],plan["request"])
+                    hint=acquisition_identity(request)
+                    linked |= hint in identities
+            if not linked:
+                continue
+            if mixed:
+                blockers.append("mixed staged candidate "+row["id"]+" contains unrelated outputs; review/discard explicitly")
+                continue
+            candidates.append({"id":row["id"],"revision":row["revision"],"state":row["state"],
+                               "payloads":[[p["id"],fingerprint(json.loads(p["plan"]))] for p in payloads]})
+            for payload in payloads:
+                relative="staging/"+payload["id"]
+                manifest=_stage_entries(json.loads(payload["plan"]))
+                with directory(library.installation.state,path_parts(relative)) as fd:
+                    if set(os.listdir(fd))!=set(manifest):
+                        raise IntegrityError("staging payload has missing or untracked files")
+                directories.append(relative)
+                for digest,size in sorted(manifest.items()):
+                    files.append({"root":"state","path":relative+"/"+digest,"sha256":digest,"size":size,
+                                  "owners":[["candidate",row["id"],payload["id"]]],"action":"delete"})
+        except (CoreError,ValueError,KeyError,OSError) as exc:
+            blockers.append("cannot verify staged candidate "+row["id"]+": "+str(exc))
+    return candidates,directories
+
+
+def plan_delete(library: Library, actor: Actor, source_id: str, collection: str="reference") -> dict:
+    """Read only: no recovery, cleanup, new directories, reservations or fences."""
+    _authorize(actor,collection)
+    db=library.db
+    source=_source(library,collection,source_id)
+    blockers=_blockers(library,collection)
+    if source["visibility"]=="deleting":
+        blockers.append("source already has a deletion intent")
+    versions=[{"id":r["id"],"fingerprint":r["fingerprint"]} for r in db.execute(
+        "SELECT id,fingerprint FROM versions WHERE source_id=? ORDER BY id",(source_id,))]
+    requests=_request_rows(library,source_id)
+    identities=_identity_set(library,source)
+    # Every physical path is checked against the complete authoritative owner
+    # inventory, including observation-only artifacts and historical versions.
+    owners=db.execute("""SELECT 'version' AS plane,s.id AS source_id,s.collection,v.id AS owner,
+        '' AS actor,a.role,a.name,a.path,a.sha256,a.size
+        FROM artifacts a JOIN versions v ON v.id=a.version_id JOIN sources s ON s.id=v.source_id
+        WHERE a.path IN (SELECT a2.path FROM artifacts a2 JOIN versions v2 ON v2.id=a2.version_id WHERE v2.source_id=?
+                         UNION SELECT oa.path FROM observation_artifacts oa JOIN observations o
+                         ON (oa.actor,oa.collection,oa.request_id)=(o.actor,o.collection,o.request_id)
+                         JOIN versions v3 ON v3.id=o.version_id WHERE v3.source_id=?)
+        UNION ALL SELECT 'observation',s.id,s.collection,o.request_id,o.actor,a.role,a.name,a.path,a.sha256,a.size
+        FROM observation_artifacts a JOIN observations o
+        ON (a.actor,a.collection,a.request_id)=(o.actor,o.collection,o.request_id)
+        JOIN versions v ON v.id=o.version_id JOIN sources s ON s.id=v.source_id
+        WHERE a.path IN (SELECT a2.path FROM artifacts a2 JOIN versions v2 ON v2.id=a2.version_id WHERE v2.source_id=?
+                         UNION SELECT oa.path FROM observation_artifacts oa JOIN observations o2
+                         ON (oa.actor,oa.collection,oa.request_id)=(o2.actor,o2.collection,o2.request_id)
+                         JOIN versions v3 ON v3.id=o2.version_id WHERE v3.source_id=?)
+        ORDER BY path,plane,source_id,owner,actor,role,name""",(source_id,)*4).fetchall()
+    paths={}
+    for row in owners:
+        paths.setdefault(row["path"],[]).append(dict(row))
+    files=[]
+    for path,refs in sorted(paths.items()):
+        first=refs[0]
+        exclusive=all(r["source_id"]==source_id for r in refs)
+        entry={"root":"library","path":path,"sha256":first["sha256"],"size":first["size"],
+               "owners":refs,"action":"delete" if exclusive else "preserve"}
+        files.append(entry)
+        if any((r["sha256"],r["size"],r["collection"])!=(first["sha256"],first["size"],collection) for r in refs):
+            blockers.append("conflicting ownership: "+path)
+        if any(r["role"]=="markdown" for r in refs) and (not exclusive or len(refs)!=1):
+            blockers.append("canonical Markdown has conflicting owners: "+path)
+    groups=[]
+    group_keys=sorted({(r["actor"],r["parent_id"]) for r in requests if r["parent_id"]})
+    for actor_id,parent in group_keys:
+        group=db.execute("SELECT * FROM acquisition_groups WHERE actor=? AND collection=? AND id=?",
+                         (actor_id,collection,parent)).fetchone()
+        if group is None or group["completed_at"] is None:
+            blockers.append("unfinished or missing parent acquisition group")
+            continue
+        if group["work_id"] and os.path.lexists(library.installation.work/group["work_id"]):
+            blockers.append("completed acquisition still has private work bytes; replay it before deletion")
+        parent_row=db.execute("SELECT cache_key FROM acquisition_requests WHERE actor=? AND collection=? AND id=?",
+                              (actor_id,collection,parent)).fetchone()
+        siblings=[dict(r) for r in db.execute("""SELECT a.id,r.version_id,v.source_id FROM acquisition_requests a
+            LEFT JOIN requests r ON (a.actor,a.collection,a.id)=(r.actor,r.collection,r.id)
+            LEFT JOIN versions v ON v.id=r.version_id WHERE a.actor=? AND a.collection=? AND a.parent_id=?
+            ORDER BY a.ordinal""",(actor_id,collection,parent))]
+        groups.append({"actor":actor_id,"id":parent,"cache_key":parent_row["cache_key"],
+                       "plan_digest":fingerprint(json.loads(group["plan"])),"children":siblings})
+    candidates,dirs=_linked_staging(library,collection,source_id,identities,files,blockers)
+    # All files are verified, even shared paths that will be preserved.
+    if len(files)>MAX_FILES:
+        blockers.append("deletion exceeds file count limit")
+    for entry in files[:MAX_FILES]:
+        root=library.installation.library if entry["root"]=="library" else library.installation.state
+        try:
+            inspect_file(root,entry,exclusive=entry["action"]=="delete")
+        except (CoreError,OSError) as exc:
+            blockers.append("cannot verify "+entry["root"]+":"+entry["path"]+": "+str(exc))
+    # A source without a registered note for every accepted version is not
+    # a valid deletion target, even if it currently has no files on disk.
+    notes={r["owner"] for r in owners if r["source_id"]==source_id and r["plane"]=="version" and r["role"]=="markdown"}
+    if not versions or notes!={v["id"] for v in versions}:
+        blockers.append("incomplete canonical version manifest")
+    plan={"installation_id":library.installation.id,"collection":collection,"source_id":source_id,
+          "visibility":source["visibility"],"current_version_id":source["current_version_id"],
+          "versions":versions,"requests":requests,"groups":groups,"candidates":candidates,
+          "staging_directories":dirs,"identity_digests":sorted(identity_digest(i) for i in identities),
+          "files":files,"blockers":sorted(set(blockers))}
+    return {**plan,"digest":fingerprint(plan),"can_delete":not blockers}
+
+
+def _summary(plan: dict) -> dict:
+    return {"source_id":plan["source_id"],"versions":len(plan["versions"]),
+            "deleted_files":sum(e["action"]=="delete" for e in plan["files"]),
+            "preserved_shared_files":sum(e["action"]=="preserve" for e in plan["files"]),
+            "discarded_candidates":len(plan["candidates"]),"revoked_groups":len(plan["groups"])}
+
+
+def delete(library: Library, actor: Actor, source_id: str, digest: str, collection: str="reference") -> dict:
+    _authorize(actor,collection)
+    db=library.db
+    previous=db.execute("SELECT * FROM deletion_operations WHERE source_id=? AND collection=?",
+                        (source_id,collection)).fetchone()
+    if previous:
+        if previous["digest"]!=digest:
+            raise Conflict("deletion confirmation differs from recorded operation")
+        if previous["status"]!="completed":
+            _finish(library,previous)
+        row=db.execute("SELECT * FROM deletion_operations WHERE id=?",(previous["id"],)).fetchone()
+        return {"operation_id":row["id"],"status":row["status"],**json.loads(row["summary"])}
+    plan=plan_delete(library,actor,source_id,collection)
+    if plan["digest"]!=digest:
+        raise Conflict("deletion plan is stale; inspect a new plan")
+    if not plan["can_delete"]:
+        raise Conflict("deletion has blockers; resolve them and inspect a new plan")
+    operation=uuid4().hex
+    with db:
+        db.execute("INSERT INTO deletion_operations VALUES (?,?,?,?,'pending',?,?,?,NULL)",
+                   (operation,collection,source_id,digest,_json(plan),_json(_summary(plan)),_now()))
+        db.execute("UPDATE sources SET visibility='deleting' WHERE id=?",(source_id,))
+        clear_projection(db,source_id)
+        for version in plan["versions"]:
+            _event(library,collection,source_id,version["id"],"delete")
+        for item in plan["identity_digests"]:
+            db.execute("INSERT INTO suppressed_identities VALUES (?,?,?)",(collection,item,source_id))
+        for key in sorted({r["cache_key"] for r in [*plan["requests"],*plan["groups"]] if r["cache_key"]}):
+            db.execute("INSERT OR IGNORE INTO suppressed_acquisitions VALUES (?,?,?)",(collection,key,source_id))
+        for candidate in plan["candidates"]:
+            db.execute("UPDATE stage_candidates SET state='discarding',revision=revision+1,updated_at=? WHERE id=?",
+                       (_now(),candidate["id"]))
+        for ordinal,entry in enumerate(plan["files"]):
+            if entry["action"]=="delete":
+                db.execute("INSERT INTO deletion_files VALUES (?,?,?,?,?,?,'pending')",
+                           (operation,ordinal,entry["root"],entry["path"],entry["sha256"],entry["size"]))
+    row=db.execute("SELECT * FROM deletion_operations WHERE id=?",(operation,)).fetchone()
+    _finish(library,row)
+    return {"operation_id":operation,"status":"completed",**_summary(plan)}
+
+
+def _remove_file(library: Library, operation: str, row, qparts: tuple[str,...]) -> None:
+    db=library.db
+    root=library.installation.library if row["root"]=="library" else library.installation.state
+    parts=path_parts(row["path"])
+    name=parts[-1]
+    target=f"{row['ordinal']:08d}"
+    phase=row["phase"]
+    def transition(value):
+        with db:
+            db.execute("UPDATE deletion_files SET phase=? WHERE operation_id=? AND ordinal=?",
+                       (value,operation,row["ordinal"]))
+    with directory(root,parts[:-1]) as parent,directory(root,qparts) as qfd:
+        if phase=="pending":
+            if exists(qfd,target):
+                raise IntegrityError("unexpected quarantine file")
+            verify_at(parent,name,row["sha256"],row["size"],exclusive=True)
+            transition("moving")
+            phase="moving"
+        if phase=="moving":
+            source_present=exists(parent,name)
+            held=exists(qfd,target)
+            if source_present and not held:
+                verify_at(parent,name,row["sha256"],row["size"],exclusive=True)
+                os.rename(name,target,src_dir_fd=parent,dst_dir_fd=qfd)
+                os.fsync(parent)
+                os.fsync(qfd)
+            elif source_present or not held:
+                raise IntegrityError("ambiguous deletion move; original and quarantine require reconciliation")
+            verify_at(qfd,target,row["sha256"],row["size"],exclusive=True)
+            transition("quarantined")
+            phase="quarantined"
+        if exists(parent,name):
+            raise IntegrityError("original path reappeared during deletion; preserved")
+        if phase=="quarantined":
+            if exists(qfd,target):
+                verify_at(qfd,target,row["sha256"],row["size"],exclusive=True)
+                os.unlink(target,dir_fd=qfd)
+                os.fsync(qfd)
+            transition("done")
+        elif phase=="done" and exists(qfd,target):
+            raise IntegrityError("completed deletion quarantine unexpectedly occupied")
+
+
+def _revoke(db,actor: str,collection: str,request_id: str) -> None:
+    db.execute("INSERT OR IGNORE INTO revoked_requests VALUES (?,?,?)",(actor,collection,request_id))
+
+
+def _purge_registry(library: Library, operation, plan: dict) -> None:
+    db=library.db
+    source=operation["source_id"]
+    collection=operation["collection"]
+    with db:
+        # Promotion groups can span several sources. Revoke only the parent
+        # replay envelope and the deleted source's child receipts; independent
+        # surviving child receipts and accepted artifacts remain usable.
+        for group in plan["groups"]:
+            args=(group["actor"],collection,group["id"])
+            _revoke(db,*args)
+            db.execute("""UPDATE stage_candidates SET promotion_id=NULL,promotion_actor=NULL,state='discarded',
+                retrieval='none',revision=revision+1,updated_at=? WHERE promotion_actor=? AND collection=? AND promotion_id=?""",
+                       (_now(),*args))
+            db.execute("DELETE FROM acquisition_groups WHERE actor=? AND collection=? AND id=?",args)
+            db.execute("UPDATE acquisition_requests SET parent_id=NULL,ordinal=NULL WHERE actor=? AND collection=? AND parent_id=?",args)
+            db.execute("DELETE FROM acquisition_requests WHERE actor=? AND collection=? AND id=?",args)
+        for request in plan["requests"]:
+            args=(request["actor"],collection,request["id"])
+            _revoke(db,*args)
+            db.execute("DELETE FROM observation_artifacts WHERE actor=? AND collection=? AND request_id=?",args)
+            db.execute("DELETE FROM observations WHERE actor=? AND collection=? AND request_id=?",args)
+            db.execute("DELETE FROM requests WHERE actor=? AND collection=? AND id=?",args)
+            db.execute("DELETE FROM acquisition_requests WHERE actor=? AND collection=? AND id=?",args)
+        for candidate in plan["candidates"]:
+            cid=candidate["id"]
+            db.execute("""UPDATE stage_candidates SET state='discarded',retrieval='none',
+                input_payload=NULL,prepared_payload=NULL,baseline=NULL,updated_at=? WHERE id=?""",(_now(),cid))
+            db.execute("DELETE FROM stage_payloads WHERE candidate_id=?",(cid,))
+        clear_projection(db,source)
+        db.execute("DELETE FROM tweet_match_index WHERE source_id=?",(source,))
+        db.execute("DELETE FROM aliases WHERE source_id=?",(source,))
+        db.execute("UPDATE sources SET current_version_id=NULL WHERE id=?",(source,))
+        db.execute("DELETE FROM artifacts WHERE version_id IN (SELECT id FROM versions WHERE source_id=?)",(source,))
+        db.execute("DELETE FROM versions WHERE source_id=?",(source,))
+        db.execute("DELETE FROM sources WHERE id=?",(source,))
+        db.execute("DELETE FROM deletion_files WHERE operation_id=?",(operation["id"],))
+        db.execute("UPDATE deletion_operations SET status='completed',plan=NULL,completed_at=? WHERE id=?",
+                   (_now(),operation["id"]))
+
+
+def _finish(library: Library, operation) -> None:
+    if operation["status"]=="completed":
+        return
+    plan=json.loads(operation["plan"])
+    op=operation["id"]
+    db=library.db
+    if fingerprint({k:v for k,v in plan.items() if k not in {"digest","can_delete"}})!=operation["digest"]:
+        raise IntegrityError("deletion intent digest mismatch")
+    roots={"library":library.installation.library,"state":library.installation.state}
+    locations={"library":(".docsrc",),"state":("staging",)}
+    rows=db.execute("SELECT * FROM deletion_files WHERE operation_id=? ORDER BY ordinal",(op,)).fetchall()
+    qdirs={}
+    try:
+        # Even completed files must be absent before final registry purge.
+        for row in rows:
+            root=roots[row["root"]]
+            if row["root"] not in qdirs:
+                qdirs[row["root"]]=quarantine(root,locations[row["root"]],op)
+            _remove_file(library,op,row,qdirs[row["root"]])
+        for kind,parts in qdirs.items():
+            remove_empty(roots[kind],parts)
+        # Preserve unrelated/untracked library files and directories. Only
+        # operation-owned, now empty staging directories are removed.
+        for relative in plan["staging_directories"]:
+            remove_empty(roots["state"],path_parts(relative))
+        # Shared objects must still match their original manifest.
+        for entry in plan["files"]:
+            if entry["action"]=="preserve":
+                inspect_file(roots[entry["root"]],entry,exclusive=False)
+    except (OSError,CoreError) as exc:
+        raise IntegrityError("deletion remains fenced; inspect original/quarantine files: "+str(exc)) from exc
+    _purge_registry(library,operation,plan)
+
+
+def recover_deletions(library: Library) -> None:
+    for row in library.db.execute("SELECT * FROM deletion_operations WHERE status='pending' ORDER BY id").fetchall():
+        _finish(library,row)
