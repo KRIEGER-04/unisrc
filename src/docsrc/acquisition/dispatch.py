@@ -119,8 +119,8 @@ def validate_request(request: AcquisitionRequest) -> str:
             if record.media_type!="application/json" or len(record.data)>1024*1024:
                 raise ValueError("invalid supplied tweet record")
             validate_status(json.loads(record.data),expected_id=sid)
-    elif records or (request.tweet_media,request.tweet_image_max_bytes,request.tweet_video_max_bytes)!=(
-            "all",MAX_ARTIFACT_BYTES,MAX_ARTIFACT_BYTES):
+    elif records or (request.tweet_thread,request.tweet_media,request.tweet_image_max_bytes,request.tweet_video_max_bytes)!=(
+            True,"all",MAX_ARTIFACT_BYTES,MAX_ARTIFACT_BYTES):
         raise ValueError("tweet record/media options require the tweet profile")
     if profile == "publication":
         publication_locator(request.locator)
@@ -185,7 +185,7 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
         "language": request.language, "transcription_model": request.transcription_model,
         "continuous_context": request.continuous_context,
         "episode": request.episode, "podcast_transcript": request.podcast_transcript,
-        "tweet_media":request.tweet_media,"tweet_image_max_bytes":request.tweet_image_max_bytes,
+        "tweet_thread":request.tweet_thread,"tweet_media":request.tweet_media,"tweet_image_max_bytes":request.tweet_image_max_bytes,
         "tweet_video_max_bytes":request.tweet_video_max_bytes,
     })
 
@@ -238,7 +238,7 @@ def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacke
     elif profile == "tweet":
         assert request.locator is not None
         record=next((a for a in request.evidence if a.role=="tweet_record"),None)
-        packet = tweet(request.locator,record=record,media_mode=request.tweet_media,
+        packet = tweet(request.locator,record=record,include_thread=request.tweet_thread,media_mode=request.tweet_media,
                        image_max_bytes=request.tweet_image_max_bytes,video_max_bytes=request.tweet_video_max_bytes)
     elif profile == "youtube":
         packet = youtube(request)
