@@ -292,6 +292,10 @@ class Handler(BaseHTTPRequestHandler):
             self._model(EmptyInput)
             self._json(200,delivery.pull(lib,subscription))
             return
+        status_match=re.fullmatch(r"events/("+HEX+r")",action)
+        if status_match and not post:
+            self._json(200,delivery.event_status(lib,subscription,status_match[1]))
+            return
         match=re.fullmatch(r"events/("+HEX+r")/(ack|retry)",action)
         if match and post:
             event,operation=match.groups()
