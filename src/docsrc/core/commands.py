@@ -29,6 +29,8 @@ class Actor:
     can_save: bool = False
     can_manage_identity: bool = False
     can_use_hosted_vision: bool = False
+    can_stage: bool = False
+    can_review: bool = False
 
     def __post_init__(self) -> None:
         if not _ID.fullmatch(self.id):
@@ -39,7 +41,8 @@ class Actor:
             raise CoreError("collection or operation not authorized")
 
 
-LOCAL_OWNER = Actor("local-owner", frozenset({"reference"}), can_save=True, can_manage_identity=True, can_use_hosted_vision=True)
+LOCAL_OWNER = Actor("local-owner", frozenset({"reference"}), can_save=True, can_manage_identity=True, can_use_hosted_vision=True,
+                    can_stage=True, can_review=True)
 
 
 @dataclass(frozen=True)
@@ -73,3 +76,32 @@ class MultiReceipt:
     request_id: str
     status: Literal["saved", "duplicate"]
     items: tuple[Receipt, ...]
+
+
+
+@dataclass(frozen=True)
+class StageReceipt:
+    request_id: str
+    candidate_id: str
+    status: Literal["staged", "filtered", "promoting", "promoted", "discarding", "discarded"]
+    revision: int
+    retrieval: str
+
+
+@dataclass(frozen=True)
+class ReviewCommand:
+    request_id: str
+    candidate_id: str
+    expected_revision: int
+    action: Literal["acquire", "refresh", "promote", "filter", "restore", "discard"]
+    allow_hosted_vision: bool = False
+
+    def __post_init__(self) -> None:
+        if not _ID.fullmatch(self.request_id) or not re.fullmatch(r"[0-9a-f]{32}", self.candidate_id):
+            raise ValueError("invalid review request or candidate ID")
+        if type(self.expected_revision) is not int or self.expected_revision < 1:
+            raise ValueError("invalid expected review revision")
+        if self.action not in {"acquire", "refresh", "promote", "filter", "restore", "discard"}:
+            raise ValueError("invalid review action")
+        if type(self.allow_hosted_vision) is not bool or (self.allow_hosted_vision and self.action != "acquire"):
+            raise ValueError("hosted vision approval is only for acquisition")

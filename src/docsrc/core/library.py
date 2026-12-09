@@ -177,6 +177,10 @@ class Library:
         """Record a new request for an already verified cached acquisition."""
         actor.require(collection, save=True)
         args = (actor.id, collection, request_id)
+        if self.db.execute("SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone() or self.db.execute(
+            "SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?", args
+        ).fetchone():
+            raise Conflict("request ID belongs to a staged or review action")
         reserved = self.db.execute(
             "SELECT binding FROM acquisition_requests WHERE actor=? AND collection=? AND id=?", args
         ).fetchone()
@@ -253,6 +257,10 @@ class Library:
                                "admission": request.admission.value,
                                "producer": provenance["producer"], "detail": provenance["detail"]})
         args = (actor.id, request.collection, request.request_id)
+        if self.db.execute("SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone() or self.db.execute(
+            "SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?", args
+        ).fetchone():
+            raise Conflict("request ID belongs to a staged or review action")
         acquisition = self.db.execute(
             "SELECT binding FROM acquisition_requests WHERE actor=? AND collection=? AND id=?", args
         ).fetchone()

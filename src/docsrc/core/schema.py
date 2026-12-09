@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -171,6 +171,59 @@ CREATE TABLE IF NOT EXISTS observation_artifacts (
     FOREIGN KEY (actor, collection, request_id) REFERENCES observations(actor, collection, request_id)
 );
 CREATE INDEX IF NOT EXISTS observation_artifacts_by_path ON observation_artifacts(path);
+CREATE TABLE IF NOT EXISTS staging_limits (
+    collection TEXT PRIMARY KEY REFERENCES collections(id),
+    max_items INTEGER NOT NULL CHECK (max_items > 0),
+    max_bytes INTEGER NOT NULL CHECK (max_bytes > 0)
+);
+CREATE TABLE IF NOT EXISTS stage_payloads (
+    id TEXT PRIMARY KEY,
+    collection TEXT NOT NULL REFERENCES collections(id),
+    candidate_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('writing','owned','cleanup')),
+    plan TEXT NOT NULL,
+    byte_size INTEGER NOT NULL CHECK (byte_size >= 0)
+);
+CREATE INDEX IF NOT EXISTS stage_payload_owner ON stage_payloads(candidate_id);
+CREATE TABLE IF NOT EXISTS stage_candidates (
+    id TEXT PRIMARY KEY,
+    collection TEXT NOT NULL REFERENCES collections(id),
+    fingerprint TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('inbox','filtered','promoting','promoted_cleanup','promoted','discarding','discarded')),
+    retrieval TEXT NOT NULL CHECK (retrieval IN ('unacquired','acquiring','ready','failed','uncertain','none')),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    input_payload TEXT REFERENCES stage_payloads(id),
+    prepared_payload TEXT REFERENCES stage_payloads(id),
+    baseline TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    promotion_actor TEXT,
+    promotion_id TEXT,
+    UNIQUE (collection,fingerprint),
+    UNIQUE (collection,id)
+);
+CREATE INDEX IF NOT EXISTS stage_inbox ON stage_candidates(collection,state,updated_at);
+CREATE TABLE IF NOT EXISTS stage_requests (
+    actor TEXT NOT NULL,
+    collection TEXT NOT NULL REFERENCES collections(id),
+    id TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    admission TEXT NOT NULL CHECK (admission IN ('stage','classify')),
+    candidate_id TEXT NOT NULL,
+    PRIMARY KEY (actor,collection,id),
+    FOREIGN KEY (collection,candidate_id) REFERENCES stage_candidates(collection,id)
+);
+CREATE TABLE IF NOT EXISTS review_requests (
+    actor TEXT NOT NULL,
+    collection TEXT NOT NULL REFERENCES collections(id),
+    id TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('acquire','refresh','promote','filter','restore','discard')),
+    status TEXT NOT NULL CHECK (status IN ('pending','done','failed','uncertain')),
+    PRIMARY KEY (actor,collection,id),
+    FOREIGN KEY (collection,candidate_id) REFERENCES stage_candidates(collection,id)
+);
 CREATE TABLE IF NOT EXISTS save_intents (
     id TEXT PRIMARY KEY REFERENCES requests(operation_id),
     plan TEXT NOT NULL

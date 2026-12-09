@@ -104,6 +104,10 @@ class Installation:
         return self.state / "work"
 
     @property
+    def staging(self) -> Path:
+        return self.state / "staging"
+
+    @property
     def marker(self) -> Path:
         return self.library / ".docsrc/installation.json"
 
@@ -112,6 +116,7 @@ class Installation:
         checked_dir(self.library)
         checked_dir(self.library / ".docsrc")
         checked_dir(self.work)
+        checked_dir(self.staging)
         if read_regular(self.marker, 4096) != marker_bytes(self.id):
             raise Conflict("library belongs to another installation")
 
@@ -167,6 +172,7 @@ def initialize(state: Path, library: Path | None = None) -> Installation:
             checked_dir(installation.library)
             checked_dir(installation.library / ".docsrc", create=True)
             checked_dir(installation.work, create=True)
+            checked_dir(installation.staging, create=True)
             if not os.path.lexists(installation.marker):
                 try:
                     write_new(installation.marker, marker_bytes(installation.id))

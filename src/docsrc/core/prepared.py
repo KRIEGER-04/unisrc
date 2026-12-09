@@ -1,0 +1,86 @@
+"""Shared exact-byte codec for private prepared acquisition results."""
+from __future__ import annotations
+
+from dataclasses import asdict, fields
+from datetime import datetime
+from pathlib import Path
+
+from .commands import CoreError
+from .filesystem import MAX_PACKET_BYTES, checked_dir, verify
+from .library import packet_fingerprint
+from .models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, sha256
+
+
+def encode_packets(packets: tuple[DocumentPacket, ...]) -> tuple[list[dict], dict[str, bytes]]:
+    if not 1 <= len(packets) <= 100 or len({p.identity for p in packets}) != len(packets):
+        raise CoreError("invalid multi-document result count or duplicate identity")
+    blobs: dict[str, bytes] = {}
+    plan = []
+    for packet in packets:
+        packet_fingerprint(packet)
+        def store(data: bytes) -> dict:
+            digest = sha256(data)
+            blobs.setdefault(digest, data)
+            return {"sha256": digest, "size": len(data)}
+        plan.append({
+            "identity": asdict(packet.identity), "metadata": asdict(packet.metadata),
+            "coverage": packet.coverage, "markdown": store(packet.markdown),
+            "provenance": {**asdict(packet.provenance), "observed_at": packet.provenance.observed_at.isoformat()},
+            "assets": [{"role": a.role, "name": a.name, "media_type": a.media_type, **store(a.data)}
+                       for a in packet.assets],
+            "observation_assets": [{"role": a.role, "name": a.name, "media_type": a.media_type, **store(a.data)}
+                                   for a in packet.observation_assets],
+        })
+    if sum(map(len, blobs.values())) > MAX_PACKET_BYTES:
+        raise CoreError("multi-document result exceeds private byte budget")
+    return plan, blobs
+
+
+def decode_packet(work: Path, plan: dict) -> DocumentPacket:
+    checked_dir(work)
+    def read(entry: dict) -> bytes:
+        return verify(work / entry["sha256"], entry["sha256"], entry["size"])
+    p = plan["provenance"]
+    metadata = plan["metadata"]
+    return DocumentPacket(
+        SourceIdentity(**plan["identity"]),
+        DocumentMetadata(**{**metadata, "authors": tuple(metadata["authors"]), "tags": tuple(metadata["tags"])}),
+        read(plan["markdown"]),
+        tuple(Artifact(a["role"], a["name"], a["media_type"], read(a)) for a in plan["assets"]),
+        plan["coverage"], Provenance(p["producer"], datetime.fromisoformat(p["observed_at"]), p["detail"]),
+        tuple(Artifact(a["role"], a["name"], a["media_type"], read(a)) for a in plan["observation_assets"]),
+    )
+
+
+def encode_request(request: AcquisitionRequest) -> tuple[dict, dict[str, bytes]]:
+    blobs: dict[str, bytes] = {}
+
+    def artifact(a: Artifact) -> dict:
+        digest = a.digest
+        blobs.setdefault(digest, a.data)
+        return {"role": a.role, "name": a.name, "media_type": a.media_type,
+                "sha256": digest, "size": len(a.data)}
+
+    plan = {field.name: getattr(request, field.name) for field in fields(request)
+            if field.name not in {"file", "evidence", "observation_assets"}}
+    plan["file"] = artifact(request.file) if request.file else None
+    plan["evidence"] = [artifact(a) for a in request.evidence]
+    plan["observation_assets"] = [artifact(a) for a in request.observation_assets]
+    if sum(map(len, blobs.values())) > MAX_PACKET_BYTES:
+        raise CoreError("prepared request exceeds private byte budget")
+    return plan, blobs
+
+
+def decode_request(work: Path, plan: dict) -> AcquisitionRequest:
+    checked_dir(work)
+
+    def artifact(entry: dict) -> Artifact:
+        data = verify(work / entry["sha256"], entry["sha256"], entry["size"])
+        return Artifact(entry["role"], entry["name"], entry["media_type"], data)
+
+    values = dict(plan)
+    values["file"] = artifact(plan["file"]) if plan["file"] else None
+    values["evidence"] = tuple(artifact(a) for a in plan["evidence"])
+    values["observation_assets"] = tuple(artifact(a) for a in plan["observation_assets"])
+    values["tags"] = tuple(plan["tags"])
+    return AcquisitionRequest(**values)
