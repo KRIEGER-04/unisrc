@@ -5,7 +5,7 @@ from .commands import Actor, Conflict, CoreError, IntakeRequest, Receipt
 from .library import Library
 from .models import AcquisitionRequest, AdmissionPolicy, SourceIdentity, fingerprint
 from subprocess import TimeoutExpired
-from docsrc.acquisition.dispatch import produce, request_fingerprint, validate_request
+from docsrc.acquisition.dispatch import acquisition_cache_key, produce, request_fingerprint, validate_request
 
 
 def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt:
@@ -16,6 +16,7 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt:
     request = command.input
     profile = validate_request(request)
     key = request_fingerprint(request, profile)
+    cache_key = acquisition_cache_key(request, profile)
     binding = fingerprint({"input": key, "admission": command.admission.value,
                            "reprocess": request.reprocess})
     args = (actor.id, command.collection, command.request_id)
@@ -38,9 +39,10 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt:
             raise CoreError("unknown collection")
         with db:
             db.execute("INSERT INTO acquisition_requests VALUES (?, ?, ?, ?, ?)",
-                       (*args, binding, key if request.file is not None else None))
-    # New URL requests deliberately retrieve again; only exact local inputs are cached.
-    if request.file is not None and not request.reprocess:
+                       (*args, binding, cache_key))
+    # Exact local inputs and verified native tweet IDs are reused by default.
+    # Ordinary mutable website URLs continue to retrieve on a new request.
+    if cache_key is not None and not request.reprocess:
         cached = db.execute(
             """SELECT r.version_id,o.observed_namespace,o.observed_external_id
                FROM acquisition_requests a
@@ -48,7 +50,7 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt:
                JOIN observations o ON (o.actor,o.collection,o.request_id)=(a.actor,a.collection,a.id)
                JOIN versions v ON v.id=r.version_id
                WHERE a.collection=? AND a.cache_key=? AND r.status IN ('saved','duplicate')
-               ORDER BY v.accepted_at DESC, v.id LIMIT 1""", (command.collection, key),
+               ORDER BY v.accepted_at DESC, v.id LIMIT 1""", (command.collection, cache_key),
         ).fetchone()
         if cached:
             return library.reuse_acquisition(actor, command.collection, command.request_id, binding,

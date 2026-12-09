@@ -27,6 +27,35 @@ import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse, unquote
 
+from docsrc.acquisition.tweet_identity import (
+    TWITTER_AUTHOR_KEY_RE,
+    normalize_twitter_author_key,
+    twitter_key_from_url,
+    canonical_tweet_identity,
+    norm_handle,
+    handle_plain,
+    norm_text,
+    norm_ts,
+    validated_screenshot_timestamp,
+    tweet_fingerprint,
+    screenshot_match_keys,
+    tweet_duplicate_text,
+    tweet_match_score,
+    unique_tweet_match,
+    live_status_id,
+    live_node_id,
+    live_date_fields,
+)
+from docsrc.acquisition.tweet_fetch import (
+    LIVE_TWEET_SETTINGS,
+    LIVE_JSON_LIMIT,
+    LIVE_MEDIA_LIMIT,
+    live_check_http_url,
+    live_media_extension,
+    live_http,
+)
+from docsrc.acquisition.tweet_fetch import LiveTweetFetcher as SharedLiveTweetFetcher
+
 from docsrc.acquisition.pdf_text import (
     PDF_LIST_RE,
     PDF_COMMON_HYPHEN_PREFIXES,
@@ -1205,156 +1234,6 @@ def frontmatter(fields: list[tuple[str, object | None]]) -> str:
     lines += ["---", ""]
     return "\n".join(lines)
 
-
-
-TWITTER_AUTHOR_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
-
-
-def normalize_twitter_author_key(value: str | None) -> str:
-    value = (value or "").strip().lstrip("@")
-    if TWITTER_AUTHOR_KEY_RE.fullmatch(value):
-        return value.lower()
-    return ""
-
-
-def twitter_key_from_url(value: str | None) -> str:
-    value = (value or "").strip()
-    if re.match(r"^https?://(?:www\.)?(?:x|twitter)\.com/i/(?:web/)?status/",value,re.I):
-        return ""
-    m = re.search(
-        r"https?://(?:www\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})(?:/|$)",
-        value,
-        re.I,
-    )
-    return normalize_twitter_author_key(m.group(1)) if m else ""
-
-
-def canonical_tweet_identity(
-    author: str | None,
-    handle_like: str | None,
-    *,
-    author_key: str | None = None,
-    author_url: str | None = None,
-    tweet_url: str | None = None,
-    trust_bare_handle_like: bool = False,
-) -> tuple[str | None, str | None]:
-    """
-    Return (display_author, author_key).
-
-    `author` is the literal visible tweet display name; it is never fuzzy
-    matched, corrected, canonicalized, translated, or expanded.
-
-    `author_key` is the normalized X/Twitter handle without "@". Handles are
-    identifiers, not names: spelling is never fuzzy-normalized or corrected.
-
-    Trusted exact handle evidence, in order:
-      1. canonical author_key
-      2. X/Twitter tweet URL
-      3. X/Twitter author URL
-      4. explicit @handle in the handle field
-      5. bare legacy handle only when the caller explicitly marks it trusted
-
-    Model output is deliberately NOT allowed to turn an arbitrary bare ASCII
-    string in the `handle` field into an identity key.
-    """
-    display = (author or "").strip()
-    legacy = (handle_like or "").strip()
-
-    explicit_key = normalize_twitter_author_key(author_key)
-    url_key = (
-        twitter_key_from_url(tweet_url)
-        or twitter_key_from_url(author_url)
-    )
-    handle_at_key = (
-        normalize_twitter_author_key(legacy)
-        if legacy.startswith("@")
-        else ""
-    )
-    trusted_bare_key = (
-        normalize_twitter_author_key(legacy)
-        if trust_bare_handle_like and not legacy.startswith("@")
-        else ""
-    )
-
-    key = explicit_key or url_key or handle_at_key or trusted_bare_key
-
-    author_at_key = (
-        normalize_twitter_author_key(display)
-        if display.startswith("@")
-        else ""
-    )
-
-    # Strong reversed-field recovery: the `author` field contains a literal
-    # @handle while `handle` contains something else. The literal @handle wins
-    # exactly; the other field may be the display name.
-    if author_at_key:
-        if not explicit_key and not url_key:
-            key = author_at_key
-        if legacy and not legacy.startswith("@"):
-            display = legacy
-        elif normalize_twitter_author_key(display) == key:
-            display = ""
-
-    if not display and legacy and not legacy.startswith("@"):
-        display = legacy
-
-    if display.startswith("@") and normalize_twitter_author_key(display) == key:
-        display = ""
-
-    return display or None, key or None
-
-
-
-def norm_handle(s: str | None) -> str:
-    if not s:
-        return ""
-    s = s.strip()
-    if not s.startswith("@"):
-        s = "@" + s
-    return s.lower()
-
-
-def handle_plain(s: str | None) -> str:
-    return norm_handle(s).lstrip("@")
-
-
-def norm_text(s: str | None) -> str:
-    return re.sub(r"\s+", " ", html.unescape(s or "")).strip().lower()
-
-
-def norm_ts(s: str | None) -> str | None:
-    if not s:
-        return None
-    s = s.strip()
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
-        return s
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?", s):
-        return s
-    return None
-
-
-def validated_screenshot_timestamp(
-    timestamp: str | None,
-    timestamp_raw: str | None,
-) -> str | None:
-    """
-    Accept a model-derived absolute timestamp only when the visible/raw
-    timestamp text itself contains the same four-digit year.
-
-    This prevents a vision model from silently assigning an absolute year to
-    timeline screenshots that only show relative dates/times.
-    """
-    ts = norm_ts(timestamp)
-    if not ts:
-        return None
-
-    raw = (timestamp_raw or "").strip()
-    year = ts[:4]
-
-    if not raw or year not in raw:
-        return None
-
-    return ts
 
 
 def user_config_path() -> Path:
@@ -5080,18 +4959,6 @@ def parse_tweet_image(
 
 
 
-def tweet_fingerprint(t: dict) -> str:
-    q = t.get("quoted_tweet") or {}
-    base = "\n".join([
-        norm_handle(t.get("handle")),
-        norm_ts(t.get("timestamp")) or "",
-        norm_text(t.get("text")),
-        norm_handle(q.get("handle")),
-        norm_text(q.get("text")),
-    ])
-    return hashlib.sha256(base.encode()).hexdigest()
-
-
 def similar_db_tweet(db: sqlite3.Connection, t: dict):
     handle, minute, date = screenshot_match_keys(t)
     if not handle or not date:
@@ -7062,34 +6929,6 @@ def indexed_tweet_records(
         })
 
     return records
-
-
-def screenshot_match_keys(
-    t: dict,
-) -> tuple[str, str | None, str | None]:
-    handle = (
-        normalize_twitter_author_key(t.get("author_key"))
-        or normalize_twitter_author_key(t.get("handle"))
-    )
-    ts = validated_screenshot_timestamp(
-        t.get("timestamp"),
-        t.get("timestamp_raw"),
-    )
-    if not handle or not ts:
-        return handle, None, None
-
-    date = ts[:10]
-    minute = ts[:16] if len(ts) >= 16 else None
-    return handle, minute, date
-
-
-def tweet_duplicate_text(s: str | None) -> str:
-    s = norm_text(s)
-    # URLs are often represented differently between screenshots and API
-    # notes. Keep the surrounding tweet text as the comparison signal.
-    s = re.sub(r"https?://\S+", " <url> ", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s
 
 
 def find_plugin_tweet_duplicate(db, t):
@@ -12830,51 +12669,6 @@ def register_live_capture(db, root, d, name):
     return row
 
 
-def tweet_match_score(a, b):
-    """No fuzzy matches across two known, different status IDs or handles.
-    Fuzzy matching requires absolute matching date and (if both known) minute.
-    Date-only matches require identical substantial text. Ambiguity is handled
-    by the caller; never use fuzzy matching to merge two different API IDs.
-    """
-    aid, bid = a.get('status_id'), b.get('status_id')
-    if aid and bid:
-        return 2.0 if aid == bid else 0.0
-    if not a.get('author_key') or a['author_key'] != b.get('author_key'):
-        return 0.0
-    if not a.get('timestamp_date') or a['timestamp_date'] != b.get('timestamp_date'):
-        return 0.0
-    am, bm = a.get('timestamp_minute'), b.get('timestamp_minute')
-    if am and bm and am != bm:
-        return 0.0
-    raw_a, raw_b = a.get('text') or '', b.get('text') or ''
-    urls_a=set(re.findall(r'https?://\S+',raw_a)); urls_b=set(re.findall(r'https?://\S+',raw_b))
-    if urls_a and urls_b and urls_a!=urls_b:
-        return 0.0
-    x, y = tweet_duplicate_text(raw_a), tweet_duplicate_text(raw_b)
-    if min(len(x), len(y)) < (20 if am and bm else 40):
-        return 0.0
-    if x == y:
-        return 1.0
-    if not am or not bm:
-        return 0.0
-    # Do not promote arbitrary substring matches (e.g. repeated slogans).
-    if min(len(x), len(y)) / max(len(x), len(y)) < .85:
-        return 0.0
-    score = difflib.SequenceMatcher(None, x, y, autojunk=False).ratio()
-    return score if score >= .95 else 0.0
-
-
-def unique_tweet_match(candidate, rows):
-    scored = [(tweet_match_score(candidate, r), r) for r in rows]
-    exact = [r for s, r in scored if s == 2.0]
-    if len(exact) == 1:
-        return exact[0], 2.0
-    if exact:
-        return None, 0.0
-    plausible = [(r, s) for s, r in scored if s]
-    return plausible[0] if len(plausible) == 1 else (None, 0.0)
-
-
 def active_tweet_rows(db):
     return [dict(r) for r in db.execute('''SELECT n.* FROM tweet_note_index n
       LEFT JOIN tweet_aliases a ON a.alias_path=n.note_path
@@ -13072,17 +12866,6 @@ def reconcile_tweet_notes(db, root, d, *, previous_paths=(), allow_write=True):
 # The mobile plugin retains its standalone acquisition fallback.
 # ---------------------------------------------------------------------------
 
-LIVE_TWEET_SETTINGS = {
-    'translateToLanguage': 'en', 'includeTweetDate': True,
-    'mediaMode': 'all', 'mediaWidth': 600, 'imageSize': 'medium',
-    'downloadMediaLocally': True, 'mediaAttachmentsFolder': 'reference/tweets/assets',
-    'includeCommunityNote': True, 'includeMetrics': False,
-    'includeAuthorBio': False, 'metadataAtTop': False,
-}
-LIVE_JSON_LIMIT = 32 * 1024 * 1024
-LIVE_MEDIA_LIMIT = 256 * 1024 * 1024
-
-
 def live_tweet_settings(root, override=None):
     """Read existing plugin preferences without ever rewriting its data.json."""
     cfg = dict(LIVE_TWEET_SETTINGS)
@@ -13111,87 +12894,6 @@ def live_tweet_settings(root, override=None):
         raise ValueError('invalid tweet translation language')
     cfg['translateToLanguage'] = lang
     return cfg
-
-
-def live_status_id(url):
-    """Accept only real status URLs, never use the supplied host for fetching."""
-    if not isinstance(url, str) or any(c.isspace() for c in url):
-        raise ValueError('expected an X/Twitter status URL')
-    p = urlparse(url)
-    if (p.scheme not in ('http', 'https') or p.netloc.lower() not in
-            ('x.com', 'twitter.com', 'www.x.com', 'www.twitter.com', 'mobile.twitter.com')):
-        raise ValueError('expected an X/Twitter status URL')
-    m = re.fullmatch(r'/(?:[A-Za-z0-9_]{1,15}|i/web)/status/(\d{1,25})(?:/[^?#]*)?', p.path)
-    if not m:
-        raise ValueError('expected an X/Twitter status URL')
-    return m[1]
-
-
-def live_node_id(node):
-    if not isinstance(node, dict):
-        return ''
-    value = str(node.get('id') or '')
-    if re.fullmatch(r'\d{1,25}', value):
-        return value
-    try:
-        return live_status_id(node.get('url'))
-    except ValueError:
-        return ''
-
-
-def live_check_http_url(url, media=False):
-    p = urlparse(url)
-    host = p.hostname or ''
-    allowed = (host == 'twimg.com' or host.endswith('.twimg.com')) if media else host in ('api.fxtwitter.com', 'publish.twitter.com')
-    if p.scheme != 'https' or not allowed or p.username or p.password or p.port not in (None, 443):
-        raise ValueError('unexpected tweet API/media URL')
-
-
-def live_http(url, *, media=False, retries=2):
-    # Validate redirects too. Never retrieve arbitrary media hosts from API JSON.
-    class CheckedRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            live_check_http_url(newurl, media)
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
-    live_check_http_url(url, media)
-    opener = urllib.request.build_opener(CheckedRedirect())
-    limit = LIVE_MEDIA_LIMIT if media else LIVE_JSON_LIMIT
-    timeout = 60 if media else 15
-    for attempt in range(retries):
-        try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'ingest-source/1.0 (local tweet archive)', 'Accept': '*/*' if media else 'application/json'})
-            with opener.open(req, timeout=timeout) as response:
-                live_check_http_url(response.geturl(), media)
-                if response.status != 200:
-                    raise ValueError(f'HTTP {response.status}')
-                size = response.headers.get('Content-Length')
-                if size and int(size) > limit:
-                    raise ValueError('tweet response exceeds archive size limit')
-                chunks = []
-                total = 0
-                started = time.monotonic()
-                while True:
-                    block = response.read(min(256 * 1024, limit + 1 - total))
-                    if not block:
-                        break
-                    chunks.append(block)
-                    total += len(block)
-                    if total > limit or time.monotonic() - started > timeout * 3:
-                        raise ValueError('tweet response exceeds size/time limit')
-                if size and total != int(size):
-                    raise ValueError('incomplete tweet response')
-                return b''.join(chunks)
-        except urllib.error.HTTPError as exc:
-            # A missing translation/thread is normal; do not retry 404s.
-            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt + 1 == retries:
-                raise
-            if exc.code == 429:
-                # Avoid repeatedly hammering a rate-limited endpoint.
-                raise
-        except (OSError, TimeoutError) as exc:
-            if attempt + 1 == retries:
-                raise
-        time.sleep(1)
 
 
 def live_safe_folder(root, relative):
@@ -13248,268 +12950,27 @@ def live_archive_bytes(path, data):
         raise ValueError(f'archive collision or corrupt file: {path}')
 
 
-def live_media_extension(b):
-    if b.startswith(b'\xff\xd8\xff'): return 'jpg'
-    if b.startswith(b'\x89PNG\r\n\x1a\n'): return 'png'
-    if b.startswith((b'GIF87a', b'GIF89a')): return 'gif'
-    if b.startswith(b'RIFF') and b[8:12] == b'WEBP': return 'webp'
-    if len(b) >= 12 and b[4:8] == b'ftyp':
-        brand = b[8:12]
-        if brand in (b'avif', b'avis'): return 'avif'
-        if brand in (b'heic', b'heix', b'mif1', b'msf1'): return 'heic'
-        return 'mov' if brand == b'qt  ' else 'mp4'
-    if b.startswith(b'\x1a\x45\xdf\xa3'): return 'webm'
-    raise ValueError('unsupported or invalid image/video response')
+class LiveTweetFetcher(SharedLiveTweetFetcher):
+    """Original tool adapter; the shared fetcher never opens a vault or registry."""
 
-
-def live_date_fields(value, include_time):
-    from email.utils import parsedate_to_datetime
-    if not isinstance(value, str) or not value:
-        return None, None
-    try:
-        try:
-            parsed = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
-        except ValueError:
-            parsed = parsedate_to_datetime(value)
-        if parsed.tzinfo is None:
-            return None, None  # do not invent a time zone
-        local = parsed.astimezone()
-        month = ('Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec').split()[local.month - 1]
-        date = f'{month} {local.day}, {local.year}'
-        if include_time:
-            date += f' ° {local.hour % 12 or 12}:{local.minute:02d} {"AM" if local.hour < 12 else "PM"}'
-        return date, local.isoformat(timespec='seconds')
-    except (ValueError, TypeError, OverflowError):
-        return None, None
-
-
-class LiveTweetFetcher:
     def __init__(self, root, settings):
-        self.root, self.settings = root, settings
-        self.downloads = {}
-        self.responses = []
-        self.media = []
+        self.root = root
 
-    def request_json(self, url, retries=2):
-        obj = json.loads(live_http(url, retries=retries))
-        if not isinstance(obj, dict):
-            raise ValueError('invalid tweet API response')
-        # Immutable evidence: clone before adding translations to API objects.
-        self.responses.append({'url': url, 'response': json.loads(json.dumps(obj))})
-        return obj
+        def archive_media(data: bytes, extension: str) -> str:
+            folder_name = settings['mediaAttachmentsFolder'] or LIVE_TWEET_SETTINGS['mediaAttachmentsFolder']
+            rel = PurePosixPath(folder_name)
+            # Preserve the original tool's archive placement rules.
+            if any(part in ('raw', '.ingest', '.obsidian') for part in rel.parts) or any(c in folder_name for c in '[]|#^'):
+                raise ValueError('choose an attachments folder outside raw/state directories')
+            folder = live_safe_folder(root, folder_name)
+            path = folder / (hashlib.sha256(data).hexdigest() + '.' + extension)
+            live_archive_bytes(path, data)
+            return path.relative_to(root).as_posix()
 
-    def fx_json(self, endpoint, *, translated=True):
-        lang = self.settings['translateToLanguage'] if translated else ''
-        for suffix in (('/' + lang, '') if lang else ('',)):
-            try:
-                result = self.request_json('https://api.fxtwitter.com' + endpoint + suffix)
-                if result.get('code') == 200:
-                    return result
-            except Exception as exc:
-                if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
-                    raise  # no translation/fallback loop while rate limited
-        return None
-
-    @staticmethod
-    def text(node):
-        translated = node.get('translation') or {}
-        return str(translated.get('text') or node.get('text') or '')
-
-    def translate(self, node):
-        lang = self.settings['translateToLanguage']
-        if not lang:
-            return
-        for t in (node, node.get('quote')):
-            if not isinstance(t, dict) or not live_node_id(t) or t.get('translation') or str(t.get('lang') or '').lower() == lang:
-                continue
-            try:
-                response = self.request_json('https://api.fxtwitter.com/i/status/' + live_node_id(t) + '/' + lang)
-                item = response.get('tweet') or {}
-                if response.get('code') == 200 and live_node_id(item) == live_node_id(t) and item.get('translation'):
-                    t['translation'] = item['translation']
-            except Exception:
-                pass  # translation is best effort; retain original text
-
-    def media_urls(self, node):
-        mode = self.settings['mediaMode']
-        media = node.get('media') or {}
-        if mode == 'none' or not isinstance(media, dict):
-            return []
-        photos = media.get('photos') or []
-        videos = media.get('videos') or []
-        items = photos if mode == 'images' else (photos + videos or media.get('all') or [])
-        return list(dict.fromkeys(m['url'] for m in items if isinstance(m, dict) and isinstance(m.get('url'), str) and m['url']))
-
-    def download(self, url):
-        if url in self.downloads:
-            return self.downloads[url]
-        live_check_http_url(url, True)
-        folder_name = self.settings['mediaAttachmentsFolder'] or LIVE_TWEET_SETTINGS['mediaAttachmentsFolder']
-        rel = PurePosixPath(folder_name)
-        # Never introduce tweet media into the screenshot scanner's raw inbox,
-        # or into another raw directory / the vault's private state.
-        if any(part in ('raw', '.ingest', '.obsidian') for part in rel.parts) or any(c in folder_name for c in '[]|#^'):
-            raise ValueError('choose an attachments folder outside raw/state directories')
-        folder = live_safe_folder(self.root, folder_name)
-        data = live_http(url, media=True)
-        path = folder / (hashlib.sha256(data).hexdigest() + '.' + live_media_extension(data))
-        live_archive_bytes(path, data)
-        self.downloads[url] = path.relative_to(self.root).as_posix()
-        return self.downloads[url]
-
-    def media_embed(self, url):
-        from urllib.parse import parse_qsl, urlencode, urlunparse
-        sized = url
-        p = urlparse(url)
-        if p.hostname == 'pbs.twimg.com':
-            q = dict(parse_qsl(p.query, keep_blank_values=True)); q['name'] = self.settings['imageSize']
-            sized = urlunparse(p._replace(query=urlencode(q)))
-        width = int(self.settings['mediaWidth'])
-        suffix = f'|{width}' if width else ''
-        record = {'url': url, 'requested_url': sized}
-        self.media.append(record)
-        if self.settings['downloadMediaLocally']:
-            for attempt in dict.fromkeys((sized, url)):
-                try:
-                    local = self.download(attempt)
-                    record.update(requested_url=attempt, local_path=local)
-                    record.pop('error', None)
-                    return f'![[{local}{suffix}]]'
-                except Exception as exc:
-                    record['error'] = str(exc)
-        return f'![Embedded Media{suffix}]({sized})'
-
-    def render(self, node, depth=0):
-        result = self.text(node)
-        for url in self.media_urls(node):
-            result += '\n\n' + self.media_embed(url)
-        quote = node.get('quote')
-        if isinstance(quote, dict) and depth < 12:
-            author = quote.get('author') or {}
-            who = author.get('screen_name') or author.get('name') or 'Unknown'
-            result += f'\n\n> [!quote] Quoting @{who}\n> ' + self.render(quote, depth+1).replace('\n', '\n> ')
-        if self.settings['includeCommunityNote'] and isinstance(node.get('community_note'), str) and node['community_note']:
-            result += '\n\n> [!warning] Community Note:\n> ' + node['community_note'].replace('\n', '\n> ')
-        return result
-
-    @staticmethod
-    def parent(node):
-        reply = node.get('replying_to')
-        if isinstance(reply, dict):
-            return str(reply.get('post') or ''), str(reply.get('screen_name') or '').lower()
-        return str(node.get('replying_to_status') or ''), str(reply or '').lower()
-
-    def fx_data(self, url, sid):
-        # Prefer the un-translated thread endpoint: it preserves long posts.
-        thread_response = self.fx_json('/2/thread/' + sid, translated=False)
-        focal = (thread_response or {}).get('status')
-        if isinstance(focal, dict) and live_node_id(focal) == sid:
-            author = focal.get('author') or thread_response.get('author') or {}
-            thread = [t for t in (thread_response.get('thread') or []) if isinstance(t, dict)]
-            # De-duplicate repeated statuses but preserve source order; ensure
-            # the focal status is actually included even on odd API responses.
-            seen = set(); unique = []
-            for t in thread or [focal]:
-                tid = live_node_id(t)
-                if tid and tid in seen: continue
-                if tid: seen.add(tid)
-                unique.append(t)
-            if sid not in seen: unique.append(focal)
-            thread = unique
-        else:
-            response = self.fx_json('/i/status/' + sid)
-            focal = (response or {}).get('tweet')
-            if not isinstance(focal, dict) or live_node_id(focal) != sid:
-                raise ValueError('FxTwitter did not return the requested status')
-            author = focal.get('author') or {}
-            thread = [focal]; seen = {sid}
-            who = normalize_twitter_author_key(author.get('screen_name'))
-            current = focal
-            while who and len(thread) < 50:
-                parent, handle = self.parent(current)
-                if handle != who or not re.fullmatch(r'\d{1,25}', parent) or parent in seen:
-                    break
-                result = self.fx_json('/i/status/' + parent)
-                node = (result or {}).get('tweet')
-                if not isinstance(node, dict) or live_node_id(node) != parent or normalize_twitter_author_key((node.get('author') or {}).get('screen_name')) != who:
-                    break
-                seen.add(parent); thread.insert(0, node); current = node
-                time.sleep(.5)
-        for t in thread:
-            self.translate(t)
-        rendered_focal = next((t for t in thread if live_node_id(t) == sid), focal)
-        handle = str(author.get('screen_name') or '')
-        if not normalize_twitter_author_key(handle):
-            handle = ''
-        canonical_url = focal.get('url') or url
-        if live_status_id(canonical_url) != sid:
-            raise ValueError('FxTwitter returned a different status URL')
-        date, iso = live_date_fields(focal.get('created_at'), self.settings['includeTweetDate'])
-        return dict(url=canonical_url, author_name=author.get('name') or handle or 'Unknown',
-                    author_screen_name=handle, author_url='https://x.com/'+handle if handle else '',
-                    tweet_text=self.text(rendered_focal), thread_texts=[self.render(t) for t in thread],
-                    tweet_date=date, tweet_date_iso=iso, media_urls=[], community_note=None,
-                    metrics={k: focal.get(k) or 0 for k in ('likes','reposts','replies','views','bookmarks')},
-                    author_bio={k: author.get(k) or default for k, default in (('description',''),('location',''),('followers',0))})
-
-    def oembed_data(self, url, sid):
-        from html.parser import HTMLParser
-        from urllib.parse import urlencode
-        # Parse only the actual tweet paragraph and anchors in its blockquote.
-        class TweetHTML(HTMLParser):
-            def __init__(self):
-                super().__init__(convert_charrefs=True)
-                self.inside = self.paragraph = self.anchor = False
-                self.body = []; self.links = []; self.current = []
-            def handle_starttag(self, tag, attrs):
-                if tag == 'blockquote' and 'twitter-tweet' in dict(attrs).get('class','').split(): self.inside = True
-                if self.inside:
-                    if tag == 'p': self.paragraph = True
-                    if tag == 'br' and self.paragraph: self.body.append('\n')
-                    if tag == 'a': self.anchor = True; self.current = []
-            def handle_endtag(self, tag):
-                if tag == 'p': self.paragraph = False
-                if tag == 'a' and self.anchor: self.links.append(''.join(self.current)); self.anchor = False
-                if tag == 'blockquote': self.inside = False
-            def handle_data(self, value):
-                if self.inside and self.paragraph: self.body.append(value)
-                if self.inside and self.anchor: self.current.append(value)
-        obj = self.request_json('https://publish.twitter.com/oembed?' + urlencode({'url':url,'omit_script':'true'}), retries=3)
-        actual = obj.get('url') or url
-        if live_status_id(actual) != sid: raise ValueError('oEmbed returned a different status URL')
-        parser = TweetHTML(); parser.feed(obj.get('html') or '')
-        text = re.sub(r'(?:\s*https://t\.co/\w+)+\s*$', '', ''.join(parser.body)).strip()
-        if not text: raise ValueError('oEmbed returned no tweet text')
-        date = None; iso = None
-        for link in reversed(parser.links):
-            for fmt in ('%B %d, %Y','%b %d, %Y'):
-                try:
-                    iso = dt.datetime.strptime(link.strip(),fmt).date().isoformat(); date = link.strip(); break
-                except ValueError: pass
-            if iso: break
-        author_url = obj.get('author_url') or ''
-        return dict(url=actual, author_name=obj.get('author_name') or 'Unknown', author_url=author_url,
-                    author_screen_name=twitter_key_from_url(author_url), tweet_text=text, thread_texts=[text],
-                    tweet_date=date, tweet_date_iso=iso)
-
-    def fetch(self, url):
-        sid = live_status_id(url)
-        capture = dict(schema_version=1, fetched_at=now_iso(), requested_url=url, provider='fxtwitter',
-                       responses=self.responses, media=self.media, media_inventory='available')
-        try:
-            result = self.fx_data(url, sid)
-        except Exception as exc:
-            if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
-                raise ValueError('FxTwitter rate limited; retry later') from exc
-            log(f'warning: FxTwitter failed ({exc}); trying partial oEmbed capture')
-            capture.update(provider='oembed', media_inventory='unavailable')
-            result = self.oembed_data(url, sid)
-        if not result.get('tweet_text') and not self.media and not any(result.get('thread_texts') or []):
-            raise ValueError('API returned neither tweet text nor media')
-        result['capture'] = capture
-        if any(m.get('error') for m in self.media):
-            log('warning: some tweet media could not be archived; remote links retained')
-        return result
+        super().__init__(settings, transport=lambda url, **kwargs: live_http(url, **kwargs),
+                         archive_media=archive_media,
+                         embed_local=lambda local, suffix: f'![[{local}{suffix}]]',
+                         clock=now_iso, warn=log)
 
 
 def live_capture_bytes(data):

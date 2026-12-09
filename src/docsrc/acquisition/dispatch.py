@@ -11,6 +11,8 @@ from docsrc.core.models import AcquisitionRequest, DocumentPacket, fingerprint
 from .documents import document, subtitles
 from .supplied import bookmark
 from .web import website
+from .tweet import tweet
+from .tweet_identity import live_status_id
 
 
 class UnsupportedProfile(CoreError):
@@ -19,7 +21,7 @@ class UnsupportedProfile(CoreError):
 
 # Bump when a processor's output semantics change. Cache keys include the selected
 # profile and exact bytes/options, never just a filesystem name or modification time.
-PROCESSOR_REVISION = "2"
+PROCESSOR_REVISION = "3"
 
 FILE_PROFILES = {
     ".txt": "document", ".md": "document", ".markdown": "document",
@@ -36,7 +38,7 @@ FILE_MEDIA = {
     ".pdf": "application/pdf", ".vtt": "text/vtt", ".html": "text/html", ".htm": "text/html",
 }
 
-IMPLEMENTED = frozenset({"bookmark", "website", "document", "subtitles"})
+IMPLEMENTED = frozenset({"bookmark", "website", "document", "subtitles", "tweet"})
 
 
 def url_profile(locator: str) -> str:
@@ -86,6 +88,8 @@ def validate_request(request: AcquisitionRequest) -> str:
     profile = resolve_profile(request)
     if profile not in IMPLEMENTED:
         raise UnsupportedProfile(f"{profile} acquisition is not implemented yet")
+    if profile == "tweet":
+        live_status_id(request.locator)
     if request.file is not None:
         if request.file.role != "original":
             raise ValueError("supplied file must be an original artifact")
@@ -105,6 +109,16 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
     })
 
 
+def acquisition_cache_key(request: AcquisitionRequest, profile: str) -> str | None:
+    """Reuse local exact inputs and native tweet status IDs unless reprocessed."""
+    if profile == "tweet":
+        sid = live_status_id(request.locator)
+        return request_fingerprint(replace(request, locator=f"https://x.com/i/status/{sid}"), profile)
+    if request.file is not None:
+        return request_fingerprint(request, profile)
+    return None
+
+
 def produce(request: AcquisitionRequest) -> DocumentPacket:
     profile = validate_request(request)
     if profile == "bookmark":
@@ -112,6 +126,9 @@ def produce(request: AcquisitionRequest) -> DocumentPacket:
         packet = bookmark(request.locator)
     elif profile == "website":
         packet = website(request)
+    elif profile == "tweet":
+        assert request.locator is not None
+        packet = tweet(request.locator)
     else:
         assert request.file is not None
         packet = subtitles(request.file) if profile == "subtitles" else document(request.file)
