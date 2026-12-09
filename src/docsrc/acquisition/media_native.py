@@ -1,0 +1,132 @@
+"""Original caption selection, yt-dlp and MLX Whisper command boundaries."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+from typing import Callable
+from urllib.parse import parse_qs, urlsplit
+
+from docsrc.core.commands import CoreError
+from .native_io import run
+from .network import clean_url
+
+
+AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg", ".opus", ".aiff", ".aif", ".caf", ".mpga", ".mp2"}
+VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".m4v", ".avi"}
+AUDIO_COMMAND_EXTS = AUDIO_EXTS | VIDEO_EXTS
+CAPTION_LANGUAGE = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
+
+# Only the explicit video ID is passed to the trusted downloader. Ignore
+# ambient configuration, cookies, proxies, plugins and remote executable components.
+YTDLP = (
+    "yt-dlp", "--ignore-config", "--no-playlist", "--skip-download",
+    "--no-cookies", "--no-cookies-from-browser", "--no-plugin-dirs",
+    "--no-remote-components", "--no-cache-dir", "--proxy", "",
+    "--socket-timeout", "15", "--retries", "0", "--extractor-retries", "0",
+    "--fragment-retries", "0",
+)
+
+
+class NoCaptionTrack(ValueError):
+    pass
+
+
+def video_id(locator: str) -> str:
+    url = urlsplit(clean_url(locator))
+    if url.port not in (None, 443 if url.scheme == "https" else 80):
+        raise ValueError("invalid video locator port")
+    if url.hostname not in {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "youtu.be",
+        "music.youtube.com",
+        "www.youtube-nocookie.com",
+    }:
+        raise ValueError("invalid video locator")
+    if url.hostname == "youtu.be":
+        video = url.path.removeprefix("/")
+    elif url.path == "/watch":
+        video = parse_qs(url.query).get("v", [""])[0]
+    elif url.path.startswith(("/embed/", "/shorts/", "/live/")):
+        video = url.path.split("/")[-1]
+    else:
+        raise ValueError("invalid video locator")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video):
+        raise ValueError("invalid video locator")
+    return video
+
+
+def canonical_video_url(locator: str) -> str:
+    return "https://www.youtube.com/watch?v=" + video_id(locator)
+
+
+def choose_caption(meta: dict, language: str = "en") -> tuple[str, str] | None:
+    for kind, field in (("manual", "subtitles"), ("auto", "automatic_captions")):
+        tracks = meta.get(field) or {}
+        if not isinstance(tracks, dict):
+            raise ValueError("invalid caption track metadata")
+        preferred = (language, language + "-orig")
+        if language == "en":
+            preferred = ("en", "en-US", "en-GB", "en-orig")
+        for key in (*preferred, *tracks):
+            if (isinstance(key, str) and CAPTION_LANGUAGE.fullmatch(key) and key in tracks
+                    and (key == language or key.startswith(language + "-"))):
+                return kind, key
+    return None
+
+
+def youtube_metadata(url: str, *, runner: Callable = run) -> dict:
+    result = json.loads(runner([*YTDLP, "--dump-single-json", "--no-warnings", "--", canonical_video_url(url)], capture=True).stdout)
+    if not isinstance(result, dict) or result.get("id") != video_id(url) or result.get("_type", "video") != "video":
+        raise ValueError("unexpected YouTube video identity")
+    return result
+
+
+def download_caption(url: str, caption: tuple[str, str], directory: Path,
+                     *, runner: Callable = run) -> Path:
+    kind, language = caption
+    if kind not in {"manual", "auto"} or not CAPTION_LANGUAGE.fullmatch(language):
+        raise ValueError("invalid caption track")
+    flag = "--write-subs" if kind == "manual" else "--write-auto-subs"
+    runner([*YTDLP, flag,
+         "--sub-langs", language, "--sub-format", "vtt", "--output",
+         str(directory / "%(id)s.%(ext)s"), "--", canonical_video_url(url)], capture=True)
+    tracks = list(directory.glob("*.vtt"))
+    expected = directory / f"{video_id(url)}.{language}.vtt"
+    if tracks != [expected] or expected.is_symlink() or not expected.is_file():
+        raise ValueError("no unique matching subtitle track downloaded")
+    return expected
+
+
+def transcribe_file(source: Path, directory: Path, *, model: str,
+                    language: str | None = None, continuous_context: bool = False,
+                    output_format: str = "json", runner: Callable = run) -> Path:
+    """Original MLX Whisper invocation; caller owns trusted input and output paths."""
+    if output_format not in {"txt", "json"}:
+        raise ValueError("unsupported transcript output format")
+    language_key = (language or "auto").strip() or "auto"
+    cmd = [
+        "mlx_whisper",
+        str(source),
+        "--model",
+        model,
+        "--output-dir",
+        str(directory),
+        "--output-name",
+        "transcript",
+        "--output-format",
+        output_format,
+        "--verbose",
+        "False",
+        "--condition-on-previous-text",
+        "True" if continuous_context else "False",
+    ]
+    if language_key.lower() not in {"auto", "none"}:
+        cmd += ["--language", language_key]
+    runner(cmd)
+    result = directory / f"transcript.{output_format}"
+    if result.is_symlink() or not result.is_file():
+        raise CoreError("transcription tool did not produce an output")
+    return result

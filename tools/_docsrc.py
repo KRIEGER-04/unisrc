@@ -27,6 +27,11 @@ import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse, unquote
 
+from docsrc.acquisition.media_native import (
+    AUDIO_EXTS, VIDEO_EXTS, AUDIO_COMMAND_EXTS, NoCaptionTrack, choose_caption, transcribe_file,
+    youtube_metadata as shared_youtube_metadata, download_caption as shared_download_caption,
+)
+
 from docsrc.acquisition.tweet_identity import MONTHS, tweet_note_url, tweet_note_status_id, tweet_note_match_timestamp, live_match_evidence
 from docsrc.acquisition.screenshot import merge_screenshot_observations
 
@@ -178,8 +183,6 @@ if CLI_NAME not in {"docget", "docexport", "src", "source", "sources", "ingest-s
     CLI_NAME = "docget"
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".heic", ".tif", ".tiff"}
-AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg", ".opus", ".aiff", ".aif", ".caf", ".mpga", ".mp2"}
-VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".m4v", ".avi"}
 VTT_EXTS = {".vtt"}
 TEXT_EXTS = {".txt"}
 BOOK_EXTS = {".pdf", ".epub", ".mobi", ".azw3"}
@@ -8119,7 +8122,6 @@ def ingest_document(
 
 
 
-AUDIO_COMMAND_EXTS = AUDIO_EXTS | VIDEO_EXTS
 
 
 
@@ -9006,33 +9008,12 @@ def views_command(argv, root, d, db):
 # Audio/video/YouTube/image ingestion
 # ---------------------------------------------------------------------------
 
-def choose_caption(meta, language="en"):
-    for kind, field in (("manual", "subtitles"), ("auto", "automatic_captions")):
-        tracks = meta.get(field) or {}
-        preferred = (language, language + "-orig")
-        if language == "en":
-            preferred = ("en", "en-US", "en-GB", "en-orig")
-        for key in (*preferred, *tracks):
-            if key in tracks and (key == language or key.startswith(language + "-")):
-                return kind, key
-    return None
-
-
 def youtube_metadata(url):
-    return json.loads(run(["yt-dlp", "--ignore-config", "--no-playlist", "--dump-single-json",
-                           "--skip-download", "--no-warnings", "--", url], capture=True).stdout)
+    return shared_youtube_metadata(url, runner=run)
 
 
 def download_caption(url, caption, directory):
-    kind, language = caption
-    flag = "--write-subs" if kind == "manual" else "--write-auto-subs"
-    run(["yt-dlp", "--ignore-config", "--no-playlist", "--skip-download", flag,
-         "--sub-langs", language, "--sub-format", "vtt", "--output",
-         str(directory / "%(id)s.%(ext)s"), "--", url], capture=True)
-    tracks = list(directory.glob("*.vtt"))
-    if len(tracks) != 1:
-        raise ValueError("no unique subtitle track downloaded")
-    return tracks[0]
+    return shared_download_caption(url, caption, directory, runner=run)
 
 
 def obsidian_source_link(vault_relative_path: str, label: str | None = None) -> str:
@@ -9097,26 +9078,9 @@ def transcribe(
 
     try:
         with tempfile.TemporaryDirectory() as td:
-            cmd = [
-                "mlx_whisper",
-                str(raw),
-                "--model",
-                WHISPER_MODEL,
-                "--output-dir",
-                td,
-                "--output-name",
-                "transcript",
-                "--output-format",
-                "txt",
-                "--verbose",
-                "False",
-                "--condition-on-previous-text",
-                "True" if continuous_context else "False",
-            ]
-            if language_key.lower() not in {"auto", "none"}:
-                cmd += ["--language", language_key]
-            run(cmd)
-            text = (Path(td) / "transcript.txt").read_text(errors="replace")
+            output = transcribe_file(raw, Path(td), model=WHISPER_MODEL, language=language_key,
+                                     continuous_context=continuous_context, output_format="txt", runner=run)
+            text = output.read_text(errors="replace")
 
         write_simple_note(
             out,
@@ -9356,45 +9320,7 @@ def ingest_youtube(
                 body = webvtt_to_prose(download_caption(url, caption, td).read_text(encoding="utf-8-sig"))
                 method = f"youtube-{caption_kind}-captions:{lang}"
             else:
-                require(
-                    "mlx_whisper",
-                    "Install with `pipx install mlx-whisper`.",
-                )
-                require("ffmpeg", "Install with `brew install ffmpeg`.")
-
-                run([
-                    "yt-dlp",
-                    "-x",
-                    "--audio-format",
-                    "m4a",
-                    "--output",
-                    str(td / "audio.%(ext)s"),
-                    url,
-                ])
-
-                audio = next(
-                    x for x in td.iterdir() if x.name.startswith("audio.")
-                )
-
-                run([
-                    "mlx_whisper",
-                    str(audio),
-                    "--model",
-                    WHISPER_MODEL,
-                    "--output-dir",
-                    str(td),
-                    "--output-name",
-                    "transcript",
-                    "--output-format",
-                    "txt",
-                    "--verbose",
-                    "False",
-                    "--condition-on-previous-text",
-                    "False",
-                ])
-
-                body = (td / "transcript.txt").read_text(errors="replace")
-                method = f"whisper:{WHISPER_MODEL}:context=independent"
+                raise NoCaptionTrack("no matching YouTube captions; audio was not downloaded")
 
         if not body.strip():
             raise ValueError("YouTube transcript contains no readable text")
