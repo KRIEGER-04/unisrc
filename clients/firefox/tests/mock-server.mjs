@@ -5,12 +5,23 @@ import {readFileSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 const caps=JSON.parse(readFileSync(new URL('./fixtures/capabilities-v2.json',import.meta.url),'utf8'));
 export const TOKEN='fixture-only-not-a-real-secret-0000000000';
-export function makeMock({legacy=false,token=TOKEN}={}){
+export function makeMock({legacy=false,token=TOKEN,modern=false,trusted=false,installationId=randomUUID().replaceAll('-','')}={}){
  const records=new Map(),requests=[],statusRequests=[];const controls={loseNext:false,nextStatus:0,malformedReceipt:false,statusError:0};
  const server=createServer(async(req,res)=>{
   function reply(status,value,headers={}){res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store',...headers});res.end(JSON.stringify(value));}
-  if(req.headers.authorization!=='Bearer '+token)return reply(401,{detail:'authentication_required'});
-  const path=req.url;if(['/api/v2/capabilities','/api/v1/client/capabilities'].includes(path)&&req.method==='GET')return legacy?reply(404,{detail:'not_found'}):reply(200,caps);
+  const anonymous=trusted&&req.headers.authorization===undefined&&req.headers['x-docsrc-client']==='1';
+  if(!anonymous&&req.headers.authorization!=='Bearer '+token)return reply(401,{detail:'authentication_required'});
+  const principal=anonymous?'trusted-capture':'capture-fixture';
+  const pinned=req.headers['x-docsrc-installation'];
+  if(modern&&(pinned!==undefined&&pinned!==installationId||req.headers['x-docsrc-principal']!==undefined&&req.headers['x-docsrc-principal']!==principal))
+    return reply(409,{detail:'destination_changed'});
+  let path=req.url;
+  if(modern&&path.startsWith('/api/v2/collections/')){
+    const match=/^\/api\/v2\/collections\/([^/]+)(\/.*)$/.exec(path);
+    if(!match||!caps.destinations.includes(decodeURIComponent(match[1])))return reply(403,{detail:'collection_scope'});
+    path='/api/v2'+match[2];
+  }
+  if(['/api/v2/capabilities','/api/v1/client/capabilities'].includes(path)&&req.method==='GET')return legacy?reply(404,{detail:'not_found'}):reply(200,modern?{...caps,dashboard_path:'/',installation_id:installationId,principal_id:principal,authentication:trusted?'trusted':'required'}:caps);
   if(path==='/api/v1/client'&&req.method==='GET')return reply(200,{submit:['fixture.reference','other.reference'],review:[],inbox:[],capture_only:true});
   if(req.method==='GET'&&/^\/api\/v2\/captures\/by-request\/[0-9a-f-]+$/.test(path)){const r=records.get(path.split('/').at(-1));return r?reply(200,r.receipt):reply(404,{detail:'capture_not_found'});}
   if(req.method==='GET'&&new RegExp(`^/api/v${legacy?1:2}/captures/[0-9a-f-]+$`).test(path)){statusRequests.push(path);if(controls.statusError)return reply(controls.statusError,{detail:'synthetic_status_error'});const r=[...records.values()].find(x=>(x.receipt.id||x.receipt.capture_id)===path.split('/').at(-1));return r?reply(200,r.receipt):reply(404,{detail:'capture_not_found'});}
