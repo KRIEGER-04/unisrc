@@ -276,6 +276,8 @@ class Catalog:
         actor.require(collection,save=True)
         if not actor.can_manage_identity:
             raise CoreError("metadata management is not authorized")
+        from .collections import require_collection_writable
+        require_collection_writable(self.db,collection)
         normalized=Selection(tags=tags).tags
         with self.db:
             if remove:
