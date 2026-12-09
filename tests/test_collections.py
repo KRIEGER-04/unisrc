@@ -1,0 +1,79 @@
+"""Disposable CLI collection isolation regressions."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class CollectionCliTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.state = self.root / "state"
+        self.library = self.root / "library"
+        self.cli("init", "--library", str(self.library))
+
+    def cli(self, *args: str, collection: str | None = None,
+            ok: bool = True) -> subprocess.CompletedProcess:
+        command = [sys.executable, "-m", "docsrc", "--installation", str(self.state)]
+        if collection is not None:
+            command.extend(["--collection", collection])
+        result = subprocess.run([*command, *args], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode == 0, ok, result.stderr)
+        return result
+
+    def data(self, *args: str, collection: str | None = None):
+        return json.loads(self.cli(*args, collection=collection).stdout)
+
+    def test_collection_management_and_validation(self) -> None:
+        self.assertEqual(self.data("collections", "list"), {"items": ["reference"]})
+        for name in ("biology", "finance", "biology"):
+            self.assertEqual(self.data("collections", "create", name), {"id": name})
+        self.assertEqual(self.data("collections", "list"),
+                         {"items": ["biology", "finance", "reference"]})
+        for name in ("../escape", ".docsrc", "Finance", "a/b", "a"*65):
+            self.cli("collections", "create", name, ok=False)
+        self.cli("library", "list", collection="missing", ok=False)
+        self.cli("status", collection="biology", ok=False)
+        self.assertEqual(self.data("library", "list"), [])
+
+    def test_save_search_review_export_and_retention_are_scoped(self) -> None:
+        for name in ("biology", "finance"):
+            self.cli("collections", "create", name)
+        paper = self.root / "paper.md"
+        report = self.root / "report.md"
+        paper.write_text("# Biology\n\nProtein biomarker fixture.\n", encoding="utf-8")
+        report.write_text("# Finance\n\nRevenue cashflow fixture.\n", encoding="utf-8")
+        # The same input and request ID can exist in both collections without
+        # sharing canonical source or artifact identity.
+        for collection in ("biology", "finance"):
+            self.cli("save", str(paper), "--request-id", "same-request", collection=collection)
+        self.cli("save", str(report), collection="finance")
+        bio = self.data("library", "list", collection="biology")
+        fin = self.data("library", "list", collection="finance")
+        self.assertEqual(len(bio), 1)
+        self.assertEqual(len(fin), 2)
+        self.assertNotIn(bio[0]["source_id"], [row["source_id"] for row in fin])
+        self.assertTrue(bio[0]["markdown_path"].startswith("biology/"))
+        self.assertEqual(self.data("library", "list"), [])
+        self.assertEqual(self.data("library", "search", "cashflow", collection="biology")["items"], [])
+        self.assertEqual(len(self.data("library", "search", "cashflow", collection="finance")["items"]), 1)
+        self.cli("library", "show", bio[0]["source_id"], collection="finance", ok=False)
+        self.cli("delete", bio[0]["source_id"], "--plan", collection="finance", ok=False)
+        self.cli("stage", str(report), collection="finance")
+        self.assertEqual(self.data("review", "list", collection="biology")["items"], [])
+        self.assertEqual(len(self.data("review", "list", collection="finance")["items"]), 1)
+        self.assertNotIn("cashflow", self.cli("export", collection="biology").stdout)
+        self.assertIn("cashflow", self.cli("export", collection="finance").stdout)
+        self.cli("library", "tag-vocabulary", "--add", "biology/test", collection="biology")
+        self.assertEqual(self.data("library", "tag-vocabulary", collection="finance"), {"tags": []})
+        self.assertTrue(self.data("delete", bio[0]["source_id"], "--plan", collection="biology")["can_delete"])
+
+
+if __name__ == "__main__":
+    unittest.main()
