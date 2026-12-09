@@ -41,6 +41,9 @@ def status(library: Library, actor: Actor, collection: str = "reference") -> dic
           "staging": Staging(library).capacity(actor,collection),
           "pending_stage_payload_cleanup": stage_cleanup,
           "pending_reviews": reviews,
+          "consumer_subscriptions": count("SELECT count(*) FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'"),
+          "pending_deliveries": count("SELECT count(*) FROM consumer_deliveries WHERE collection=? AND state IN ('pending','leased')"),
+          "acknowledged_deliveries": count("SELECT count(*) FROM consumer_deliveries WHERE collection=? AND state='acked'"),
           "recovery_required": pending + cleanup + groups + deletions + batches + reviews + stage_cleanup > 0}
 
 
@@ -49,6 +52,9 @@ def operations(library: Library, actor: Actor, collection: str = "reference") ->
     health=status(library,actor,collection)
     db=library.db
     queries={
+        "deliveries": """SELECT d.subscription_id,d.event_id,e.kind,d.state,d.attempts,d.due_at,d.lease_until
+            FROM consumer_deliveries d JOIN delivery_events e ON e.id=d.event_id
+            WHERE d.collection=? AND d.state IN ('pending','leased') ORDER BY e.sequence,d.subscription_id LIMIT 50""",
         "connectors": """SELECT i.id,i.enabled,r.due_at,r.last_attempt,r.last_success,r.lease_until,r.failure_count,r.coverage,r.error_code FROM connector_instances i JOIN connector_runtime r ON i.id=r.instance_id WHERE i.collection=? ORDER BY i.id LIMIT 50""",
         "saves": """SELECT actor,id AS request_id,status,operation_id FROM requests
                      WHERE collection=? AND operation_id IS NOT NULL ORDER BY id LIMIT 50""",

@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -353,6 +353,69 @@ CREATE TABLE IF NOT EXISTS connector_batches (
     state TEXT NOT NULL CHECK (state IN ('writing','ready','cleanup')),
     plan TEXT NOT NULL,
     size INTEGER NOT NULL CHECK (size>=0)
+);
+-- Delivery headers intentionally survive source/version deletion. They contain
+-- no document content, metadata, filenames, private capture reasons or paths.
+CREATE TABLE IF NOT EXISTS delivery_events (
+    id TEXT PRIMARY KEY,
+    collection TEXT NOT NULL REFERENCES collections(id),
+    sequence INTEGER NOT NULL CHECK (sequence > 0),
+    origin_installation TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    prior_version_id TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('accepted','withdraw','delete')),
+    accepted_event_id TEXT,
+    manifest_digest TEXT NOT NULL,
+    event_digest TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    UNIQUE (collection,id),
+    UNIQUE (collection,sequence),
+    UNIQUE (collection,version_id,kind),
+    FOREIGN KEY (collection,accepted_event_id) REFERENCES delivery_events(collection,id),
+    CHECK ((kind='accepted')=(accepted_event_id IS NULL))
+);
+CREATE INDEX IF NOT EXISTS delivery_events_source ON delivery_events(collection,source_id);
+CREATE TABLE IF NOT EXISTS consumer_subscriptions (
+    id TEXT PRIMARY KEY,
+    collection TEXT NOT NULL REFERENCES collections(id),
+    name TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('paused','active','revoked')),
+    backfill TEXT NOT NULL CHECK (backfill IN ('from_now','current')),
+    profile TEXT NOT NULL CHECK (profile='version-artifacts/v1'),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    created_at TEXT NOT NULL,
+    UNIQUE (collection,id),
+    UNIQUE (collection,name)
+);
+CREATE TABLE IF NOT EXISTS consumer_deliveries (
+    collection TEXT NOT NULL REFERENCES collections(id),
+    subscription_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending','leased','acked','revoked')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    due_at TEXT NOT NULL,
+    lease_id TEXT,
+    lease_until TEXT,
+    ack_id TEXT,
+    acked_at TEXT,
+    ack_lease_id TEXT,
+    PRIMARY KEY (subscription_id,event_id),
+    UNIQUE (subscription_id,ack_id),
+    FOREIGN KEY (collection,subscription_id) REFERENCES consumer_subscriptions(collection,id),
+    FOREIGN KEY (collection,event_id) REFERENCES delivery_events(collection,id),
+    CHECK ((state='leased' AND lease_id IS NOT NULL AND lease_until IS NOT NULL)
+        OR (state<>'leased' AND lease_id IS NULL AND lease_until IS NULL)),
+    CHECK ((state='acked' AND ack_id IS NOT NULL AND acked_at IS NOT NULL AND ack_lease_id IS NOT NULL)
+        OR (state<>'acked' AND ack_id IS NULL AND acked_at IS NULL AND ack_lease_id IS NULL))
+);
+CREATE INDEX IF NOT EXISTS consumer_delivery_due ON consumer_deliveries(subscription_id,state,due_at);
+CREATE UNIQUE INDEX IF NOT EXISTS consumer_one_lease ON consumer_deliveries(subscription_id) WHERE state='leased';
+-- Installation-specific; never copied in collection bundles.
+CREATE TABLE IF NOT EXISTS consumer_credentials (
+    subscription_id TEXT PRIMARY KEY REFERENCES consumer_subscriptions(id),
+    token_digest TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS service_credentials (
     id TEXT PRIMARY KEY,

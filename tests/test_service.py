@@ -132,6 +132,75 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(code,202,body)
         return json.loads(body)
 
+    def test_consumer_http_independent_grants_and_acks(self):
+        self.start(authentication="required")
+        def cli_json(*args):
+            result=self.cli(*args)
+            self.assertEqual(result.returncode,0,result.stderr)
+            return json.loads(result.stdout)
+        one=cli_json("consumers","create","etiograph","--backfill","from_now")
+        two=cli_json("consumers","create","independent","--backfill","from_now")
+        for sub in (one,two):
+            cli_json("consumers","resume",sub["id"],"--revision",str(sub["revision"]))
+        token1=cli_json("consumers","token",one["id"])["token"]
+        token2=cli_json("consumers","token",two["id"])["token"]
+        base1="/api/v2/delivery/"+one["id"]
+        base2="/api/v2/delivery/"+two["id"]
+        auth1={"Authorization":"Bearer "+token1}
+        auth2={"Authorization":"Bearer "+token2}
+        self.assertEqual(self.http("GET",base1+"/capabilities",headers=auth2)[0],401)
+        self.assertEqual(self.http("GET",base1+"/capabilities",headers=self.bearer())[0],401)
+        self.assertEqual(self.http("GET",base1+"/capabilities",headers={"X-Docsrc-Client":"1"})[0],401)
+        code,_,raw=self.http("GET",base1+"/capabilities",headers=auth1)
+        self.assertEqual(code,200,raw)
+        caps=json.loads(raw)
+        self.assertEqual(caps["collection"],"reference")
+        self.assertEqual(caps["subscription_id"],one["id"])
+        pin={"X-Docsrc-Installation":caps["installation_id"]}
+        self.assertEqual(self.http("POST",base1+"/pull",{},auth1)[0],409)
+        capture=envelope("Synthetic consumer reference")
+        received=self.capture_call(capture)
+        self.assertEqual(received["items"][0]["delivery_state"],"pending")
+        code,_,raw=self.http("POST",base1+"/pull",{},auth1|pin)
+        self.assertEqual(code,200,raw)
+        lease=json.loads(raw)
+        code,_,raw=self.http("POST",base2+"/pull",{},auth2|pin)
+        self.assertEqual(code,200,raw)
+        other=json.loads(raw)
+        self.assertEqual(other["event"],lease["event"])
+        event=lease["event"]
+        event_route=base1+"/events/"+event["id"]
+        index=next(i for i,a in enumerate(lease["artifacts"]) if a["role"]=="markdown")
+        code,_,data=self.http("GET",event_route+"/artifacts/"+str(index),headers=auth1|pin|{"X-Docsrc-Lease":lease["lease_id"]})
+        self.assertEqual(code,200,data)
+        self.assertIn(b"Synthetic consumer reference",data)
+        self.assertNotIn(b"Private rationale",data)
+        self.assertNotIn(b"Private review note",data)
+        body={"lease_id":lease["lease_id"],"ack_id":uuid4().hex,"event_digest":event["event_digest"],
+              "manifest_digest":event["manifest_digest"]}
+        code,_,raw=self.http("POST",event_route+"/ack",body,auth1|pin)
+        self.assertEqual(code,200,raw)
+        self.assertEqual(self.http("POST",event_route+"/ack",body,auth1|pin)[2],raw)
+        code,_,raw=self.http("GET",event_route,headers=auth1|pin)
+        self.assertEqual(code,200,raw)
+        self.assertEqual(json.loads(raw)["access_state"],"available")
+        self.assertEqual(json.loads(raw)["delivery_state"],"acked")
+        self.assertEqual(json.loads(self.http("GET","/api/v2/captures/"+capture["capture_id"],headers=self.bearer())[2])["items"][0]["delivery_state"],"pending")
+        body={**body,"lease_id":other["lease_id"],"ack_id":uuid4().hex}
+        code,_,raw=self.http("POST",base2+"/events/"+event["id"]+"/ack",body,auth2|pin)
+        self.assertEqual(code,200,raw)
+        self.assertEqual(json.loads(self.http("GET","/api/v2/captures/"+capture["capture_id"],headers=self.bearer())[2])["items"][0]["delivery_state"],"acknowledged")
+        self.login()
+        self.assertEqual(len(self.owner_call("GET","/api/v2/consumers")["items"]),2)
+        self.stop()
+        self.start(authentication=None)
+        native={"X-Docsrc-Client":"1"}
+        base1="/api/v2/delivery/"+one["id"]
+        self.assertEqual(self.http("GET",base1+"/capabilities",headers=native)[0],200)
+        self.assertEqual(self.http("POST",base1+"/pull",{},native|pin)[0],200)
+        self.assertEqual(self.http("GET",base1+"/capabilities",headers=native|{"Origin":"https://evil.example"})[0],403)
+        self.assertEqual(self.http("GET",base1+"/capabilities",headers=native|{"Authorization":"Bearer invalid"})[0],401)
+
     def test_default_localhost_trusted_access_and_browser_fences(self):
         self.start(authentication=None)
         code,_,raw=self.http("GET","/api/v2/access")

@@ -19,6 +19,7 @@ from docsrc.core.collections import create_collection,select_collection
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn
 from docsrc.core.staging import Staging
 from docsrc.core.status import status,operations,recover_operations
+from docsrc.core import delivery
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
 from docsrc.connectors.base import ScheduleDefinition
@@ -83,6 +84,26 @@ class MetadataInput(Strict):
 
 class CollectionInput(Strict):
     id: str=Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+class ConsumerInput(Strict):
+    name: str=Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    backfill: str=Field(pattern=r"^(from_now|current)$")
+
+
+class ConsumerControlInput(Strict):
+    revision: int=Field(ge=1)
+    action: str=Field(pattern=r"^(pause|resume|revoke)$")
+
+
+class DeliveryLeaseInput(Strict):
+    lease_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class DeliveryAckInput(DeliveryLeaseInput):
+    ack_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    event_digest: str=Field(pattern=r"^[0-9a-f]{64}$")
+    manifest_digest: str=Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class ConnectorConfigInput(Strict):
@@ -247,6 +268,55 @@ class Handler(BaseHTTPRequestHandler):
             raise AuthorizationError("owner access required")
         return principal
 
+    def _delivery_route(self, subscription: str, action: str, post: bool) -> None:
+        app=self.server.app
+        lib=app.library
+        # Separate consumer authority: capture/owner tokens cannot be used as
+        # consumer grants. No browser cookies, cross-origin web requests or
+        # fallback from a rejected token to trusted mode.
+        if self._cookie() or self.headers.get_all("Origin"):
+            raise AuthorizationError("consumer delivery is a native-client API")
+        headers=self.headers.get_all("Authorization") or []
+        if headers and (len(headers)!=1 or not headers[0].startswith("Bearer ")):
+            raise AuthenticationError("consumer credential required")
+        token=headers[0][7:] if headers else None
+        if token is None and self.headers.get_all("X-Docsrc-Client")!=["1"]:
+            raise AuthenticationError("explicit trusted client header required")
+        delivery.authorize_consumer(lib.db,subscription,trusted=app.authentication=="trusted",token=token)
+        if action=="capabilities" and not post:
+            self._json(200,{**delivery.capabilities(lib,subscription),"authentication":app.authentication})
+            return
+        if self.headers.get_all("X-Docsrc-Installation")!=[lib.installation.id]:
+            raise Conflict("consumer installation identity changed or missing")
+        if action=="pull" and post:
+            self._model(EmptyInput)
+            self._json(200,delivery.pull(lib,subscription))
+            return
+        status_match=re.fullmatch(r"events/("+HEX+r")",action)
+        if status_match and not post:
+            self._json(200,delivery.event_status(lib,subscription,status_match[1]))
+            return
+        match=re.fullmatch(r"events/("+HEX+r")/(ack|retry)",action)
+        if match and post:
+            event,operation=match.groups()
+            if operation=="ack":
+                m=self._model(DeliveryAckInput)
+                result=delivery.acknowledge(lib,subscription,event,m.lease_id,m.ack_id,m.event_digest,m.manifest_digest)
+            else:
+                m=self._model(DeliveryLeaseInput)
+                result=delivery.retry(lib,subscription,event,m.lease_id)
+            self._json(200,result)
+            return
+        match=re.fullmatch(r"events/("+HEX+r")/artifacts/([0-9]{1,6})",action)
+        if match and not post:
+            lease=self.headers.get_all("X-Docsrc-Lease") or []
+            if len(lease)!=1 or not re.fullmatch(HEX,lease[0]):
+                raise AuthorizationError("delivery lease required")
+            data=delivery.read_artifact(lib,subscription,match[1],lease[0],int(match[2]))
+            self._send(200,data,"application/octet-stream",{"Content-Disposition":'attachment; filename="artifact.bin"'})
+            return
+        raise HttpError(404,"unknown delivery route")
+
     def _route(self) -> None:
         hosts=self.headers.get_all("Host") or []
         if len(hosts)!=1 or hosts[0] not in self.server.authorities:
@@ -299,6 +369,12 @@ class Handler(BaseHTTPRequestHandler):
             app.sessions.logout(self._cookie())
             self._json(200,{"status":"signed_out"},{"Set-Cookie":f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"})
             return
+        consumer_route=re.fullmatch(r"/api/v2/delivery/("+HEX+r")/(.+)",path)
+        if consumer_route:
+            if parsed.query:
+                raise HttpError(404,"unknown delivery route")
+            self._delivery_route(consumer_route[1],consumer_route[2],post)
+            return
         principal=self._auth()
         actor=principal.actor
         # Clients may bind each operation to the discovered server/actor.
@@ -344,6 +420,18 @@ class Handler(BaseHTTPRequestHandler):
         collection=select_collection(actor.collections)
         actor=replace(actor,collections=frozenset({collection}))
         # Owner endpoints are typed commands, not access to paths or shell.
+        if path=="/api/v2/consumers":
+            if post:
+                m=self._model(ConsumerInput)
+                self._json(200,delivery.create_subscription(lib,actor,collection,m.name,m.backfill))
+            else:
+                self._json(200,{"items":delivery.list_subscriptions(lib,actor,collection)})
+            return
+        consumer_control=re.fullmatch(r"/api/v2/consumers/("+HEX+r")/actions",path)
+        if consumer_control and post:
+            m=self._model(ConsumerControlInput)
+            self._json(200,delivery.control_subscription(lib,actor,collection,consumer_control[1],m.revision,m.action))
+            return
         if path=="/api/v2/captures" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
             if set(q)-{"limit","offset"} or any(len(v)!=1 for v in q.values()):
@@ -382,7 +470,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/overview" and not post:
             health=status(lib,actor,collection)
-            self._json(200,{**health,"scheduler":"enabled" if health["enabled_connectors"] else "idle","delivery":"not_configured"})
+            self._json(200,{**health,"scheduler":"enabled" if health["enabled_connectors"] else "idle","delivery":"configured" if health["consumer_subscriptions"] else "not_configured"})
             return
         if path=="/api/v2/operations" and not post:
             self._json(200,operations(lib,actor,collection))

@@ -23,6 +23,7 @@ from docsrc.acquisition.tweet_identity import live_status_id
 from docsrc.acquisition.media_native import video_id
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest
 from docsrc.core.collections import select_collection, require_collection_writable
+from docsrc.core.delivery import version_delivery_state
 from docsrc.core.intake import acquire
 from docsrc.core.library import Library
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint, sha256
@@ -370,7 +371,8 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
                                   coverage=records[0]["coverage"] if len(records)==1 else None,
                                   source_version_id=str(UUID(records[0]["version_id"])) if len(records)==1 else None,
                                   retrieval_state="complete" if row["retrieval"] else "not_requested",
-                                  delivery_state="not_configured",reason_code=None,payload_available=True,retention="available")
+                                  delivery_state=version_delivery_state(db,row["collection"],tuple(r["version_id"] for r in records)),
+                                  reason_code=None,payload_available=True,retention="available")
     return {"schema":"CaptureStatus/v2","capture_id":cid,"request_key":cid,"destination":row["collection"],
             "received_at":row["received_at"],"items":[result]}
 

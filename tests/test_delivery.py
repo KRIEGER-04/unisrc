@@ -1,0 +1,231 @@
+"""Real registry/filesystem delivery tests using only disposable synthetic inputs."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from docsrc.core import delivery
+from docsrc.core.collection_transfer import (
+    activate_transfer,commit_transfer,export_transfer,import_transfer,plan_transfer,
+)
+from docsrc.core.collections import create_collection,local_collection_actor
+from docsrc.core.commands import Conflict,CoreError,IntegrityError,IntakeRequest
+from docsrc.core.deletion import delete,plan_delete,withdraw
+from docsrc.core.installation import initialize,open_installation
+from docsrc.core.library import Library
+from docsrc.core.models import (
+    AdmissionPolicy,Artifact,DocumentMetadata,DocumentPacket,Provenance,SourceIdentity,fingerprint,
+)
+from docsrc.core.staging import Staging
+from docsrc.server.auth import AuthenticationError
+
+
+def command(collection: str, key: str, text: str, *, request: str | None=None,
+            admission=AdmissionPolicy.AUTO_SAVE) -> IntakeRequest:
+    now=datetime.now(timezone.utc)
+    value=DocumentPacket(SourceIdentity("fixture",key),DocumentMetadata("Fixture "+key),
+        ("# "+text+"\n").encode(),(Artifact("original","original.txt","text/plain",text.encode()),),
+        "full_text",Provenance("fixture",now))
+    return IntakeRequest(request or key,collection,admission,value)
+
+
+def start(lib,actor,collection,name,backfill="from_now"):
+    created=delivery.create_subscription(lib,actor,collection,name,backfill)
+    return delivery.control_subscription(lib,actor,collection,created["id"],created["revision"],"resume")
+
+
+def ack(lib,sub,leased,*,id=None,now=None):
+    event=leased["event"]
+    return delivery.acknowledge(lib,sub,event["id"],leased["lease_id"],id or uuid4().hex,
+                                event["event_digest"],event["manifest_digest"],now=now)
+
+
+class DeliveryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        self.state=self.root/"state"
+        self.notes=self.root/"notes"
+        initialize(self.state,self.notes,collection="biology")
+        with open_installation(self.state) as (i,db):
+            create_collection(db,"finance",library=i.library)
+
+    def test_atomic_events_independent_consumers_and_exact_history(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            bio=local_collection_actor(db,"biology")
+            fin=local_collection_actor(db,"finance")
+            one=start(lib,bio,"biology","etiograph")["id"]
+            two=start(lib,bio,"biology","second")["id"]
+            other=start(lib,fin,"finance","finance")["id"]
+            saved=lib.save(bio,command("biology","paper","first version"))
+            previous=lib.read_markdown(bio,saved.source_id,"biology")
+            duplicate=lib.save(bio,command("biology","paper","first version",request="duplicate"))
+            self.assertEqual(duplicate.version_id,saved.version_id)
+            Staging(lib).stage(bio,command("biology","private","not released",admission=AdmissionPolicy.STAGE))
+            lib.save(fin,command("finance","report","finance-only"))
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries").fetchone()[0],3)
+            first=delivery.pull(lib,one)
+            self.assertEqual(delivery.pull(lib,one),first)
+            self.assertEqual(first["event"]["version_id"],saved.version_id)
+            self.assertEqual(first["event"]["manifest_digest"],fingerprint(first["artifacts"]))
+            self.assertEqual(first["event"]["origin_installation"],i.id)
+            # Replacement archives the old bytes without changing the
+            # event/manifest identity or breaking an existing consumer lease.
+            new=lib.save(bio,command("biology","paper","second version",request="replacement"))
+            for idx,entry in enumerate(first["artifacts"]):
+                payload=delivery.read_artifact(lib,one,first["event"]["id"],first["lease_id"],idx)
+                self.assertEqual(hashlib.sha256(payload).hexdigest(),entry["sha256"])
+                if entry["role"]=="markdown":
+                    self.assertEqual(payload,previous)
+            second=delivery.pull(lib,two)
+            self.assertEqual(second["event"],first["event"])
+            self.assertNotEqual(second["lease_id"],first["lease_id"])
+            with self.assertRaises(Conflict):
+                delivery.read_artifact(lib,two,first["event"]["id"],first["lease_id"],0)
+            with self.assertRaises(CoreError):
+                delivery.read_artifact(lib,other,first["event"]["id"],first["lease_id"],0)
+            with self.assertRaises(Conflict):
+                delivery.acknowledge(lib,one,first["event"]["id"],first["lease_id"],uuid4().hex,
+                                     "0"*64,first["event"]["manifest_digest"])
+            receipt=ack(lib,one,first)
+            self.assertEqual(ack(lib,one,first,id=receipt["ack_id"]),receipt)
+            self.assertEqual(delivery.pull(lib,two),second)
+            replacement=delivery.pull(lib,one)["event"]
+            self.assertEqual(replacement["version_id"],new.version_id)
+            self.assertEqual(replacement["prior_version_id"],saved.version_id)
+            self.assertEqual(delivery.event_status(lib,one,first["event"]["id"])["access_state"],"available")
+            self.assertEqual(delivery.pull(lib,other)["event"]["collection"],"finance")
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_recovery_lease_expiry_backoff_and_backfill(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);bio=local_collection_actor(db,"biology")
+            old=lib.save(bio,command("biology","one","old"))
+            current=lib.save(bio,command("biology","one","current",request="current"))
+            first=start(lib,bio,"biology","current","current")["id"]
+            new=start(lib,bio,"biology","new","from_now")["id"]
+            self.assertIsNone(delivery.pull(lib,new)["event"])
+            # Publication and event registration are atomic even if delivery
+            # enqueue fails after exact file publication.
+            pending=command("biology","two","interrupted")
+            with patch("docsrc.core.delivery.register_accepted",side_effect=RuntimeError("fixture failure")):
+                with self.assertRaises(RuntimeError):
+                    lib.save(bio,pending)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],2)
+            lib.recover()
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],3)
+            self.assertEqual(lib.save(bio,pending).status,"saved")
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],3)
+            now=datetime.now(timezone.utc)+timedelta(seconds=1)
+            lease=delivery.pull(lib,first,now=now)
+            self.assertEqual(lease["event"]["version_id"],current.version_id)
+            self.assertNotEqual(lease["event"]["version_id"],old.version_id)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.assertEqual(delivery.pull(lib,first,now=now),lease)
+            future=now+timedelta(seconds=delivery.LEASE_SECONDS+1)
+            replacement=delivery.pull(lib,first,now=future)
+            self.assertEqual(replacement["event"],lease["event"])
+            self.assertNotEqual(replacement["lease_id"],lease["lease_id"])
+            with self.assertRaises(Conflict):
+                ack(lib,first,lease,now=future)
+            retry=delivery.retry(lib,first,replacement["event"]["id"],replacement["lease_id"],now=future)
+            self.assertIsNone(delivery.pull(lib,first,now=future)["event"])
+            self.assertEqual(delivery.pull(lib,first,now=future)["next_due_at"],retry["due_at"])
+            later=future+timedelta(seconds=10)
+            again=delivery.pull(lib,first,now=later)
+            self.assertEqual(again["attempt"],3)
+            self.assertEqual(ack(lib,first,again,now=later)["status"],"acked")
+
+    def test_withdraw_delete_and_subscription_revocation(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);bio=local_collection_actor(db,"biology")
+            first=start(lib,bio,"biology","one")["id"]
+            other=start(lib,bio,"biology","two")["id"]
+            saved=lib.save(bio,command("biology","source","private-content-marker"))
+            one=delivery.pull(lib,first);two=delivery.pull(lib,other)
+            receipt=ack(lib,first,one)
+            withdraw(lib,bio,saved.source_id,saved.version_id,"biology")
+            with self.assertRaises(Conflict):
+                delivery.read_artifact(lib,other,two["event"]["id"],two["lease_id"],0)
+            with self.assertRaises(Conflict):
+                ack(lib,other,two)
+            self.assertEqual(ack(lib,first,one,id=receipt["ack_id"]),receipt)
+            self.assertEqual(delivery.event_status(lib,first,one["event"]["id"])["access_state"],"revoked")
+            rev=delivery.pull(lib,first)
+            self.assertEqual(rev["event"]["kind"],"withdraw")
+            self.assertEqual(rev["event"]["accepted_event_id"],one["event"]["id"])
+            self.assertEqual(rev["event"]["manifest_digest"],one["event"]["manifest_digest"])
+            self.assertNotEqual(rev["event"]["event_digest"],one["event"]["event_digest"])
+            self.assertEqual(rev["artifacts"],[])
+            # ACK changes invalidate a previously displayed deletion plan.
+            stale=plan_delete(lib,bio,saved.source_id,"biology")
+            ack(lib,first,rev)
+            with self.assertRaises(Conflict):
+                delete(lib,bio,saved.source_id,stale["digest"],"biology")
+            plan=plan_delete(lib,bio,saved.source_id,"biology")
+            self.assertTrue(plan["can_delete"],plan["blockers"])
+            delete(lib,bio,saved.source_id,plan["digest"],"biology")
+            tombstone=delivery.pull(lib,first)
+            self.assertEqual(tombstone["event"]["kind"],"delete")
+            self.assertEqual(tombstone["artifacts"],[])
+            self.assertEqual(tombstone["event"]["accepted_event_id"],one["event"]["id"])
+            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0],0)
+            self.assertNotIn("private-content-marker",str([dict(r) for r in db.execute("SELECT * FROM delivery_events")]))
+            self.assertEqual(ack(lib,first,tombstone)["status"],"acked")
+            token=delivery.issue_token(lib,bio,"biology",other)["token"]
+            self.assertEqual(delivery.authorize_consumer(db,other,trusted=False,token=token)["id"],other)
+            row=next(x for x in delivery.list_subscriptions(lib,bio,"biology") if x["id"]==other)
+            delivery.control_subscription(lib,bio,"biology",other,row["revision"],"revoke")
+            for credential in (token,None):
+                with self.assertRaises(AuthenticationError):
+                    delivery.authorize_consumer(db,other,trusted=True,token=credential)
+
+    def test_portable_delivery_state_and_origin(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);bio=local_collection_actor(db,"biology")
+            one=start(lib,bio,"biology","one");two=start(lib,bio,"biology","two")
+            saved=lib.save(bio,command("biology","source","portable"))
+            first=delivery.pull(lib,one["id"])
+            receipt=ack(lib,one["id"],first)
+            second=delivery.pull(lib,two["id"])
+            token=delivery.issue_token(lib,bio,"biology",one["id"])["token"]
+            self.assertFalse(plan_transfer(lib,"biology")["can_export"])
+            for item in (one,two):
+                delivery.control_subscription(lib,bio,"biology",item["id"],item["revision"],"pause")
+            plan=plan_transfer(lib,"biology")
+            self.assertTrue(plan["can_export"],plan["blockers"])
+            bundle=self.root/"bundle"
+            export_transfer(lib,"biology",bundle,plan["snapshot_digest"])
+            with self.assertRaises(Conflict):
+                delivery.control_subscription(lib,bio,"biology",one["id"],one["revision"]+1,"resume")
+        restored=import_transfer(bundle,self.root/"target")
+        with open_installation(self.state) as (i,db):
+            approval=commit_transfer(Library(i,db),"biology",restored["handoff"])
+        with open_installation(Path(restored["state"])) as (i,db):
+            lib=Library(i,db);bio=local_collection_actor(db,"biology")
+            self.assertEqual(db.execute("SELECT count(*) FROM consumer_credentials").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT ack_id FROM consumer_deliveries WHERE subscription_id=?",(one["id"],)).fetchone()[0],receipt["ack_id"])
+            with self.assertRaises(Conflict):
+                delivery.control_subscription(lib,bio,"biology",two["id"],two["revision"]+1,"resume")
+            activate_transfer(lib,"biology",approval)
+            delivery.control_subscription(lib,bio,"biology",two["id"],two["revision"]+1,"resume")
+            replay=delivery.pull(lib,two["id"])
+            self.assertEqual(replay["event"],second["event"])
+            self.assertNotEqual(replay["lease_id"],second["lease_id"])
+            self.assertEqual(replay["event"]["version_id"],saved.version_id)
+            self.assertNotEqual(i.id,replay["event"]["origin_installation"])
+            with self.assertRaises(AuthenticationError):
+                delivery.authorize_consumer(db,one["id"],trusted=False,token=token)
+
+
+if __name__=="__main__":
+    unittest.main()

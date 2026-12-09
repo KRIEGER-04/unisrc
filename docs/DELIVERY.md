@@ -1,0 +1,198 @@
+# Docsrc consumer delivery v1
+
+A consumer subscribes to one domain collection. There is no domain processing
+in Docsrc, no broker database and no push worker. Save completes after its
+own durable file/registry transaction, independently of consumers.
+
+## Operator workflow
+
+A new subscription is paused. It accumulates newly accepted versions while
+paused or active. Select backfill explicitly: from_now queues only versions
+accepted after creation; current additionally queues each active source's
+current accepted version (not withdrawn sources, private staged candidates
+or older historical versions). Later revisions have independent events.
+
+    docsrc --collection biology consumers create etiograph --backfill current
+    docsrc --collection biology consumers list
+    docsrc --collection biology consumers resume SUBSCRIPTION_ID --revision 1
+
+Use the Consumers page for the same controls and queue counts. The subscription
+ID is stable and distinct from the name. Pause/resume/revoke controls require
+the displayed revision. Pause cancels outstanding leases without losing their
+events; resume starts leasing again. Permanent subscription revocation cancels
+unacknowledged work and removes its token; historical ACKs remain. It does
+not erase independently retained downstream copies. Use a new subscription
+name for a new authorization.
+
+On localhost the default trusted listener requires no token. The consumer
+sends X-Docsrc-Client: 1; on a required-auth listener issue its independent
+token with:
+
+    docsrc --collection biology consumers token SUBSCRIPTION_ID
+
+Supply the one-time returned token privately to that consumer. Issuing again
+rotates the token and fences outstanding leases. Tokens are stored only as
+digests on the server and never enter a transfer bundle. On a trusted
+listener all reachable peers can claim configured subscription identities;
+this is intentional operator trust, not peer authentication. A supplied bad
+token is rejected rather than downgraded. Separate capture/owner credentials
+cannot authenticate as consumers. Public listeners, browser cookie sessions,
+cross-origin requests and redirects are not part of this delivery API.
+
+## Wire contract
+
+Native consumers use the selected private HTTP origin, no cookies, and a
+fixed base path /api/v2/delivery/SUBSCRIPTION_ID. Authenticated clients send
+Authorization: Bearer TOKEN; trusted clients may omit it and send
+X-Docsrc-Client: 1. Discovery GET /capabilities returns:
+
+    schema: DocsrcDelivery/v1
+    installation_id: current serving installation ID
+    subscription_id: stable subscription ID
+    collection: authorized domain collection
+    profile: version-artifacts/v1
+    state: paused or active
+    lease_seconds: 120
+    authentication: required or trusted
+
+Pin the expected origin, current installation, subscription and collection
+in consumer configuration. Every operation after discovery MUST include
+X-Docsrc-Installation with the configured installation ID. Refuse mismatched
+identity or schema rather than falling back to another destination. On
+transfer, verify and explicitly change the serving installation pin; the
+event's original origin_installation must not be rewritten.
+
+POST /pull with JSON {} returns a single event and a fenced lease:
+
+    {
+      "schema": "DocsrcDelivery/v1",
+      "event": {
+        "id": "32 lowercase hex digits",
+        "collection": "biology",
+        "sequence": 1,
+        "origin_installation": "32 lowercase hex digits",
+        "source_id": "32 lowercase hex digits",
+        "version_id": "32 lowercase hex digits",
+        "prior_version_id": null,
+        "kind": "accepted",
+        "accepted_event_id": null,
+        "manifest_digest": "SHA-256 hex",
+        "occurred_at": "ISO 8601 UTC timestamp",
+        "event_digest": "SHA-256 hex"
+      },
+      "artifacts": [
+        {"role":"markdown","name":"document.md","media_type":"text/markdown",
+         "sha256":"SHA-256 hex","size":123}
+      ],
+      "lease_id": "32 lowercase hex digits",
+      "lease_until": "ISO 8601 UTC timestamp",
+      "attempt": 1
+    }
+
+An empty queue (or a backed-off head) returns schema, event:null and
+next_due_at (ISO timestamp or null). Only one live lease per subscription.
+A repeated pull during its validity returns that same lease. Expiry permits
+a new lease and increments attempt. Consumers must finish within the bounded
+lease or safely replay; there is no automatic renewal or concurrent leases
+in v1. Revocation notices take priority over pending acceptance; within each
+class preserve sequence. An existing live lease is not preempted by unrelated
+events. There is no guarantee that a consumer sees consecutive sequence
+numbers: scope, backfill and revocation determine its queue. prior_version_id
+is the actual predecessor version ID or null, preserved even when current-only
+backfill skips historical versions. Consumers must not invent missing predecessors
+or silently assert complete research lineage.
+
+For an accepted event, artifacts are sorted by (role,name), contain the exact
+accepted version's canonical Markdown and registered version artifacts only,
+and exclude physical paths, private staging, review reasons, observation-only
+artifacts and credentials. SHA-256 of canonical JSON of the entire artifacts
+array is manifest_digest. Canonical JSON is UTF-8, Unicode unescaped, object
+keys sorted, separators comma and colon without spaces, as Python
+json.dumps(sort_keys=True,separators=(",",":"),ensure_ascii=False).
+event_digest is SHA-256 of the same canonical encoding of event excluding
+event_digest. A later note replacement may change a physical path but not
+the original manifest or header. If managed bytes are edited or missing,
+the server refuses to claim or serve them under an old digest.
+
+GET /events/EVENT_ID/artifacts/INDEX with X-Docsrc-Lease: LEASE_ID returns
+application/octet-stream; zero-based index identifies an entry in the
+leased manifest, never a filesystem path. Server verifies exact version
+bytes and active visibility; the consumer verifies count, digest, size and
+event digest independently. Store exact verified artifacts and the immutable
+header under consumer-owned private custody before ACK. Never treat an ACK
+as scientific review, public release, clinical intake, or analysis success.
+
+POST /events/EVENT_ID/ack with JSON:
+
+    {"lease_id":"...", "ack_id":"32 lowercase hex digits",
+     "event_digest":"...", "manifest_digest":"..."}
+
+returns event_id, ack_id, acked_at and status:acked. Replaying identical
+acknowledgment identity/digests/lease returns the original receipt. A
+different ACK identity, expired or wrong lease, wrong event/digest or another
+subscription's event fails closed. An already ACKed immutable receipt can
+replay even when source content has subsequently been withdrawn. A consumer
+must durably record its own import before ACK and use stable local event
+identity (origin_installation,event.id), independently of serving host or
+lease. On a lost ACK response, retry its original receipt; if local commit
+succeeded but the lease expired, verify the newly leased identical header,
+then ACK the new lease without importing the payload again.
+
+GET /events/EVENT_ID returns schema, the immutable event header, delivery_state
+and current access_state (available or revoked), even after ACK. It is scoped to
+events actually offered to this subscription and requires active subscription
+and serving authority. Availability verifies registered bytes; frozen, retired,
+incoming, paused or integrity-conflicted authorities fail closed. Consumers
+must use this check before consequential research use and periodic reconciliation,
+not infer current access from a historical ACK. No lease or content is returned.
+
+POST /events/EVENT_ID/retry with {"lease_id":"..."} clears the lease and
+schedules bounded exponential backoff (up to one hour). No private error text
+is retained. HTTP 401/403 means authorization rejected, 409 a state/identity/
+lease/digest conflict, 422 invalid scope/contract, 503 an uncertain or integrity
+failure. No silent alternate profile or source is permitted. Never ACK a failed
+or unverified import.
+
+## Withdrawal and deletion
+
+Accepted event headers survive deletion without content or filenames. For
+each accepted version, withdrawal and deletion independently append a new
+event with kind withdraw or delete and accepted_event_id pointing to the
+original accepted event. manifest_digest is the original accepted digest;
+artifacts is empty (do not hash the empty array as the original manifest).
+Their new event digests differ. The same transaction fences normal content
+reads, cancels pending/leased acceptance and queues revocation for all
+non-revoked subscriptions that were offered that version, including previously
+ACKed and uncertain leases. Local deletion does not wait for an offline
+consumer. It retains minimal technical event and ACK history; no consumer
+payload copy is stored in Docsrc. A deletion plan binds the affected delivery
+inventory; intervening claims or ACKs invalidate stale confirmation.
+
+Consumer-side action is independent: tombstone the exact accepted version,
+remove it from normal downstream use, preserve only permitted audit metadata,
+and ACK the revocation only after the local policy change commits. Already
+copied bytes are not remotely erased by Docsrc. A permanently revoked
+subscription cannot receive further notices, and its owner must reconcile
+any retained copies separately. New explicit re-admission gets a new source
+and version identity.
+
+## Host transfer
+
+Pause all subscriptions before the offline collection transfer; active
+subscriptions or live leases block export. The bundle carries event headers,
+sequence, stable subscription IDs, independent delivery/ACK/retry state and
+revocations, but no consumer credentials. Imported subscriptions remain
+paused; resume only after activation and verified client reconfiguration.
+Events retain original origin_installation and digest even on the new host.
+Reissue tokens if required. The consumer's local ledger must deduplicate on
+the stable event identity, not the serving installation. No re-import or
+backfill is needed simply because the server moves.
+
+## Qualification boundary
+
+This is the domain-neutral producer contract. Etiograph must consume it into
+its existing private research custody, never its clinical chart or publication
+pipeline. The legacy Docbroker SourceDelivery/v1 contract is not wire-compatible
+with DocsrcDelivery/v1; adapt and test the actual Etiograph research receiver
+rather than silently mapping old receipts. End-to-end Etiograph qualification
+and periodic downstream reconciliation are separate next gates.

@@ -13,6 +13,7 @@
 <button type="button" data-panel="staging-page" aria-pressed="false">Staging</button>
 <button type="button" data-panel="library-page" aria-pressed="false">Library</button>
 <button type="button" data-panel="connectors-page" aria-pressed="false">Connectors</button>
+<button type="button" data-panel="consumers-page" aria-pressed="false">Consumers</button>
 <button type="button" data-panel="settings-page" aria-pressed="false">Settings</button>
 <button type="button" data-panel="operations-page" aria-pressed="false">Operations</button>
 </nav><button id="logout">Sign out</button></header>
@@ -57,6 +58,11 @@
 <div id="connector-list" class="rows"></div><button id="connector-new">New connector</button>
 <div id="connector-editor" class="detail"></div>
 </section>
+<section id="consumers-page" class="dashboard-page" hidden><h2>Consumer subscriptions</h2>
+<p>New subscriptions start paused. Select whether existing current versions should be queued. Consumer acknowledgments are independent of library saves. Issue optional tokens using the local CLI.</p>
+<form id="consumer-create"><label>Name <input id="consumer-name" required maxlength="64" pattern="[a-z0-9][a-z0-9_-]{0,63}"></label>
+<label>Backfill <select id="consumer-backfill"><option value="from_now">New versions only</option><option value="current">Existing current versions</option></select></label>
+<button>Create paused subscription</button></form><div id="consumer-list" class="rows"></div></section>
 <section id="settings-page" class="dashboard-page" hidden><h2>Settings</h2><div id="settings"></div>
 <h3>Private staging limits</h3><form id="staging-limits">
 <label>Maximum items <input id="max-items" type="number" min="1" max="10000" required></label>
