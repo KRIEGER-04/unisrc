@@ -7,11 +7,12 @@ import json
 import os
 from pathlib import Path, PurePath
 import tempfile
+import time
 import urllib.request
 from typing import Any
 
 from docsrc.core.commands import CoreError
-from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint
+from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint, sha256
 from .image_io import image_for_api, ocr_text
 from .native_io import conversion_budget
 from .render import markdown_text
@@ -66,11 +67,22 @@ def _hosted_response(req: urllib.request.Request) -> bytes:
     if req.full_url != "https://openrouter.ai/api/v1/chat/completions":
         raise CoreError("unexpected hosted vision endpoint")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-    with opener.open(req, timeout=60) as response:
+    deadline = time.monotonic() + 60
+    with opener.open(req, timeout=15) as response:
         declared = response.headers.get("Content-Length")
         if declared is not None and (not declared.isdecimal() or int(declared) > MAX_RESPONSE_BYTES):
             raise CoreError("hosted vision response exceeds byte budget")
-        return response.read(MAX_RESPONSE_BYTES + 1)
+        data = bytearray()
+        while len(data) <= MAX_RESPONSE_BYTES:
+            if time.monotonic() > deadline:
+                raise TimeoutError("hosted vision response deadline exceeded")
+            chunk = response.read1(min(65536, MAX_RESPONSE_BYTES + 1 - len(data)))
+            if not chunk:
+                if declared is not None and len(data) != int(declared):
+                    raise CoreError("incomplete hosted vision response")
+                return bytes(data)
+            data.extend(chunk)
+        raise CoreError("hosted vision response exceeds byte budget")
 
 
 def extract_vision(original: Artifact, profile: str, model: str) -> tuple[dict, bytes]:
@@ -103,7 +115,7 @@ def extract_vision(original: Artifact, profile: str, model: str) -> tuple[dict, 
                      ]}]},
             attempts=1, retry_content=False, retry_quota=False, load_response=load,
         )
-    except (VisionJSONError, VisionRequestError, ValueError) as exc:
+    except (VisionJSONError, VisionRequestError, ValueError, TypeError, AttributeError, IndexError, KeyError, RecursionError) as exc:
         # Provider messages and malformed extraction text may contain private data.
         raise CoreError("hosted vision did not return a usable result") from exc
     if len(response_bytes) != 1:
@@ -220,7 +232,9 @@ def _tweet_packets(original: Artifact, parsed: dict, raw: Artifact, model: str) 
             tweet_match_score(candidates[ordinal - 1], other) > 0
             for i, other in enumerate(candidates, 1) if i != ordinal
         )
-        evidence = _json_asset("screenshot_extraction", "post-" + fingerprint(t) + ".json", t)
+        observation = {"image_sha256": original.digest, "image_name": original.name,
+                       "response_sha256": raw.digest, "model": model, "ordinal": ordinal, "post": t}
+        evidence = _json_asset("screenshot_extraction", "post-" + fingerprint(observation) + ".json", observation)
         projection = _json_asset("screenshot_projection", "primary.json", t)
         assets = (original, raw, evidence, projection)
         packets.append(DocumentPacket(
@@ -240,7 +254,7 @@ def screenshot(request: AcquisitionRequest, profile: str) -> tuple[DocumentPacke
     if not request.vision_model:
         raise CoreError("semantic screenshot processing requires explicit --vision-model provider/model")
     parsed, response = extract_vision(original, profile, request.vision_model)
-    raw = Artifact("vision_response", "vision-" + fingerprint(response.hex()) + ".json", "application/json", response)
+    raw = Artifact("vision_response", "vision-" + sha256(response) + ".json", "application/json", response)
     if profile == "tweet-screenshot":
         return _tweet_packets(original, parsed, raw, request.vision_model)
     kind = parsed.get("kind")

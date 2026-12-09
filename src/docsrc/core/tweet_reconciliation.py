@@ -5,7 +5,7 @@ This module selects/combines packets; Library owns writes and version history.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from pathlib import PurePosixPath
@@ -127,15 +127,21 @@ def combine(library: Library, source, packet: DocumentPacket, incoming: dict) ->
     if incoming.get("status_id") and existing.get("status_id") and incoming["status_id"] != existing["status_id"]:
         raise Conflict("different verified tweet status IDs cannot be merged")
     tags = tuple(dict.fromkeys((*current.metadata.tags, *packet.metadata.tags)))
-    evidence = _union(_screenshots(current.assets), _screenshots(packet.assets))
+    # Raw screenshot evidence (including additional supplied attachments) is
+    # preserved. Only generated projections and superseded live responses are
+    # omitted from a newly accepted version; history retains them exactly.
+    def screenshot_evidence(assets: tuple[Artifact, ...]) -> tuple[Artifact, ...]:
+        return tuple(a for a in assets if a.role != "screenshot_projection")
+
     if incoming.get("status_id"):
         # Verified live content is authoritative. Older live captures remain in
         # history; all prior screenshot evidence stays owned by the current version.
-        assets = _union(tuple(a for a in packet.assets if a not in _screenshots(packet.assets)), evidence)
+        retained = _screenshots(current.assets) if existing.get("status_id") else screenshot_evidence(current.assets)
+        assets = _union(packet.assets, retained)
         return replace(packet, metadata=replace(packet.metadata, tags=tags), assets=assets,
                        markdown=with_screenshot_links(packet.markdown.decode(), assets).encode()), incoming
     if existing.get("status_id"):
-        assets = _union(tuple(a for a in current.assets if a not in _screenshots(current.assets)), evidence)
+        assets = _union(current.assets, screenshot_evidence(packet.assets))
         return replace(packet, metadata=replace(current.metadata, tags=tags), assets=assets,
                        markdown=with_screenshot_links(current.markdown.decode(), assets).encode()), _match_fields(existing)
     # Screenshot/screenshot: retain original preference for longer focal text
@@ -144,7 +150,7 @@ def combine(library: Library, source, packet: DocumentPacket, incoming: dict) ->
                                           _object(packet, "screenshot_projection"))
     projection = Artifact("screenshot_projection", "primary.json", "application/json",
                           json.dumps(merged, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
-    assets = (*evidence, projection)
+    assets = (*_union(screenshot_evidence(current.assets), screenshot_evidence(packet.assets)), projection)
     author = merged.get("author") or ("@" + merged["author_key"] if merged.get("author_key") else "Unknown author")
     label = author + f" (@{merged['author_key']})" if merged.get("author") and merged.get("author_key") else author
     label = label.encode()[:512].decode("utf-8", "ignore")

@@ -256,12 +256,14 @@ class Library:
             source_id = source["id"]
             canonical = SourceIdentity(source["namespace"], source["external_id"])
             if tweet_match is not None:
-                if match_reason:
-                    if packet.identity.namespace == "tweet_status" and canonical.namespace == "tweet_screenshot":
-                        promote_from = asdict(canonical)
-                        canonical = packet.identity
-                    elif packet.identity != canonical:
-                        alias_to_add = observed_identity
+                if packet.identity.namespace == "tweet_status" and canonical.namespace == "tweet_screenshot":
+                    # Either the original conservative matcher or a previously
+                    # verified explicit alias established this source.
+                    promote_from = asdict(canonical)
+                    canonical = packet.identity
+                    match_reason = match_reason or "previously verified identity alias"
+                elif match_reason and packet.identity != canonical:
+                    alias_to_add = observed_identity
                 packet, tweet_match = combine(self, source, packet, tweet_match)
                 content_key = packet_fingerprint(packet)
             version = self.db.execute(
@@ -396,6 +398,9 @@ class Library:
                 previous_identity = plan["promote_from"]
                 # The existing source ID/path wins. Provider-native status
                 # becomes its canonical identity, retaining the provisional alias.
+                self.db.execute("DELETE FROM aliases WHERE collection=? AND namespace=? AND external_id=? AND source_id=?",
+                                (plan["collection"], plan["identity"]["namespace"], plan["identity"]["external_id"],
+                                 plan["source_id"]))
                 changed = self.db.execute(
                     """UPDATE sources SET namespace=?,external_id=? WHERE id=? AND collection=?
                        AND namespace=? AND external_id=?""",

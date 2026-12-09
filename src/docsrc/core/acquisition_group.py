@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import shutil
 from uuid import uuid4
@@ -160,7 +161,7 @@ def finish_group(library: Library, actor: Actor, command: IntakeRequest) -> Mult
         with library.db:
             library.db.execute("UPDATE acquisition_groups SET completed_at=? WHERE actor=? AND collection=? AND id=?",
                                (datetime.now(timezone.utc).isoformat(), *args))
-    if work is not None and work.exists():
+    if work is not None and os.path.lexists(work):
         checked_dir(work)
         shutil.rmtree(work)
         fsync_dir(work.parent)

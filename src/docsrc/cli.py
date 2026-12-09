@@ -153,10 +153,16 @@ def main(argv: list[str] | None = None) -> int:
                 pending = db.execute("SELECT count(*) FROM save_intents").fetchone()[0]
                 cleanup = db.execute("SELECT count(*) FROM requests WHERE status='saved' AND operation_id IS NOT NULL").fetchone()[0]
                 groups = db.execute("SELECT count(*) FROM acquisition_groups WHERE completed_at IS NULL").fetchone()[0]
+                uncertain_vision = db.execute(
+                    """SELECT count(*) FROM acquisition_requests a WHERE a.vision_attempted=1
+                       AND NOT EXISTS (SELECT 1 FROM acquisition_groups g
+                       WHERE (g.actor,g.collection,g.id)=(a.actor,a.collection,a.id))"""
+                ).fetchone()[0]
                 emit({"installation_id": installation.id, "library": str(installation.library),
                       "sources": db.execute("SELECT count(*) FROM sources").fetchone()[0],
                       "versions": db.execute("SELECT count(*) FROM versions").fetchone()[0],
                       "pending_saves": pending, "pending_save_cleanup": cleanup, "pending_acquisition_groups": groups,
+                      "uncertain_vision_attempts": uncertain_vision,
                       "recovery_required": pending + cleanup + groups > 0})
                 return 0
             library.recover()
