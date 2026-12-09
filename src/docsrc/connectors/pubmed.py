@@ -153,11 +153,11 @@ class PubMedConnector:
         for pmid in ids:
             checked_pmid(pmid)
             time.sleep(0.35)
-            packet = fetch_record(pmid, context.fetch, context.end)
+            packet = fetch_record(pmid, context.fetch, context.started_at)
             revision = fingerprint([pmid, packet.assets[0].digest])
             revisions.append(revision)
             if revision not in baseline:
-                result.append(Discovery(pmid, packet.assets[0].digest, context.end, packet.identity,
+                result.append(Discovery(pmid, packet.assets[0].digest, context.started_at, packet.identity,
                     packet.metadata, context.admission_default, packet))
         if context.initial_mode == "from_now" and context.cursor is None:
             return PollResult((), {"baseline": revisions}, "provider_window")

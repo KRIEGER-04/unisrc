@@ -148,6 +148,7 @@ function connectorEditor(item) {
   const form=append(panel,"form","");
   function labeled(label,tag,value) {
     const l=append(form,"label",label+" ");const el=append(l,tag,"");
+    el.setAttribute("aria-label",label);
     if(value!==undefined)el.value=value;
     return el;
   }

@@ -128,20 +128,25 @@ class SourceConnector(Protocol[C]):
     def poll(self, config: C, context: PollContext) -> PollResult: ...
 
 
+class PollBudgetExceeded(ValueError):
+    """Discovery exhausted an explicit request, byte or time budget."""
+
+
 def scoped_fetch(hosts: frozenset[str], get: Fetcher, limit: PollLimits,
                  until: float) -> Fetcher:
     requests = total = 0
 
     def request(url: str, size: int, host: str) -> bytes:
         nonlocal requests, total
+        if host not in hosts or urlsplit(clean_url(url)).hostname != host:
+            raise ValueError("connector origin not authorized")
         if (time.monotonic() > until or requests >= limit.requests or size <= 0
-                or size > limit.bytes - total or host not in hosts
-                or urlsplit(clean_url(url)).hostname != host):
-            raise ValueError("connector budget or origin exceeded")
+                or size > limit.bytes - total):
+            raise PollBudgetExceeded("connector discovery budget exceeded")
         requests += 1
         data = get(url, size, host)
         if not isinstance(data, bytes) or len(data) > size or time.monotonic() > until:
-            raise ValueError("connector response budget exceeded")
+            raise PollBudgetExceeded("connector response budget exceeded")
         total += len(data)
         return data
 

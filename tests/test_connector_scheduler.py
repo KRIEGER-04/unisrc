@@ -201,12 +201,12 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(conflict["failure_count"],1)
             self.assertEqual(json.loads(db.execute("SELECT cursor FROM connector_runtime").fetchone()[0]),{"opaque":[1]})
             def limited(*_):
-                raise HTTPError("https://example.org/private-token",429,"secret",None,None)
+                raise HTTPError("https://example.org/private-token",429,"secret",{"Retry-After":"900"},None)
             adapter.run=limited
             failure=scheduler.poll(LOCAL_OWNER,"fixture")
             self.assertEqual(failure["error_code"],"rate_limited")
             self.assertNotIn("private-token",json.dumps(failure))
-            self.assertGreaterEqual(datetime.fromisoformat(failure["due_at"])-self.now,timedelta(seconds=300))
+            self.assertGreaterEqual(datetime.fromisoformat(failure["due_at"])-self.now,timedelta(seconds=900))
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
 
     def test_recovery_between_shared_save_and_checkpoint_and_delete_suppression(self):

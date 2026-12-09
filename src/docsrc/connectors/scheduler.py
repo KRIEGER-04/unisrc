@@ -10,6 +10,7 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import json
 import os
 import re
@@ -29,7 +30,7 @@ from docsrc.core.library import Library, packet_fingerprint
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, SourceIdentity, fingerprint
 from docsrc.core.prepared import encode_packets, encode_request, decode_packet, decode_request
 from docsrc.core.retention import identity_digest
-from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, ScheduleDefinition, SourceConnector, scoped_fetch
+from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollBudgetExceeded, ScheduleDefinition, SourceConnector, scoped_fetch
 from .registry import CONNECTORS, validate
 
 MAX_CONFIG_BYTES=65536
@@ -257,8 +258,8 @@ class Scheduler:
             cutoff=_parse(row["created_at"])
             days=definition.backfill_days if definition.initial_mode=="backfill" else 1 if definition.initial_mode=="available" else 0
             begin,end=cutoff-timedelta(days=days),now
-        if end<begin:
-            raise CoreError("scheduler clock precedes initial window")
+        if end<begin or end>now or (row["last_completed_end"] and now<_parse(row["last_completed_end"])):
+            raise CoreError("scheduler clock precedes the established collection window")
         # A bounded discovery window is fixed through continuation and retries.
         # Longer downtime catches up one bounded window per successful poll.
         end=min(end,begin+timedelta(days=90))
@@ -285,6 +286,9 @@ class Scheduler:
 
     def _binding(self,item: Discovery) -> str:
         if item.revision_evidence is not None:
+            assets=(*item.input.assets,*item.input.observation_assets) if isinstance(item.input,DocumentPacket) else (*item.input.evidence,*item.input.observation_assets)
+            if not any(a.digest==item.revision_evidence for a in assets):
+                raise ValueError("discovery revision evidence is not in its exact artifacts")
             content=item.revision_evidence
         elif isinstance(item.input,DocumentPacket):
             content=packet_fingerprint(item.input)
@@ -449,7 +453,7 @@ class Scheduler:
                 code="rate_limited"
             elif exc.code in (401,403):
                 code="credential_required"
-        elif isinstance(exc,BudgetExceeded):
+        elif isinstance(exc,(BudgetExceeded,PollBudgetExceeded)):
             code="budget_exceeded"
         elif isinstance(exc,Conflict):
             code="conflict"
@@ -464,6 +468,13 @@ class Scheduler:
         delay=min(3600,30*2**min(failures-1,7))
         if code=="rate_limited":
             delay=max(delay,300)
+            retry=exc.headers.get("Retry-After") if isinstance(exc,HTTPError) and exc.headers else None
+            if retry and len(retry)<=128:
+                try:
+                    seconds=int(retry) if retry.isdecimal() else (parsedate_to_datetime(retry)-self.clock()).total_seconds()
+                    delay=min(3600,max(delay,int(seconds)))
+                except (ValueError,TypeError,OverflowError):
+                    pass
         if code=="credential_required":
             delay=max(delay,1800)
         with self.db:

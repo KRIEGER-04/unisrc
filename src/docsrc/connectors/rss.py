@@ -158,9 +158,9 @@ class RSSConnector:
                 body.extend([markdown_text(description) if description else "Feed metadata only.", "",
                     "Coverage: feed item (not verified full article)."])
                 item = DocumentPacket(identity, metadata, "\n".join(body).encode(), (artifact,),
-                    "feed_item_only", Provenance("rss_atom", context.end, "XML item serialization from feed response"),
+                    "feed_item_only", Provenance("rss_atom", context.started_at, "XML item serialization from feed response"),
                     (feed_evidence,))
-            discoveries.append(Discovery(key, revision, context.end, identity, metadata,
+            discoveries.append(Discovery(key, revision, context.started_at, identity, metadata,
                 admission, item, "retracted" if retracted else "upsert", artifact.digest))
         if context.initial_mode == "from_now" and context.cursor is None:
             return PollResult((), {"baseline": revisions}, "provider_window")
