@@ -36,6 +36,7 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--preserve-layout", action="store_true", help="preserve PDF layout instead of prose reflow")
     save.add_argument("--page-markers", action="store_true", help="use explicit PDF page headings")
     save.add_argument("--sections", action="store_true", help="generate owned section Markdown from source structure")
+    save.add_argument("--vision-model", help="explicitly authorize one hosted OpenRouter call per semantic image, using provider/model")
     inspect = commands.add_parser("inspect", help="inspect local document structure without saving")
     inspect.add_argument("input", type=Path)
     inspect.add_argument("--profile", default="auto")
@@ -104,14 +105,16 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
         for value in args.inputs:
             if value.lower().startswith(("https://", "http://")):
                 attempt(value, lambda: AcquisitionRequest(value, profile, tags=tags, reprocess=args.reprocess,
-                    preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections))
+                    preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections,
+                    vision_model=args.vision_model))
                 continue
             for item in discover(Path(value), excluded):
                 if item.error:
                     outcomes.append({"input": item.label, "status": "failed", "error": item.error})
                 else:
                     attempt(item.label, lambda: file_request(item.path, profile, tags, args.reprocess,
-                        preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections))
+                        preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections,
+                        vision_model=args.vision_model))
     except (CoreError, OSError) as exc:
         outcomes.append({"status": "failed", "error": str(exc)})
     if not outcomes:
@@ -132,6 +135,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "inspect":
             packet = produce(file_request(args.input.expanduser().absolute(), args.profile, (), False,
                                           preserve_layout=args.preserve_layout, page_markers=args.page_markers))
+            if isinstance(packet, tuple):
+                raise CoreError("inspect is for single local document or image representations")
             structure = next((json.loads(a.data) for a in packet.assets if a.role == "structure"), None)
             emit({"identity": asdict(packet.identity), "metadata": asdict(packet.metadata),
                   "coverage": packet.coverage, "structure": structure,
@@ -147,11 +152,18 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "status":
                 pending = db.execute("SELECT count(*) FROM save_intents").fetchone()[0]
                 cleanup = db.execute("SELECT count(*) FROM requests WHERE status='saved' AND operation_id IS NOT NULL").fetchone()[0]
+                groups = db.execute("SELECT count(*) FROM acquisition_groups WHERE completed_at IS NULL").fetchone()[0]
+                uncertain_vision = db.execute(
+                    """SELECT count(*) FROM acquisition_requests a WHERE a.vision_attempted=1
+                       AND NOT EXISTS (SELECT 1 FROM acquisition_groups g
+                       WHERE (g.actor,g.collection,g.id)=(a.actor,a.collection,a.id))"""
+                ).fetchone()[0]
                 emit({"installation_id": installation.id, "library": str(installation.library),
                       "sources": db.execute("SELECT count(*) FROM sources").fetchone()[0],
                       "versions": db.execute("SELECT count(*) FROM versions").fetchone()[0],
-                      "pending_saves": pending, "pending_save_cleanup": cleanup,
-                      "recovery_required": pending + cleanup > 0})
+                      "pending_saves": pending, "pending_save_cleanup": cleanup, "pending_acquisition_groups": groups,
+                      "uncertain_vision_attempts": uncertain_vision,
+                      "recovery_required": pending + cleanup + groups > 0})
                 return 0
             library.recover()
             if args.command == "save":

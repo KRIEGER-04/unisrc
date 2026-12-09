@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -42,6 +42,15 @@ CREATE TABLE IF NOT EXISTS artifacts (
 );
 CREATE INDEX IF NOT EXISTS artifacts_by_path ON artifacts(path);
 CREATE UNIQUE INDEX IF NOT EXISTS markdown_paths ON artifacts(path) WHERE role='markdown';
+CREATE TABLE IF NOT EXISTS tweet_match_index (
+    source_id TEXT PRIMARY KEY REFERENCES sources(id),
+    status_id TEXT,
+    author_key TEXT NOT NULL,
+    timestamp_minute TEXT,
+    timestamp_date TEXT,
+    text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tweet_match_lookup ON tweet_match_index(author_key,timestamp_date);
 CREATE TABLE IF NOT EXISTS aliases (
     collection TEXT NOT NULL,
     namespace TEXT NOT NULL,
@@ -71,7 +80,23 @@ CREATE TABLE IF NOT EXISTS acquisition_requests (
     id TEXT NOT NULL,
     binding TEXT NOT NULL,
     cache_key TEXT,
-    PRIMARY KEY (actor, collection, id)
+    parent_id TEXT,
+    ordinal INTEGER,
+    vision_attempted INTEGER NOT NULL DEFAULT 0 CHECK (vision_attempted IN (0,1)),
+    PRIMARY KEY (actor, collection, id),
+    UNIQUE (actor, collection, parent_id, ordinal),
+    FOREIGN KEY (actor, collection, parent_id) REFERENCES acquisition_requests(actor,collection,id),
+    CHECK ((parent_id IS NULL AND ordinal IS NULL) OR (parent_id IS NOT NULL AND ordinal >= 1))
+);
+CREATE TABLE IF NOT EXISTS acquisition_groups (
+    actor TEXT NOT NULL,
+    collection TEXT NOT NULL,
+    id TEXT NOT NULL,
+    work_id TEXT UNIQUE,
+    plan TEXT NOT NULL,
+    completed_at TEXT,
+    PRIMARY KEY (actor, collection, id),
+    FOREIGN KEY (actor,collection,id) REFERENCES acquisition_requests(actor,collection,id)
 );
 CREATE INDEX IF NOT EXISTS acquisition_cache ON acquisition_requests(collection,cache_key);
 CREATE TABLE IF NOT EXISTS observations (

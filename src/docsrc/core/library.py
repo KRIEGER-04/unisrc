@@ -20,6 +20,7 @@ from .filesystem import (
 )
 from .installation import Installation
 from .models import AdmissionPolicy, Artifact, DocumentPacket, SourceIdentity, artifact_storage_name, fingerprint, sha256
+from .tweet_reconciliation import choose_source, combine
 
 MARKDOWN_ROLE = "markdown"
 
@@ -246,16 +247,32 @@ class Library:
         if not self.db.execute("SELECT 1 FROM collections WHERE id=?", (request.collection,)).fetchone():
             raise CoreError("unknown collection")
         source = self._source(request.collection, packet.identity)
+        source, tweet_match, match_reason = choose_source(self, request.collection, packet, source)
+        promote_from = None
+        alias_to_add = None
         version_id, op = uuid4().hex, uuid4().hex
         previous = None
         if source:
             source_id = source["id"]
             canonical = SourceIdentity(source["namespace"], source["external_id"])
+            if tweet_match is not None:
+                if packet.identity.namespace == "tweet_status" and canonical.namespace == "tweet_screenshot":
+                    # Either the original conservative matcher or a previously
+                    # verified explicit alias established this source.
+                    promote_from = asdict(canonical)
+                    canonical = packet.identity
+                    match_reason = match_reason or "previously verified identity alias"
+                elif match_reason and packet.identity != canonical:
+                    alias_to_add = observed_identity
+                packet, tweet_match = combine(self, source, packet, tweet_match)
+                content_key = packet_fingerprint(packet)
             version = self.db.execute(
                 "SELECT id FROM versions WHERE source_id=? AND fingerprint=?",
                 (source_id, content_key),
             ).fetchone()
             if version:
+                if promote_from or alias_to_add:
+                    raise IntegrityError("new tweet identity evidence requires a distinct accepted version")
                 self._verify_version(version["id"])
                 with self.db:
                     self.db.execute(
@@ -310,6 +327,8 @@ class Library:
             "fingerprint": content_key, "metadata": asdict(packet.metadata), "coverage": packet.coverage,
             "provenance": provenance, "accepted_at": datetime.now(timezone.utc).isoformat(),
             "manifest": manifest,
+            "tweet_match": tweet_match, "promote_from": promote_from,
+            "alias_to_add": alias_to_add, "match_reason": match_reason,
         }
         with self.db:
             self.db.execute("INSERT INTO requests VALUES (?, ?, ?, ?, 'pending', NULL, ?)",
@@ -375,6 +394,39 @@ class Library:
                 self.db.execute("INSERT INTO sources (id,collection,namespace,external_id) VALUES (?, ?, ?, ?)",
                                 (plan["source_id"], plan["collection"], plan["identity"]["namespace"],
                                  plan["identity"]["external_id"]))
+            if plan["promote_from"]:
+                previous_identity = plan["promote_from"]
+                # The existing source ID/path wins. Provider-native status
+                # becomes its canonical identity, retaining the provisional alias.
+                self.db.execute("DELETE FROM aliases WHERE collection=? AND namespace=? AND external_id=? AND source_id=?",
+                                (plan["collection"], plan["identity"]["namespace"], plan["identity"]["external_id"],
+                                 plan["source_id"]))
+                changed = self.db.execute(
+                    """UPDATE sources SET namespace=?,external_id=? WHERE id=? AND collection=?
+                       AND namespace=? AND external_id=?""",
+                    (plan["identity"]["namespace"], plan["identity"]["external_id"], plan["source_id"],
+                     plan["collection"], previous_identity["namespace"], previous_identity["external_id"]),
+                ).rowcount
+                if changed != 1:
+                    raise IntegrityError("tweet identity promotion no longer matches its intent")
+                self.db.execute("INSERT INTO aliases VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                (plan["collection"], previous_identity["namespace"], previous_identity["external_id"],
+                                 plan["source_id"], "native-tweet-matcher", plan["match_reason"], plan["accepted_at"]))
+            if plan["alias_to_add"]:
+                alias = plan["alias_to_add"]
+                self.db.execute("INSERT INTO aliases VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                (plan["collection"], alias["namespace"], alias["external_id"],
+                                 plan["source_id"], "native-tweet-matcher", plan["match_reason"], plan["accepted_at"]))
+            if plan["tweet_match"] is not None:
+                match = plan["tweet_match"]
+                self.db.execute(
+                    """INSERT INTO tweet_match_index VALUES (?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(source_id) DO UPDATE SET status_id=excluded.status_id,
+                       author_key=excluded.author_key,timestamp_minute=excluded.timestamp_minute,
+                       timestamp_date=excluded.timestamp_date,text=excluded.text""",
+                    (plan["source_id"], match.get("status_id"), match.get("author_key") or "",
+                     match.get("timestamp_minute"), match.get("timestamp_date"), match.get("text") or ""),
+                )
             self.db.execute("INSERT INTO versions VALUES (?, ?, ?, ?, ?, ?)",
                             (plan["version_id"], plan["source_id"], plan["fingerprint"],
                              _json(plan["metadata"]), plan["coverage"], plan["accepted_at"]))

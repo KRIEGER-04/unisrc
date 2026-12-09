@@ -1,0 +1,282 @@
+"""Offline native screenshot and canonical identity integration fixtures."""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+import zlib
+
+from docsrc.acquisition.images import extract_vision
+from docsrc.acquisition.vision import decode_model_json
+from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER, MultiReceipt
+from docsrc.core.installation import initialize, open_installation
+from docsrc.core.intake import acquire
+from docsrc.core.library import Library
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, sha256
+
+
+def png(color: int = 255, width: int = 32, height: int = 32) -> bytes:
+    def chunk(kind: bytes, value: bytes) -> bytes:
+        return struct.pack(">I", len(value)) + kind + value + struct.pack(">I", zlib.crc32(kind + value))
+    pixels = (b"\x00" + bytes([color, color, color]) * width) * height
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width,height,8,2,0,0,0))
+            + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+
+
+MODEL = "fixture/vision"
+CREATED = "2024-03-02T12:30:00+00:00"
+LOCAL_MINUTE = datetime.fromisoformat(CREATED).astimezone().strftime("%Y-%m-%dT%H:%M")
+FOCAL_TEXT = "A sufficiently substantial identical tweet text for conservative identity comparison."
+URL = "https://x.com/fixture/status/42"
+
+
+def post(text: str = FOCAL_TEXT, handle: str = "@fixture", **fields) -> dict:
+    return {"author": "Fixture Writer", "handle": handle, "timestamp": LOCAL_MINUTE,
+            "timestamp_raw": LOCAL_MINUTE.replace("T", " "), "text": text,
+            "relation": "primary", "media": [], "conversation_context": [], "quoted_tweet": None,
+            "is_partial": False, **fields}
+
+
+def vision_response(result: dict) -> bytes:
+    return json.dumps({"choices": [{"message": {"content": json.dumps(result)}, "finish_reason": "stop"}]},
+                      indent=2).encode()
+
+
+class ScreenshotIntakeTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.state = root / "state"
+        self.notes = root / "notes"
+        initialize(self.state, self.notes)
+        self.env = patch.dict(os.environ, {"OPENROUTER_API_KEY": "fixture-key"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def image_request(self, key, data, *, name="capture.png", profile="tweet-screenshot", model=MODEL, reprocess=False):
+        return IntakeRequest(key, "reference", AdmissionPolicy.AUTO_SAVE,
+                             AcquisitionRequest(file=Artifact("original", name, "image/png", data),
+                                                profile=profile, vision_model=model, reprocess=reprocess))
+
+    def live_request(self, key, *, status="42", reprocess=False):
+        return IntakeRequest(key, "reference", AdmissionPolicy.AUTO_SAVE,
+                             AcquisitionRequest(f"https://x.com/fixture/status/{status}", reprocess=reprocess))
+
+    def live_transport(self, endpoint, **kwargs):
+        sid = endpoint.rsplit("/", 1)[-1]
+        node = {"id": sid, "url": f"https://x.com/fixture/status/{sid}", "text": FOCAL_TEXT,
+                "lang": "en", "created_at": CREATED,
+                "author": {"screen_name": "fixture", "name": "Fixture Writer"}}
+        return json.dumps({"code": 200, "status": node, "thread": [node]}).encode()
+
+    def test_original_conversation_focal_selection_and_date_evidence(self):
+        parent = post("Earlier conversation context", "@parent", timestamp=None, timestamp_raw="15h",
+                      relation="primary")
+        nested = post("Selected bottom focal post", "@selected",
+                      quoted_tweet=post("Embedded quote", "@quoted", timestamp="2024-03-02", timestamp_raw="Mar 2"))
+        parent["conversation_context"] = [nested]
+        raw = vision_response({"scene": "conversation", "tweets": [parent]})
+        with open_installation(self.state) as (i, db), patch("docsrc.acquisition.images._hosted_response", return_value=raw) as transport:
+            lib = Library(i, db)
+            saved = acquire(lib, LOCAL_OWNER, self.image_request("detail", png()))
+            self.assertIsInstance(saved, MultiReceipt)
+            self.assertEqual(len(saved.items), 1)
+            receipt = saved.items[0]
+            note = lib.read_markdown(LOCAL_OWNER, receipt.source_id)
+            self.assertIn(b"Selected bottom focal post", note)
+            self.assertIn(b"Earlier conversation context", note)
+            self.assertIn(b"Embedded quote", note)
+            self.assertEqual(lib.list(LOCAL_OWNER)[0]["metadata"]["authors"], ["Fixture Writer (@selected)"])
+            projection = json.loads(lib.read_artifact(LOCAL_OWNER, receipt.source_id, receipt.version_id,
+                                                       "screenshot_projection", "primary.json"))
+            self.assertIsNone(projection["quoted_tweet"]["timestamp"])
+            self.assertEqual(projection["author_key"], "selected")
+            response_name = "vision-" + sha256(raw) + ".json"
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, receipt.source_id, receipt.version_id,
+                                               "vision_response", response_name), raw)
+            self.assertEqual(transport.call_count, 1)
+            payload = json.loads(transport.call_args.args[0].data)
+            self.assertEqual(payload["max_tokens"], 4096)
+            self.assertEqual(payload["model"], MODEL)
+            self.assertIn("FOCAL-TWEET RULE", payload["messages"][0]["content"][0]["text"])
+            self.assertIn("MULTI-POST EXTENSION", payload["messages"][0]["content"][0]["text"])
+
+    def test_multi_output_recovery_and_exact_input_cache(self):
+        data = png(23)
+        response = vision_response({"scene": "timeline", "tweets": [
+            post("First independent card", "@first", timestamp=None, timestamp_raw="2h"),
+            post("Second independent card", "@second", timestamp=None, timestamp_raw="3h"),
+        ]})
+        command = self.image_request("timeline", data)
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            real_save = lib.save
+            count = 0
+            def interrupted(*args, **kwargs):
+                nonlocal count
+                count += 1
+                if count == 2:
+                    raise OSError("fixture interruption")
+                return real_save(*args, **kwargs)
+            with patch("docsrc.acquisition.images._hosted_response", return_value=response) as transport:
+                with patch.object(lib, "save", side_effect=interrupted):
+                    with self.assertRaisesRegex(IntegrityError, "1/2 outputs"):
+                        acquire(lib, LOCAL_OWNER, command)
+                transport.assert_called_once()
+            self.assertEqual(len(lib.list(LOCAL_OWNER)), 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM acquisition_groups WHERE completed_at IS NULL").fetchone()[0], 1)
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            with patch("docsrc.acquisition.images._hosted_response", side_effect=AssertionError("must not reprocess")):
+                result = acquire(lib, LOCAL_OWNER, command)
+                self.assertEqual(len(result.items), 2)
+                self.assertEqual(acquire(lib, LOCAL_OWNER, command), result)
+                duplicate = acquire(lib, LOCAL_OWNER, self.image_request("renamed", data, name="renamed.png"))
+                self.assertEqual(duplicate.status, "duplicate")
+                self.assertEqual([r.version_id for r in result.items], [r.version_id for r in duplicate.items])
+                with self.assertRaises(Conflict):
+                    acquire(lib, LOCAL_OWNER, self.image_request("timeline", png(24)))
+            self.assertEqual(len(lib.list(LOCAL_OWNER)), 2)
+            self.assertEqual(db.execute("SELECT count(DISTINCT path) FROM artifacts WHERE role='original'").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM acquisition_groups WHERE completed_at IS NULL").fetchone()[0], 0)
+            self.assertEqual(list(i.work.iterdir()), [])
+            for receipt in result.items:
+                self.assertEqual(lib.read_artifact(LOCAL_OWNER, receipt.source_id, receipt.version_id,
+                                                   "original", "capture.png"), data)
+                self.assertIsNone(next(x for x in lib.list(LOCAL_OWNER) if x["source_id"] == receipt.source_id)["metadata"]["published_at"])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_screenshot_first_overlap_and_live_promotion(self):
+        first_image, overlap = png(25), png(26)
+        response = vision_response({"scene": "conversation", "tweets": [post()]})
+        context = post("Richer conversation evidence", "@other", timestamp=None, timestamp_raw="3h")
+        second_response = vision_response({"scene": "conversation", "tweets": [post(conversation_context=[context])]})
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            with patch("docsrc.acquisition.images._hosted_response", side_effect=[response, second_response]):
+                first = acquire(lib, LOCAL_OWNER, self.image_request("first", first_image)).items[0]
+                second = acquire(lib, LOCAL_OWNER, self.image_request("overlap", overlap)).items[0]
+            self.assertEqual(first.source_id, second.source_id)
+            self.assertIn(b"Richer conversation evidence", lib.read_markdown(LOCAL_OWNER, first.source_id))
+            with patch("docsrc.acquisition.tweet.live_http", side_effect=self.live_transport):
+                live = acquire(lib, LOCAL_OWNER, self.live_request("live"))
+                self.assertEqual(live.source_id, first.source_id)
+                self.assertEqual(live.markdown_path, first.markdown_path)
+                refresh = acquire(lib, LOCAL_OWNER, self.live_request("refresh", reprocess=True))
+                self.assertEqual(refresh.version_id, live.version_id)
+            records = lib.list(LOCAL_OWNER)
+            self.assertEqual(len(records), 1)
+            self.assertEqual((records[0]["namespace"], records[0]["external_id"]), ("tweet_status", "42"))
+            self.assertEqual(db.execute("SELECT count(*) FROM aliases WHERE source_id=?", (first.source_id,)).fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM artifacts WHERE version_id=? AND role='original'", (live.version_id,)).fetchone()[0], 2)
+            body = lib.read_markdown(LOCAL_OWNER, live.source_id).decode()
+            self.assertIn("Screenshot evidence", body)
+            for data in (first_image, overlap):
+                self.assertIn(sha256(data), body)
+            self.assertIn(b"Richer conversation evidence",
+                          lib.read_markdown(LOCAL_OWNER, live.source_id, version_id=second.version_id))
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_live_first_keeps_live_text_and_rejects_ambiguous_matches(self):
+        response = vision_response({"scene": "conversation", "tweets": [post()]})
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            with patch("docsrc.acquisition.tweet.live_http", side_effect=self.live_transport):
+                live = acquire(lib, LOCAL_OWNER, self.live_request("live"))
+            original = lib.read_markdown(LOCAL_OWNER, live.source_id).decode().split("\n---\n\n", 1)[1]
+            with patch("docsrc.acquisition.images._hosted_response", return_value=response):
+                shot = acquire(lib, LOCAL_OWNER, self.image_request("shot", png(27))).items[0]
+            self.assertEqual(shot.source_id, live.source_id)
+            body = lib.read_markdown(LOCAL_OWNER, live.source_id).decode().split("\n---\n\n", 1)[1]
+            self.assertTrue(body.startswith(original.rstrip()))
+            # Different verified status IDs never merge, even with identical text.
+            with patch("docsrc.acquisition.tweet.live_http", side_effect=self.live_transport):
+                other = acquire(lib, LOCAL_OWNER, self.live_request("other", status="43"))
+            self.assertNotEqual(other.source_id, live.source_id)
+            with patch("docsrc.acquisition.images._hosted_response", return_value=response):
+                ambiguous = acquire(lib, LOCAL_OWNER, self.image_request("ambiguous", png(28))).items[0]
+            self.assertNotIn(ambiguous.source_id, {live.source_id, other.source_id})
+            self.assertEqual(len(lib.list(LOCAL_OWNER)), 3)
+            self.assertEqual(lib.list(LOCAL_OWNER)[0]["namespace"], "tweet_screenshot")
+
+    def test_distinct_timeline_posts_are_not_collapsed(self):
+        response = vision_response({"scene": "timeline", "tweets": [post(), post()]})
+        with open_installation(self.state) as (i, db), patch("docsrc.acquisition.images._hosted_response", return_value=response):
+            lib = Library(i, db)
+            result = acquire(lib, LOCAL_OWNER, self.image_request("cards", png(29)))
+            self.assertEqual(len({r.source_id for r in result.items}), 2)
+            self.assertEqual(len(lib.list(LOCAL_OWNER)), 2)
+
+    def test_clipping_and_explicit_hosted_authorization(self):
+        data = png(30)
+        response = vision_response({"kind": "book_excerpt", "classification_evidence": "visible book page",
+                                    "clipping": {"text": "Visible excerpt", "author": "Visible Writer",
+                                                 "work": "Visible Book", "page": "17", "is_partial": True}})
+        with open_installation(self.state) as (i, db), patch("docsrc.acquisition.images._hosted_response", return_value=response) as transport:
+            lib = Library(i, db)
+            with self.assertRaisesRegex(CoreError, "explicit"):
+                acquire(lib, LOCAL_OWNER, self.image_request("no-model", data, model=None))
+            with self.assertRaisesRegex(CoreError, "not authorized"):
+                acquire(lib, Actor("capture", frozenset({"reference"}), True), self.image_request("unauthorized", data))
+            transport.assert_not_called()
+            saved = acquire(lib, LOCAL_OWNER, self.image_request("clipping", data, profile="clipping")).items[0]
+            self.assertEqual(lib.list(LOCAL_OWNER)[0]["coverage"], "excerpt")
+            self.assertEqual(lib.list(LOCAL_OWNER)[0]["metadata"]["authors"], ["Visible Writer"])
+            self.assertIn(b"Visible excerpt", lib.read_markdown(LOCAL_OWNER, saved.source_id))
+            transport.assert_called_once()
+
+    def test_vision_uncertain_attempt_does_not_repeat_paid_call(self):
+        command = self.image_request("bad", png(31))
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            with patch("docsrc.acquisition.images._hosted_response", return_value=b'{"choices": []}') as transport:
+                with self.assertRaises(CoreError):
+                    acquire(lib, LOCAL_OWNER, command)
+                with self.assertRaisesRegex(CoreError, "new request ID"):
+                    acquire(lib, LOCAL_OWNER, command)
+                transport.assert_called_once()
+            self.assertEqual(lib.list(LOCAL_OWNER), [])
+
+    def test_original_ocr_path_and_no_implicit_hosted_call(self):
+        data = png(32)
+        with open_installation(self.state) as (i, db), patch("docsrc.acquisition.image_io.shutil.which", return_value="/usr/bin/mac-ocr"), patch("docsrc.acquisition.image_io.run") as runner:
+            runner.return_value.stdout = "Local fixture OCR"
+            lib = Library(i, db)
+            with patch("docsrc.acquisition.images._hosted_response", side_effect=AssertionError("OCR is local")):
+                command = self.image_request("ocr", data, profile="image", model=None)
+                result = acquire(lib, LOCAL_OWNER, command)
+                self.assertIn(b"Local fixture OCR", lib.read_markdown(LOCAL_OWNER, result.source_id))
+                self.assertEqual(acquire(lib, LOCAL_OWNER, command), result)
+                runner.assert_called_once()
+                self.assertEqual(runner.call_args.args[0][0], "mac-ocr")
+                with self.assertRaises(ValueError):
+                    acquire(lib, LOCAL_OWNER, self.image_request("fake", b"not an image", profile="image", model=None))
+
+    @unittest.skipUnless(shutil.which("tesseract") and not shutil.which("mac-ocr"), "Tesseract not selected")
+    def test_real_local_ocr_truthful_blank_image(self):
+        data = png(255, width=400, height=200)
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            result = acquire(lib, LOCAL_OWNER, self.image_request("blank", data, profile="image", model=None))
+            self.assertEqual(lib.list(LOCAL_OWNER)[0]["coverage"], "image")
+            self.assertIn(b"No text recognized", lib.read_markdown(LOCAL_OWNER, result.source_id))
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, result.source_id, result.version_id,
+                                               "original", "capture.png"), data)
+
+    def test_original_decoder_preserves_distinct_object_failure(self):
+        self.assertEqual(decode_model_json('{"tweets":[]} {"tweets":[]}')[0], {"tweets": []})
+        with self.assertRaises(ValueError):
+            decode_model_json('{"tweets":[]} {"tweets":[1]}')
+
+
+if __name__ == "__main__":
+    unittest.main()

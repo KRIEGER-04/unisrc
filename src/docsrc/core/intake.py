@@ -1,20 +1,24 @@
 """Common acquisition entry point; reservation and caching use the one registry."""
 from __future__ import annotations
 
-from .commands import Actor, Conflict, CoreError, IntakeRequest, Receipt
+from .commands import Actor, Conflict, CoreError, IntakeRequest, Receipt, MultiReceipt
 from .library import Library
 from .models import AcquisitionRequest, AdmissionPolicy, SourceIdentity, fingerprint
 from subprocess import TimeoutExpired
-from docsrc.acquisition.dispatch import acquisition_cache_key, produce, request_fingerprint, validate_request
+from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, produce, request_fingerprint, validate_request
+from .acquisition_group import cached_plan, create_group, finish_group, group_row
 
 
-def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt:
+def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt | MultiReceipt:
     actor.require(command.collection, save=True)
     if command.admission != AdmissionPolicy.AUTO_SAVE or not isinstance(command.input, AcquisitionRequest):
         raise CoreError("acquisition requires an authorized Save request")
     library.recover()
     request = command.input
+    if request.vision_model is not None and not actor.can_use_hosted_vision:
+        raise CoreError("hosted vision is not authorized for this actor")
     profile = validate_request(request)
+    multiple = profile in MULTI_PROFILES
     key = request_fingerprint(request, profile)
     cache_key = acquisition_cache_key(request, profile)
     binding = fingerprint({"input": key, "admission": command.admission.value,
@@ -28,21 +32,31 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt:
         "SELECT version_id FROM requests WHERE actor=? AND collection=? AND id=?", args
     ).fetchone()
     if prior:
+        if prior["parent_id"] is not None:
+            raise Conflict("request ID is reserved for an acquisition output")
         if prior["binding"] != binding:
             raise Conflict("request ID already binds different acquisition input")
         if result:
             return library.receipt(actor, command.collection, command.request_id)
+        if group_row(library, actor, command) is not None:
+            return finish_group(library, actor, command)
+        if prior["vision_attempted"]:
+            raise CoreError("prior hosted vision attempt has no prepared result; use a new request ID to explicitly authorize another call")
     elif result:
         raise Conflict("request ID already binds a supplied packet")
     else:
         if not db.execute("SELECT 1 FROM collections WHERE id=?", (command.collection,)).fetchone():
             raise CoreError("unknown collection")
         with db:
-            db.execute("INSERT INTO acquisition_requests VALUES (?, ?, ?, ?, ?)",
+            db.execute("INSERT INTO acquisition_requests(actor,collection,id,binding,cache_key) VALUES (?, ?, ?, ?, ?)",
                        (*args, binding, cache_key))
     # Exact local inputs and verified native tweet IDs are reused by default.
     # Ordinary mutable website URLs continue to retrieve on a new request.
-    if cache_key is not None and not request.reprocess:
+    if multiple and cache_key is not None and not request.reprocess:
+        group_cache = cached_plan(library, command.collection, cache_key)
+        if group_cache is not None:
+            return create_group(library, actor, command, binding, cached=group_cache)
+    if not multiple and cache_key is not None and not request.reprocess:
         cached = db.execute(
             """SELECT r.version_id,o.observed_namespace,o.observed_external_id
                FROM acquisition_requests a
@@ -56,6 +70,9 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt:
             return library.reuse_acquisition(actor, command.collection, command.request_id, binding,
                                              cached["version_id"], SourceIdentity(cached["observed_namespace"],
                                                                                 cached["observed_external_id"]))
+    if request.vision_model is not None:
+        with db:
+            db.execute("UPDATE acquisition_requests SET vision_attempted=1 WHERE actor=? AND collection=? AND id=?", args)
     try:
         packet = produce(request)
     except (OSError, TimeoutExpired) as exc:
@@ -63,5 +80,11 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt:
         # identical request is safe; this is an acquisition failure, not an
         # uncertain library write.
         raise CoreError("retrieval or extraction I/O failed before save") from exc
+    if isinstance(packet, tuple):
+        if not multiple:
+            raise CoreError("unexpected multi-document result")
+        return create_group(library, actor, command, binding, packets=packet)
+    if multiple:
+        raise CoreError("expected multi-document acquisition result")
     return library.save(actor, IntakeRequest(command.request_id, command.collection, command.admission, packet),
                         acquisition_binding=binding)

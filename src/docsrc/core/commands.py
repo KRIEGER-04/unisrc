@@ -28,6 +28,7 @@ class Actor:
     collections: frozenset[str]
     can_save: bool = False
     can_manage_identity: bool = False
+    can_use_hosted_vision: bool = False
 
     def __post_init__(self) -> None:
         if not _ID.fullmatch(self.id):
@@ -38,7 +39,7 @@ class Actor:
             raise CoreError("collection or operation not authorized")
 
 
-LOCAL_OWNER = Actor("local-owner", frozenset({"reference"}), can_save=True, can_manage_identity=True)
+LOCAL_OWNER = Actor("local-owner", frozenset({"reference"}), can_save=True, can_manage_identity=True, can_use_hosted_vision=True)
 
 
 @dataclass(frozen=True)
@@ -65,3 +66,10 @@ class Receipt:
     version_id: str
     markdown_path: str
     markdown_sha256: str
+
+
+@dataclass(frozen=True)
+class MultiReceipt:
+    request_id: str
+    status: Literal["saved", "duplicate"]
+    items: tuple[Receipt, ...]
