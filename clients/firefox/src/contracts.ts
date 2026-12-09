@@ -55,6 +55,9 @@ export type Options = {
     dashboardPath: string;
     destination: string;
     publicDefault: boolean;
+    installationId?: string;
+    principalId?: string;
+    authentication?: 'trusted' | 'required';
 };
 export type Destination = {
     id: string;
@@ -83,6 +86,9 @@ export type Capabilities = {
     destinations: Destination[];
     limits: Bounds;
     dashboardPath?: string;
+    installationId?: string;
+    principalId?: string;
+    authentication?: 'trusted' | 'required';
 };
 export type Draft = {
     destination: string;
@@ -195,7 +201,16 @@ export function dashboardUrl(base: string, path: string): string | undefined { i
     return undefined; if (!/^\/[A-Za-z0-9_./~-]+$/.test(path) || path.startsWith('//') || path.split('/').some(s => s === '.' || s === '..'))
     fail('Dashboard must be a same-origin absolute path without query or fragment.'); return new URL(base).origin + path; }
 export function validateOptions(v: unknown): Options { const o = obj(v); if (typeof o.development !== 'boolean' || typeof o.publicDefault !== 'boolean')
-    fail('Invalid settings.'); const base = baseUrl(str(o.base, 2048), o.development); const path = str(o.dashboardPath, 1024, true); dashboardUrl(base, path); return { base, development: o.development, dashboardPath: path, destination: o.destination === '' ? '' : safeId(o.destination), publicDefault: o.publicDefault }; }
+    fail('Invalid settings.'); const base = baseUrl(str(o.base, 2048), o.development); const path = str(o.dashboardPath, 1024, true); dashboardUrl(base, path); const installationId = o.installationId === undefined ? undefined : installationIdentity(o.installationId);
+    const principalId = o.principalId === undefined ? undefined : safeId(o.principalId);
+    if (!!installationId !== !!principalId) fail('Incomplete destination identity.');
+    const authentication = o.authentication === undefined ? undefined : enumValue(o.authentication,['trusted','required'] as const);
+    return { base, development: o.development, dashboardPath: path, destination: o.destination === '' ? '' : safeId(o.destination), publicDefault: o.publicDefault,
+      ...(installationId ? { installationId, principalId } : {}), ...(authentication ? { authentication } : {}) }; }
+function installationIdentity(v: unknown): string {
+    if (typeof v !== 'string' || !/^[a-f0-9]{32}$/.test(v)) fail('Invalid installation identity.');
+    return v;
+}
 export function validateToken(v: unknown): string { if (typeof v !== 'string' || !/^[!-~]{32,256}$/.test(v))
     fail('Expected a 32–256 character bearer credential.'); return v; }
 const privateKeys = new Set(['accesskey', 'apikey', 'auth', 'authorization', 'code', 'credential', 'key', 'password', 'passwd', 'secret', 'session', 'sessionid', 'sig', 'signature', 'token', 'jwt', 'state', 'ticket', 'sso', 'assertion', 'xamzcredential', 'xamzsignature', 'xamzsecuritytoken', 'xgoogsignature', 'xgoogcredential', 'policy', 'keypairid']);
@@ -312,7 +327,11 @@ export function richCapabilities(v: unknown): Capabilities {
     if (retrieval.some(p => !advertised.has(p))) fail('Contradictory retrieval profiles.');
     const dashboardPath = o.dashboard_path === undefined || o.dashboard_path === null ? undefined : str(o.dashboard_path,1024);
     if (dashboardPath) dashboardUrl('https://example.org', dashboardPath);
-    return { version: 2, destinations, limits, dashboardPath };
+    const installationId = o.installation_id === undefined ? undefined : installationIdentity(o.installation_id);
+    const principalId = o.principal_id === undefined ? undefined : safeId(o.principal_id);
+    if (!!installationId !== !!principalId) fail('Incomplete destination identity.');
+    const authentication = o.authentication === undefined ? undefined : enumValue(o.authentication,['trusted','required'] as const);
+    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
     if (!target.acquisition.includes('server_if_allowed') || !raw) return false;
