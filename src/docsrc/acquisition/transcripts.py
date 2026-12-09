@@ -1,0 +1,335 @@
+"""Typed media adapters around the extracted native caption and Whisper functions."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from functools import lru_cache
+import json
+import math
+import os
+from pathlib import Path, PurePath
+import re
+import stat
+import subprocess
+import tempfile
+import wave
+
+from docsrc.core.commands import CoreError
+from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, read_regular
+from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint
+from .documents import subtitles, _timestamp
+from .media_native import (
+    AUDIO_EXTS, VIDEO_EXTS, CAPTION_LANGUAGE, NoCaptionTrack, canonical_video_url,
+    choose_caption, download_caption, transcribe_file, video_id, youtube_metadata,
+)
+from .native_io import bounded_stdout, conversion_budget, require, sha256_file
+from .render import markdown_text
+
+# Extension dispatch uses the original ingestor's format sets. Force the
+# corresponding demuxer instead of interpreting an arbitrary playlist/URL.
+MEDIA_TYPES = {
+    ".mp3": "audio/mpeg", ".mpga": "audio/mpeg", ".mp2": "audio/mpeg",
+    ".m4a": "audio/mp4", ".wav": "audio/wav", ".flac": "audio/flac",
+    ".aac": "audio/aac", ".ogg": "audio/ogg", ".opus": "audio/opus",
+    ".aiff": "audio/aiff", ".aif": "audio/aiff", ".caf": "audio/x-caf",
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska", ".webm": "video/webm", ".avi": "video/x-msvideo",
+}
+DEMUXERS = {
+    ".mp3": "mp3", ".mpga": "mp3", ".mp2": "mp3",
+    ".m4a": "mov", ".mp4": "mov", ".m4v": "mov", ".mov": "mov",
+    ".wav": "wav", ".flac": "flac", ".aac": "aac",
+    ".ogg": "ogg", ".opus": "ogg", ".aiff": "aiff", ".aif": "aiff",
+    ".caf": "caf", ".mkv": "matroska", ".webm": "matroska", ".avi": "avi",
+}
+MAX_CAPTION_BYTES = 8 * 1024 * 1024
+MAX_AUDIO_SECONDS = 3600
+SAMPLE_RATE = 16000
+MAX_WAV_BYTES = (MAX_AUDIO_SECONDS + 1) * SAMPLE_RATE * 2 + 65536
+
+
+def caption_language(request: AcquisitionRequest) -> str:
+    language = request.language or "en"
+    if not CAPTION_LANGUAGE.fullmatch(language):
+        raise ValueError("YouTube requires a caption language code such as en or en-US")
+    return language
+
+
+def supplied_captions(request: AcquisitionRequest) -> tuple[Artifact, ...]:
+    tracks = tuple(a for a in request.evidence if a.role == "caption")
+    if any(a.name not in {"creator.vtt", "automatic.vtt"} or a.media_type != "text/vtt"
+           or len(a.data) > MAX_CAPTION_BYTES for a in tracks):
+        raise ValueError("supplied captions must be creator.vtt or automatic.vtt WebVTT artifacts")
+    if tracks and request.language is None:
+        raise ValueError("supplied captions require an explicit language")
+    return tracks
+
+
+def _json_artifact(name: str, role: str, value: dict) -> Artifact:
+    return Artifact(role, name, "application/json",
+                    json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+
+
+def _safe_metadata(value: object, limit: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return " ".join(value.split()).encode()[:limit].decode("utf-8", "ignore").strip() or None
+
+
+def _caption_text(asset: Artifact, language: str) -> str:
+    # Use exactly the existing WebVTT timing, validation and rolling-caption
+    # cleanup; do not introduce another caption normalizer.
+    first_lines = asset.data.decode("utf-8-sig").replace("\r\n", "\n").split("\n\n", 1)[0]
+    match = re.search(r"(?im)^Language:\s*(\S+)\s*$", first_lines)
+    if match and match[1].casefold() != language.casefold():
+        raise ValueError("caption language differs from the selected track")
+    return subtitles(asset).markdown.decode()
+
+
+def youtube(request: AcquisitionRequest) -> DocumentPacket:
+    assert request.locator is not None
+    sid = video_id(request.locator)
+    origin = canonical_video_url(request.locator)
+    language = caption_language(request)
+    tracks = supplied_captions(request)
+    metadata: dict = {}
+    if tracks:
+        # Supplied evidence is attributed to the authorized submitter, not
+        # represented as independently verified provider retrieval.
+        supplied = {a.name: a for a in tracks}
+        kind = "manual" if "creator.vtt" in supplied else "auto"
+        track = supplied["creator.vtt" if kind == "manual" else "automatic.vtt"]
+        actual_language = language
+        provenance = "supplied"
+        body = _caption_text(track, actual_language)
+    else:
+        require("yt-dlp", "Install current yt-dlp for public caption retrieval.")
+        with tempfile.TemporaryDirectory(prefix="docsrc-captions-") as folder, conversion_budget(180):
+            scratch = Path(folder)
+
+            def runner(argv: list[str], *, capture: bool = False):
+                # No download of executable plugins or video/audio. The
+                # original yt-dlp implementation receives only the canonical ID.
+                data = bounded_stdout(argv, timeout=90, limit=MAX_CAPTION_BYTES,
+                                      cwd=scratch, watch_directory=scratch, file_budget=MAX_CAPTION_BYTES)
+                return subprocess.CompletedProcess(argv, 0, data.decode("utf-8") if capture else None, "")
+
+            metadata = youtube_metadata(origin, runner=runner)
+            selected = choose_caption(metadata, language)
+            if selected is None:
+                raise NoCaptionTrack("no matching YouTube captions; audio was not downloaded")
+            kind, actual_language = selected
+            path = download_caption(origin, selected, scratch, runner=runner)
+            raw = read_regular(path, MAX_CAPTION_BYTES)
+        track = Artifact("caption", "creator.vtt" if kind == "manual" else "automatic.vtt", "text/vtt", raw)
+        tracks = (track,)
+        provenance = "retrieved"
+        body = _caption_text(track, actual_language)
+    title = _safe_metadata(metadata.get("title"), 4096) or f"YouTube video {sid}"
+    channel = _safe_metadata(metadata.get("channel") or metadata.get("uploader"), 512)
+    upload_date = metadata.get("upload_date")
+    try:
+        published = datetime.strptime(upload_date, "%Y%m%d").date().isoformat() if isinstance(upload_date, str) else None
+    except ValueError:
+        published = None
+    kind_label = "creator" if kind == "manual" else "automatic"
+    info = _json_artifact("caption-info.json", "provenance", {
+        "video_id": sid, "source_url": origin, "track_kind": kind_label,
+        "requested_language": language, "language": actual_language, "origin": provenance,
+        "selected_caption": track.name, "selected_sha256": track.digest,
+        "title": title, "channel": channel, "published_at": published,
+    })
+    heading = (f"**Caption track:** {kind_label} ({markdown_text(actual_language)}), {provenance}.\n\n"
+               "Transcript of the available caption track; video/audio was not downloaded or analyzed.\n\n"
+               f"[Original WebVTT](docsrc-asset:{track.digest}) · [View source]({origin})\n\n")
+    return DocumentPacket(SourceIdentity("youtube_video", sid),
+                          DocumentMetadata(title, source_url=origin, authors=(channel,) if channel else (),
+                                           published_at=published),
+                          (heading + body).encode(), (*tracks, info), "transcript",
+                          Provenance("native-youtube-captions", datetime.now(timezone.utc),
+                                     f"{provenance}; {kind_label}; language={actual_language}"))
+
+
+@dataclass(frozen=True)
+class LocalModel:
+    path: Path
+    name: str
+    revision: str
+
+
+def _signature(path: Path) -> tuple[int, int, int, int, int]:
+    status = path.stat()
+    if not stat.S_ISREG(status.st_mode) or status.st_size == 0:
+        raise CoreError("configured local model has invalid files")
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
+
+
+@lru_cache(maxsize=8)
+def _model_digest(files: tuple[tuple[Path, tuple[int, ...]], ...]) -> str:
+    # Hash actual weights once per process/unchanged stat signature, not merely
+    # their directory name. No model bytes are copied into the library.
+    items = []
+    for path, before in files:
+        digest = sha256_file(path)
+        if _signature(path) != before:
+            raise CoreError("configured model changed while reading")
+        items.append({"name": path.name, "sha256": digest})
+    return fingerprint(items)
+
+
+def local_model(requested: str | None = None) -> LocalModel:
+    location = os.environ.get("DOCSRC_WHISPER_MODEL")
+    if not location:
+        raise CoreError("configure DOCSRC_WHISPER_MODEL with a locally installed MLX Whisper model directory")
+    path = Path(location).expanduser()
+    if not path.is_absolute() or not path.is_dir():
+        raise CoreError("Whisper model must be an existing absolute local directory; model downloads are disabled")
+    path = path.resolve()
+    name = os.environ.get("DOCSRC_WHISPER_MODEL_ID") or path.name
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name):
+        raise CoreError("configure a valid DOCSRC_WHISPER_MODEL_ID")
+    if requested is not None and requested != name:
+        raise CoreError("requested transcription model is not configured")
+    config = path / "config.json"
+    weights = sorted(p for p in path.iterdir() if p.suffix in {".safetensors", ".npz"})
+    if not config.is_file() or not weights or len(weights) > 32:
+        raise CoreError("configured Whisper model is missing local configuration or weights")
+    try:
+        files = tuple((p, _signature(p)) for p in (config, *weights))
+        if files[0][1][2] > 1024 * 1024 or sum(sig[2] for _, sig in files) > 16 * 1024**3:
+            raise CoreError("configured model exceeds local verification budget")
+        revision = _model_digest(files)
+    except OSError as exc:
+        raise CoreError("configured local model is not readable") from exc
+    return LocalModel(path, name, revision)
+
+
+def transcription_language(request: AcquisitionRequest) -> str:
+    language = request.language or "auto"
+    if language.lower() in {"none", "auto"}:
+        return "auto"
+    # Preserve original CLI's code or English language-name choice.
+    if re.fullmatch(r"[A-Za-z]{2,3}", language):
+        return language.lower()
+    if re.fullmatch(r"[A-Za-z]+(?: [A-Za-z]+){0,2}", language):
+        return language.title()
+    raise ValueError("Whisper language must be auto, a language code or a language name")
+
+
+def _decode_audio(source: Path, target: Path, profile: str) -> float:
+    """Validate the original container and decode only its first audio track."""
+    require("ffprobe", "Install FFmpeg for local media validation.")
+    require("ffmpeg", "Install FFmpeg for local audio extraction.")
+    demuxer = DEMUXERS[source.suffix.lower()]
+    options = ["-protocol_whitelist", "file,pipe", "-f", demuxer]
+    if demuxer == "mov":
+        options += ["-enable_drefs", "0", "-use_absolute_path", "0"]
+    result = json.loads(bounded_stdout([
+        "ffprobe", "-v", "error", *options, "-i", str(source),
+        "-show_entries", "format=duration:stream=index,codec_type,duration", "-of", "json",
+    ], timeout=30, limit=1024*1024))
+    streams = result.get("streams")
+    if not isinstance(streams, list) or len(streams) > 64:
+        raise CoreError("invalid or excessive media stream inventory")
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if audio is None:
+        raise CoreError("media contains no audio track")
+    if profile == "video" and not any(s.get("codec_type") == "video" for s in streams):
+        raise CoreError("video profile requires a video stream; use the audio profile for audio-only containers")
+    raw_duration = audio.get("duration") or result.get("format", {}).get("duration")
+    try:
+        duration = float(raw_duration)
+    except (TypeError, ValueError) as exc:
+        raise CoreError("media duration is unavailable") from exc
+    if not math.isfinite(duration) or not 0 < duration <= MAX_AUDIO_SECONDS:
+        raise CoreError("media duration exceeds local transcription budget or is invalid")
+    bounded_stdout([
+        "ffmpeg", "-nostdin", "-v", "error", "-xerror", *options, "-i", str(source),
+        "-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar", str(SAMPLE_RATE),
+        "-c:a", "pcm_s16le", "-f", "wav", "-t", str(MAX_AUDIO_SECONDS + 1),
+        "-fs", str(MAX_WAV_BYTES), "-y", str(target),
+    ], timeout=180, limit=1024*1024, watch_directory=source.parent,
+       file_budget=MAX_ARTIFACT_BYTES + MAX_WAV_BYTES)
+    try:
+        with wave.open(str(target), "rb") as wav:
+            if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or wav.getframerate() != SAMPLE_RATE:
+                raise CoreError("invalid decoded audio format")
+            frames = wav.getnframes()
+    except (wave.Error, EOFError) as exc:
+        raise CoreError("invalid decoded audio") from exc
+    decoded = frames / SAMPLE_RATE
+    if not 0 < decoded <= MAX_AUDIO_SECONDS or target.stat().st_size > MAX_WAV_BYTES:
+        raise CoreError("decoded audio exceeds local transcription budget or is empty")
+    return decoded
+
+
+def _transcript_result(raw: bytes, duration: float) -> tuple[str, str | None, int]:
+    result = json.loads(raw)
+    if not isinstance(result, dict) or not isinstance(result.get("text"), str):
+        raise ValueError("invalid Whisper transcript object")
+    text = result["text"].strip()
+    if not text or "\x00" in text:
+        raise CoreError("no readable speech recognized; nothing saved")
+    segments = result.get("segments")
+    if not isinstance(segments, list) or not segments or len(segments) > 20000:
+        raise ValueError("invalid or excessive Whisper segment inventory")
+    previous_start = -1.0
+    for segment in segments:
+        if not isinstance(segment, dict) or not isinstance(segment.get("text"), str):
+            raise ValueError("invalid Whisper segment")
+        start, end = segment.get("start"), segment.get("end")
+        if (type(start) not in (int, float) or type(end) not in (int, float)
+                or not math.isfinite(start) or not math.isfinite(end)
+                or not 0 <= start <= end <= duration + 1 or start < previous_start):
+            raise ValueError("invalid Whisper segment timing")
+        previous_start = start
+    language = result.get("language")
+    if language is not None and (not isinstance(language, str) or not re.fullmatch(r"[a-z]{2,3}", language)):
+        raise ValueError("invalid detected transcription language")
+    return text, language, len(segments)
+
+
+def transcribe(request: AcquisitionRequest, profile: str) -> DocumentPacket:
+    assert request.file is not None
+    original = request.file
+    model = local_model(request.transcription_model)
+    language = transcription_language(request)
+    require("mlx_whisper", "Install mlx-whisper and provision a local model before transcription.")
+    with tempfile.TemporaryDirectory(prefix="docsrc-transcribe-") as folder, conversion_budget(1800):
+        scratch = Path(folder)
+        source = scratch / ("input" + PurePath(original.name).suffix.lower())
+        source.write_bytes(original.data)
+        audio = scratch / "audio.wav"
+        duration = _decode_audio(source, audio, profile)
+        env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
+
+        def runner(argv: list[str], *, capture: bool = False):
+            output = bounded_stdout(argv, timeout=1800, limit=MAX_ARTIFACT_BYTES,
+                                    env=env, cwd=scratch, watch_directory=scratch,
+                                    file_budget=MAX_ARTIFACT_BYTES * 2 + MAX_WAV_BYTES)
+            return subprocess.CompletedProcess(argv, 0, output.decode("utf-8", "replace") if capture else None, "")
+
+        path = transcribe_file(audio, scratch, model=str(model.path), language=language,
+                               continuous_context=request.continuous_context, runner=runner)
+        raw = read_regular(path, MAX_ARTIFACT_BYTES)
+        if local_model(request.transcription_model) != model:
+            raise CoreError("configured model changed during transcription")
+    text, detected, count = _transcript_result(raw, duration)
+    transcript = Artifact("transcript", "transcript.json", "application/json", raw)
+    info = _json_artifact("transcript-info.json", "provenance", {
+        "model": model.name, "model_revision": model.revision, "source_profile": profile,
+        "requested_language": language, "detected_language": detected,
+        "continuous_context": request.continuous_context, "audio_track": 0,
+        "decoded_duration_seconds": duration, "segments": count, "transcript_sha256": transcript.digest,
+    })
+    # Original prose remains readable; exact segment timing is in the JSON artifact.
+    body = (f"**Local transcription:** {markdown_text(model.name)}; "
+            f"language: {markdown_text(detected or 'unknown')} (requested {markdown_text(language)}).\n\n"
+            f"Decoded first audio track, duration {_timestamp(duration)}. "
+            + ("No visual analysis was performed.\n\n" if profile == "video" else "\n\n")
+            + f"[Original media](docsrc-asset:{original.digest}) · [Timed transcript JSON](docsrc-asset:{transcript.digest})\n\n"
+            + markdown_text(text) + "\n")
+    return DocumentPacket(SourceIdentity("file", original.digest), DocumentMetadata(PurePath(original.name).stem),
+                          body.encode(), (original, transcript, info), "transcript",
+                          Provenance("native-mlx-whisper", datetime.now(timezone.utc),
+                                     f"{profile}; {model.name}; revision={model.revision}; language={language}"))

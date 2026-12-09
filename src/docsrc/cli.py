@@ -16,7 +16,9 @@ from .core.intake import acquire
 from .core.commands import CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER
 from .core.installation import default_state, initialize, open_installation
 from .core.library import Library
-from .core.models import AcquisitionRequest, AdmissionPolicy, SourceIdentity, fingerprint
+from .core.models import AcquisitionRequest, AdmissionPolicy, Artifact, SourceIdentity, fingerprint
+from .core.filesystem import read_regular
+from .acquisition.transcripts import MAX_CAPTION_BYTES
 
 
 def parser() -> argparse.ArgumentParser:
@@ -37,11 +39,19 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--page-markers", action="store_true", help="use explicit PDF page headings")
     save.add_argument("--sections", action="store_true", help="generate owned section Markdown from source structure")
     save.add_argument("--vision-model", help="explicitly authorize one hosted OpenRouter call per semantic image, using provider/model")
+    save.add_argument("--language", help="YouTube caption language or local Whisper language (auto by default)")
+    save.add_argument("--transcription-model", help="name of the locally configured Whisper model")
+    save.add_argument("--continuous-context", action="store_true", help="condition Whisper windows on previous text")
+    save.add_argument("--caption-file", type=Path, help="explicitly supplied WebVTT for one YouTube URL; no retrieval")
+    save.add_argument("--caption-kind", choices=("creator", "automatic"), help="provenance of a supplied WebVTT track")
     inspect = commands.add_parser("inspect", help="inspect local document structure without saving")
     inspect.add_argument("input", type=Path)
     inspect.add_argument("--profile", default="auto")
     inspect.add_argument("--preserve-layout", action="store_true")
     inspect.add_argument("--page-markers", action="store_true")
+    inspect.add_argument("--language")
+    inspect.add_argument("--transcription-model")
+    inspect.add_argument("--continuous-context", action="store_true")
     commands.add_parser("status", help="inspect registry counts and pending recovery without executing it")
     library = commands.add_parser("library")
     actions = library.add_subparsers(dest="action", required=True)
@@ -75,6 +85,19 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
         and Path(value).expanduser().is_dir() for value in args.inputs
     )
     outcomes = []
+    supplied: tuple[Artifact, ...] = ()
+    if args.caption_file is not None:
+        if len(args.inputs) != 1 or not args.inputs[0].lower().startswith(("https://", "http://")):
+            raise ValueError("a supplied caption file requires one YouTube URL")
+        if args.caption_kind is None or args.language is None:
+            raise ValueError("a supplied caption requires --caption-kind and --language")
+        path = args.caption_file.expanduser().absolute()
+        if path.suffix.lower() != ".vtt" or path.resolve() != path or any(path == root or root in path.parents for root in excluded):
+            raise ValueError("select a regular external WebVTT file, not a managed path or symlink")
+        supplied = (Artifact("caption", args.caption_kind + ".vtt", "text/vtt",
+                             read_regular(path, MAX_CAPTION_BYTES)),)
+    elif args.caption_kind is not None:
+        raise ValueError("--caption-kind requires --caption-file")
 
     def submit(label: str, request: AcquisitionRequest) -> None:
         request_id = ("batch-" + fingerprint({"batch": root_id, "input": label})) if batch else root_id
@@ -104,9 +127,10 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
     try:
         for value in args.inputs:
             if value.lower().startswith(("https://", "http://")):
-                attempt(value, lambda: AcquisitionRequest(value, profile, tags=tags, reprocess=args.reprocess,
+                attempt(value, lambda: AcquisitionRequest(value, profile, evidence=supplied, tags=tags, reprocess=args.reprocess,
                     preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections,
-                    vision_model=args.vision_model))
+                    vision_model=args.vision_model, language=args.language,
+                    transcription_model=args.transcription_model, continuous_context=args.continuous_context))
                 continue
             for item in discover(Path(value), excluded):
                 if item.error:
@@ -114,7 +138,8 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
                 else:
                     attempt(item.label, lambda: file_request(item.path, profile, tags, args.reprocess,
                         preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections,
-                        vision_model=args.vision_model))
+                        vision_model=args.vision_model, language=args.language,
+                        transcription_model=args.transcription_model, continuous_context=args.continuous_context))
     except (CoreError, OSError) as exc:
         outcomes.append({"status": "failed", "error": str(exc)})
     if not outcomes:
@@ -134,7 +159,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "inspect":
             packet = produce(file_request(args.input.expanduser().absolute(), args.profile, (), False,
-                                          preserve_layout=args.preserve_layout, page_markers=args.page_markers))
+                                          preserve_layout=args.preserve_layout, page_markers=args.page_markers,
+                                          language=args.language, transcription_model=args.transcription_model,
+                                          continuous_context=args.continuous_context))
             if isinstance(packet, tuple):
                 raise CoreError("inspect is for single local document or image representations")
             structure = next((json.loads(a.data) for a in packet.assets if a.role == "structure"), None)

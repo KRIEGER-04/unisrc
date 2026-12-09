@@ -20,7 +20,6 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
     profile = validate_request(request)
     multiple = profile in MULTI_PROFILES
     key = request_fingerprint(request, profile)
-    cache_key = acquisition_cache_key(request, profile)
     binding = fingerprint({"input": key, "admission": command.admission.value,
                            "reprocess": request.reprocess})
     args = (actor.id, command.collection, command.request_id)
@@ -44,7 +43,10 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
             raise CoreError("prior hosted vision attempt has no prepared result; use a new request ID to explicitly authorize another call")
     elif result:
         raise Conflict("request ID already binds a supplied packet")
-    else:
+    cache_key = acquisition_cache_key(request, profile)
+    if prior and prior["cache_key"] != cache_key:
+        raise Conflict("configured acquisition processor changed; use a new request ID")
+    if prior is None:
         if not db.execute("SELECT 1 FROM collections WHERE id=?", (command.collection,)).fetchone():
             raise CoreError("unknown collection")
         with db:

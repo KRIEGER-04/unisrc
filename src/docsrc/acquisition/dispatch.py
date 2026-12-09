@@ -15,6 +15,8 @@ from .web import website
 from .tweet import tweet
 from .tweet_identity import live_status_id
 from .images import IMAGE_MEDIA, image, screenshot, validate_image
+from .media_native import AUDIO_EXTS, VIDEO_EXTS, canonical_video_url, video_id
+from .transcripts import MEDIA_TYPES, caption_language, supplied_captions, local_model, transcription_language, transcribe, youtube
 
 
 class UnsupportedProfile(CoreError):
@@ -23,7 +25,7 @@ class UnsupportedProfile(CoreError):
 
 # Bump when a processor's output semantics change. Cache keys include the selected
 # profile and exact bytes/options, never just a filesystem name or modification time.
-PROCESSOR_REVISION = "5"
+PROCESSOR_REVISION = "6"
 
 FILE_PROFILES = {
     ".txt": "document", ".md": "document", ".markdown": "document",
@@ -31,12 +33,13 @@ FILE_PROFILES = {
     ".html": "website", ".htm": "website",
     ".epub": "book", ".mobi": "book", ".azw3": "book",
     **dict.fromkeys((".png", ".jpeg", ".jpg", ".webp", ".heic", ".tif", ".tiff"), "image"),
-    **dict.fromkeys((".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac"), "audio"),
-    **dict.fromkeys((".mp4", ".mkv", ".mov", ".webm"), "video"),
+    **dict.fromkeys(AUDIO_EXTS, "audio"),
+    **dict.fromkeys(VIDEO_EXTS, "video"),
 }
 
 FILE_MEDIA = {
     **IMAGE_MEDIA,
+    **MEDIA_TYPES,
     ".txt": "text/plain", ".md": "text/markdown", ".markdown": "text/markdown",
     ".pdf": "application/pdf", ".vtt": "text/vtt", ".html": "text/html", ".htm": "text/html",
     ".epub": "application/epub+zip", ".mobi": "application/x-mobipocket-ebook",
@@ -44,13 +47,13 @@ FILE_MEDIA = {
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
 
-IMPLEMENTED = frozenset({"bookmark", "website", "document", "subtitles", "tweet", "book", "image", "tweet-screenshot", "clipping"})
+IMPLEMENTED = frozenset({"bookmark", "website", "document", "subtitles", "tweet", "book", "image", "tweet-screenshot", "clipping", "youtube", "audio", "video"})
 MULTI_PROFILES = frozenset({"tweet-screenshot", "clipping"})
 
 
 def url_profile(locator: str) -> str:
     host = (urlsplit(locator).hostname or "").lower()
-    if host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com"):
+    if host in {"youtu.be", "youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"} or host.endswith(".youtube.com"):
         return "youtube"
     if host in {"x.com", "twitter.com"} or host.endswith((".x.com", ".twitter.com")):
         return "tweet"
@@ -81,6 +84,7 @@ def resolve_profile(request: AcquisitionRequest) -> str:
     if profile != detected and not (
         profile == "book" and suffix == ".pdf"
         or profile in {"tweet-screenshot", "clipping"} and detected == "image"
+        or profile == "audio" and detected == "video"
     ):
         raise UnsupportedProfile("profile does not match the supplied file format")
     return profile
@@ -97,6 +101,20 @@ def validate_request(request: AcquisitionRequest) -> str:
         raise UnsupportedProfile(f"{profile} acquisition is not implemented yet")
     if profile == "tweet":
         live_status_id(request.locator)
+    if profile == "youtube":
+        video_id(request.locator)
+        caption_language(request)
+        supplied_captions(request)
+    elif any(a.role == "caption" for a in request.evidence):
+        raise ValueError("supplied caption evidence requires a YouTube URL")
+    if profile in {"audio", "video"}:
+        if request.profile == "auto":
+            raise CoreError("local transcription requires explicit --profile audio or --profile video")
+        transcription_language(request)
+    elif request.transcription_model is not None or request.continuous_context:
+        raise ValueError("local transcription options require the audio or video profile")
+    if request.language is not None and profile not in {"youtube", "audio", "video"}:
+        raise ValueError("language option requires a caption or transcription profile")
     if request.vision_model is not None and profile not in MULTI_PROFILES:
         raise ValueError("hosted vision is only used for explicit semantic screenshot profiles")
     if profile in MULTI_PROFILES and not request.vision_model:
@@ -126,6 +144,8 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
         "evidence": [a.manifest() for a in request.evidence], "tags": request.tags,
         "preserve_layout": request.preserve_layout, "page_markers": request.page_markers,
         "sections": request.sections, "vision_model": request.vision_model,
+        "language": request.language, "transcription_model": request.transcription_model,
+        "continuous_context": request.continuous_context,
     })
 
 
@@ -134,7 +154,16 @@ def acquisition_cache_key(request: AcquisitionRequest, profile: str) -> str | No
     if profile == "tweet":
         sid = live_status_id(request.locator)
         return request_fingerprint(replace(request, locator=f"https://x.com/i/status/{sid}"), profile)
+    if profile == "youtube":
+        return request_fingerprint(replace(request, locator=canonical_video_url(request.locator),
+                                           language=caption_language(request)), profile)
     if request.file is not None:
+        if profile in {"audio", "video"}:
+            model = local_model(request.transcription_model)
+            canonical_file = replace(request.file, name="media" + PurePath(request.file.name).suffix.lower())
+            key = request_fingerprint(replace(request, file=canonical_file, language=transcription_language(request),
+                                              transcription_model=model.name), profile)
+            return fingerprint({"input": key, "model_revision": model.revision})
         if profile in MULTI_PROFILES or profile == "image":
             # Rename alone does not justify rerunning image OCR or paid vision.
             canonical_file = replace(request.file, name="image" + PurePath(request.file.name).suffix.lower())
@@ -156,9 +185,13 @@ def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacke
     elif profile == "tweet":
         assert request.locator is not None
         packet = tweet(request.locator)
+    elif profile == "youtube":
+        packet = youtube(request)
     else:
         assert request.file is not None
-        if profile == "image":
+        if profile in {"audio", "video"}:
+            packet = transcribe(request, profile)
+        elif profile == "image":
             packet = image(request.file)
         elif profile == "subtitles":
             packet = subtitles(request.file)
@@ -168,5 +201,6 @@ def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacke
         else:
             packet = document(request.file, preserve_layout=request.preserve_layout,
                               page_markers=request.page_markers, sections=request.sections)
+    evidence = tuple(a for a in request.evidence if not (profile == "youtube" and a.role == "caption"))
     return replace(packet, metadata=replace(packet.metadata, tags=request.tags),
-                   assets=(*packet.assets, *request.evidence))
+                   assets=(*packet.assets, *evidence))

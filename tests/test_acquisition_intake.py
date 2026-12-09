@@ -79,7 +79,7 @@ class AcquisitionIntakeTest(unittest.TestCase):
                 acquire(lib, LOCAL_OWNER, cmd("refresh", item))
                 self.assertEqual(fetch.call_count, 2)
             with patch("docsrc.acquisition.web.fetch", side_effect=AssertionError("no provider fallback")):
-                with self.assertRaises(UnsupportedProfile):
+                with self.assertRaises(ValueError):
                     acquire(lib, LOCAL_OWNER, cmd("youtube", AcquisitionRequest("https://youtu.be/fixture")))
 
     def test_redirect_validation_and_limits(self) -> None:

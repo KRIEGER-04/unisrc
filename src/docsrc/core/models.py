@@ -90,6 +90,10 @@ _MEDIA_SUFFIX = {
     "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
     "image/webp": ".webp", "image/avif": ".avif", "image/heic": ".heic",
     "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
+    "video/x-matroska": ".mkv", "video/x-msvideo": ".avi", "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a", "audio/wav": ".wav", "audio/flac": ".flac",
+    "audio/aac": ".aac", "audio/ogg": ".ogg", "audio/opus": ".opus",
+    "audio/aiff": ".aiff", "audio/x-caf": ".caf", "text/vtt": ".vtt",
 }
 
 
@@ -97,7 +101,7 @@ def artifact_storage_name(asset: Artifact) -> str:
     suffix = ""
     if asset.role == "section" and asset.media_type == "text/markdown":
         suffix = ".md"
-    elif asset.role == "media" or (asset.role == "original" and asset.media_type.startswith("image/")):
+    elif asset.role in {"media", "caption"} or (asset.role == "original" and asset.media_type.startswith(("image/", "audio/", "video/"))):
         suffix = _MEDIA_SUFFIX.get(asset.media_type, ".tiff" if asset.media_type == "image/tiff" else "")
     return asset.digest + suffix
 
@@ -148,6 +152,9 @@ class AcquisitionRequest:
     page_markers: bool = False
     sections: bool = False
     vision_model: str | None = None
+    language: str | None = None
+    transcription_model: str | None = None
+    continuous_context: bool = False
 
     def __post_init__(self) -> None:
         if (self.locator is None) == (self.file is None):
@@ -164,5 +171,9 @@ class AcquisitionRequest:
             raise ValueError("invalid acquisition evidence")
         if self.vision_model is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:+-]{1,120}", self.vision_model):
             raise ValueError("vision model must be an explicit provider/model name")
-        if not all(isinstance(flag, bool) for flag in (self.reprocess, self.preserve_layout, self.page_markers, self.sections)):
+        if self.language is not None and not re.fullmatch(r"[A-Za-z]{2,32}(?:[- ][A-Za-z0-9]{1,32}){0,3}", self.language):
+            raise ValueError("invalid language option")
+        if self.transcription_model is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.transcription_model):
+            raise ValueError("transcription model must be a configured local model name")
+        if not all(isinstance(flag, bool) for flag in (self.reprocess, self.preserve_layout, self.page_markers, self.sections, self.continuous_context)):
             raise ValueError("invalid acquisition option")
