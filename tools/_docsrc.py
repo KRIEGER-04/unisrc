@@ -27,6 +27,32 @@ import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse, unquote
 
+from docsrc.acquisition.pdf_text import (
+    PDF_LIST_RE,
+    PDF_COMMON_HYPHEN_PREFIXES,
+    pdf_is_table_like,
+    pdf_dehyphenate_pair,
+    PDF_TERMINAL_LINE_RE,
+    pdf_line_ends_sentence,
+    pdf_join_prose_lines,
+    pdf_reflow_block,
+    reflow_pdf_page,
+    pdf_asset_embed,
+    render_pdf_pages,
+)
+from docsrc.acquisition.pdf_text import split_pdf_pages
+from docsrc.acquisition.vtt import (
+    clean_vtt,
+    clean_vtt_text,
+    VTT_TIMING_RE,
+    VTT_PARAGRAPH_GAP_SECONDS,
+    vtt_time_seconds,
+    clean_vtt_cue_text,
+    parse_webvtt,
+    subtitle_overlap_trim,
+    webvtt_to_prose,
+)
+
 CLI_NAME = Path(sys.argv[0]).name
 if CLI_NAME not in {"docget", "docexport", "src", "source", "sources", "ingest-source"}:
     CLI_NAME = "docget"
@@ -8490,224 +8516,6 @@ def output_note_path(dest_dir: Path, src: Path, digest: str) -> Path:
     return dest_dir / f"{clean_filename(src.stem)}-{digest[:10]}.md"
 
 
-PDF_LIST_RE = re.compile(
-    r"""^\s*(?:
-        [-*•‣◦▪▫]
-        |
-        \d{1,4}[.)]
-        |
-        [A-Za-z][.)]
-        |
-        [ivxlcdmIVXLCDM]+[.)]
-    )\s+""",
-    re.X,
-)
-
-PDF_COMMON_HYPHEN_PREFIXES = {
-    "well", "self", "cross", "half", "full", "long", "short",
-    "high", "low", "state", "world", "twenty", "thirty", "forty",
-    "fifty", "sixty", "seventy", "eighty", "ninety",
-}
-
-
-def pdf_is_table_like(lines: list[str]) -> bool:
-    """
-    Detect blocks where physical spacing probably carries semantic structure.
-
-    This intentionally errs on the side of preserving layout.
-    """
-    content = [line.rstrip() for line in lines if line.strip()]
-    if len(content) < 2:
-        return False
-
-    columnish = sum(
-        1
-        for line in content
-        if "\t" in line or re.search(r"\S\s{3,}\S", line)
-    )
-    return columnish >= max(2, (len(content) + 1) // 2)
-
-
-def pdf_dehyphenate_pair(left: str, right: str) -> str | None:
-    """
-    Join an obvious line-break hyphenation, otherwise return None.
-
-    The heuristic is deliberately conservative because PDFs do not encode
-    whether a visible hyphen is lexical or merely caused by line wrapping.
-    """
-    left_s = left.rstrip()
-    right_s = right.lstrip()
-
-    m = re.search(r"([A-Za-zÀ-ÖØ-öø-ÿ]{5,})-$", left_s)
-    n = re.match(r"([a-zà-öø-ÿ]{2,})", right_s)
-    if not m or not n:
-        return None
-
-    fragment = m.group(1).lower()
-    if fragment in PDF_COMMON_HYPHEN_PREFIXES:
-        return None
-
-    return left_s[:-1] + right_s
-
-
-PDF_TERMINAL_LINE_RE = re.compile(
-    r"""[.!?](?:["'”’)\]]+)?\s*$"""
-)
-
-
-def pdf_line_ends_sentence(line: str) -> bool:
-    """
-    Treat terminal sentence punctuation at a physical PDF line ending as a
-    strong paragraph-boundary signal.
-
-    Deliberately excludes commas, semicolons and colons because those commonly
-    occur at ordinary visual wraps inside one paragraph.
-    """
-    return bool(PDF_TERMINAL_LINE_RE.search(line.rstrip()))
-
-
-def pdf_join_prose_lines(lines: list[str]) -> str:
-    """
-    Reflow physical PDF lines into one Markdown paragraph.
-
-    Residual first-line indentation is treated as a paragraph boundary. Common
-    page-margin indentation is removed before this test.
-    """
-    if not lines:
-        return ""
-
-    raw = [line.rstrip() for line in lines if line.strip()]
-    if not raw:
-        return ""
-
-    indents = [
-        len(line) - len(line.lstrip(" "))
-        for line in raw
-    ]
-    common_indent = min(indents) if indents else 0
-
-    normalized = []
-    residual_indents = []
-    for line in raw:
-        if common_indent:
-            line = line[common_indent:]
-        residual = len(line) - len(line.lstrip(" "))
-        normalized.append(line.strip())
-        residual_indents.append(residual)
-
-    paragraphs = []
-    current = []
-
-    for i, line in enumerate(normalized):
-        # A visibly indented line after prose is usually a new paragraph in
-        # books/papers that do not insert blank lines between paragraphs.
-        starts_indented_paragraph = (
-            i > 0
-            and residual_indents[i] >= 2
-            and current
-        )
-
-        # pdftotext often removes paragraph blank lines entirely. A terminal
-        # sentence at the end of a physical PDF line is therefore treated as a
-        # strong boundary before the next line. This intentionally favors
-        # readable Markdown over preserving a possible same-paragraph sentence
-        # continuation when the PDF gives us no stronger structural signal.
-        follows_terminal_line = (
-            i > 0
-            and current
-            and pdf_line_ends_sentence(current[-1])
-        )
-
-        if starts_indented_paragraph or follows_terminal_line:
-            paragraphs.append(current)
-            current = []
-
-        current.append(line)
-
-    if current:
-        paragraphs.append(current)
-
-    rendered = []
-    for paragraph in paragraphs:
-        if not paragraph:
-            continue
-
-        joined = paragraph[0]
-        for nxt in paragraph[1:]:
-            dehyphenated = pdf_dehyphenate_pair(joined, nxt)
-            if dehyphenated is not None:
-                joined = dehyphenated
-            elif (
-                joined.rstrip().endswith("-")
-                and re.match(r"^[a-zà-öø-ÿ]", nxt.lstrip())
-            ):
-                # Preserve a likely lexical hyphen across a physical line
-                # boundary, but remove the artificial whitespace after it.
-                joined = joined.rstrip() + nxt.lstrip()
-            else:
-                joined = joined.rstrip() + " " + nxt.lstrip()
-
-        rendered.append(re.sub(r"[ \t]+", " ", joined).strip())
-
-    return "\n\n".join(x for x in rendered if x)
-
-
-def pdf_reflow_block(lines: list[str]) -> str:
-    """
-    Reflow one blank-line-delimited PDF text block.
-
-    Tables remain physical-layout text. Lists keep one Markdown line per item
-    while wrapped continuation lines are joined into that item.
-    """
-    lines = [line.rstrip() for line in lines if line.strip()]
-    if not lines:
-        return ""
-
-    if len(lines) == 1:
-        return lines[0].strip()
-
-    if pdf_is_table_like(lines):
-        return "\n".join(lines).strip()
-
-    if any(PDF_LIST_RE.match(line) for line in lines):
-        output = []
-        current = []
-
-        for line in lines:
-            if PDF_LIST_RE.match(line):
-                if current:
-                    output.append(pdf_join_prose_lines(current))
-                current = [line]
-            else:
-                current.append(line)
-
-        if current:
-            output.append(pdf_join_prose_lines(current))
-
-        return "\n".join(x for x in output if x)
-
-    return pdf_join_prose_lines(lines)
-
-
-def reflow_pdf_page(page: str) -> str:
-    """
-    Convert visual PDF line wrapping into Markdown-friendly paragraphs.
-
-    Blank lines remain strong structural boundaries.
-    """
-    page = page.replace("\r\n", "\n").replace("\r", "\n")
-    blocks = re.split(r"\n[ \t]*\n+", page)
-    rendered = []
-
-    for block in blocks:
-        lines = block.splitlines()
-        out = pdf_reflow_block(lines)
-        if out:
-            rendered.append(out)
-
-    return "\n\n".join(rendered).strip()
-
-
 def extract_pdf_pages(
     raw: Path,
     *,
@@ -8724,9 +8532,7 @@ def extract_pdf_pages(
         run(cmd)
         text = txt.read_text(encoding="utf-8", errors="replace")
 
-    pages = text.split("\f")
-    if pages and not pages[-1].strip():
-        pages.pop()
+    pages = split_pdf_pages(text)
 
     meaningful = sum(len(page.strip()) for page in pages)
     if meaningful < 100:
@@ -8736,98 +8542,6 @@ def extract_pdf_pages(
             "implemented in ingest-source yet."
         )
     return pages
-
-
-def pdf_asset_embed(vault_path: str) -> str:
-    return f"![[{vault_path}]]"
-
-
-def render_pdf_pages(
-    pages: list[str],
-    *,
-    preserve_layout: bool = False,
-    page_markers: bool = False,
-    first_page_number: int = 1,
-    assets_by_page: dict[int, list[str]] | None = None,
-) -> str:
-    assets_by_page = assets_by_page or {}
-
-    if page_markers:
-        rendered = []
-        for offset, page in enumerate(pages):
-            absolute_page = first_page_number + offset
-            page = page.strip("\n \t")
-
-            if page:
-                if not preserve_layout:
-                    page = reflow_pdf_page(page)
-                rendered += [f"## Page {absolute_page}", "", page]
-            elif assets_by_page.get(absolute_page):
-                rendered += [f"## Page {absolute_page}"]
-
-            page_assets = assets_by_page.get(absolute_page) or []
-            if page_assets:
-                rendered += [""]
-                rendered += [pdf_asset_embed(p) for p in page_assets]
-
-            if page or page_assets:
-                rendered += [""]
-
-        return "\n".join(rendered).rstrip()
-
-    if not assets_by_page:
-        continuous = "\n".join(
-            page.strip("\n \t")
-            for page in pages
-            if page.strip("\n \t")
-        )
-        if preserve_layout:
-            return continuous.rstrip()
-        return reflow_pdf_page(continuous).rstrip()
-
-    # We only know an embedded raster image's PDF page, not its exact text-flow
-    # position. Preserve normal cross-page prose reflow until an image-bearing
-    # page, then place that page's image(s) after its text and start a new prose
-    # segment. This keeps images near their source page without forcing every
-    # PDF page to become a Markdown boundary.
-    rendered = []
-    group = []
-    group_start = first_page_number
-
-    for offset, page in enumerate(pages):
-        absolute_page = first_page_number + offset
-        if not group:
-            group_start = absolute_page
-        group.append(page)
-
-        page_assets = assets_by_page.get(absolute_page) or []
-        if page_assets:
-            text = render_pdf_pages(
-                group,
-                preserve_layout=preserve_layout,
-                page_markers=False,
-                first_page_number=group_start,
-                assets_by_page=None,
-            ).strip()
-            if text:
-                rendered.append(text)
-            rendered.append("\n\n".join(
-                pdf_asset_embed(p) for p in page_assets
-            ))
-            group = []
-
-    if group:
-        text = render_pdf_pages(
-            group,
-            preserve_layout=preserve_layout,
-            page_markers=False,
-            first_page_number=group_start,
-            assets_by_page=None,
-        ).strip()
-        if text:
-            rendered.append(text)
-
-    return "\n\n".join(x for x in rendered if x).rstrip()
 
 
 def parse_pdf_text(
@@ -12221,29 +11935,6 @@ def views_command(argv, root, d, db):
 # Audio/video/YouTube/image ingestion
 # ---------------------------------------------------------------------------
 
-def clean_vtt(path: Path) -> str:
-    return clean_vtt_text(path.read_text(errors="replace"))
-
-
-def clean_vtt_text(text: str) -> str:
-    raw = re.sub(r"<[^>]+>", "", text)
-    out, prev = [], None
-    for line in raw.splitlines():
-        line = html.unescape(line).strip()
-        if (
-            not line
-            or line == "WEBVTT"
-            or "-->" in line
-            or re.fullmatch(r"\d+", line)
-        ):
-            continue
-        if line.startswith(("Kind:", "Language:", "NOTE ")) or line == prev:
-            continue
-        out.append(line)
-        prev = line
-    return "\n".join(out).strip()
-
-
 def choose_caption(meta, language="en"):
     for kind, field in (("manual", "subtitles"), ("auto", "automatic_captions")):
         tracks = meta.get(field) or {}
@@ -12407,189 +12098,6 @@ def transcribe(
         )
         raise
 
-
-
-VTT_TIMING_RE = re.compile(
-    r"^\s*(?P<start>(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})"
-    r"\s+-->\s+"
-    r"(?P<end>(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})"
-    r"(?:\s+.*)?$"
-)
-
-VTT_PARAGRAPH_GAP_SECONDS = 3.0
-
-
-def vtt_time_seconds(value: str) -> float:
-    value = value.replace(",", ".")
-    parts = value.split(":")
-    if len(parts) == 3:
-        hours, minutes, seconds = parts
-    elif len(parts) == 2:
-        hours = "0"
-        minutes, seconds = parts
-    else:
-        raise ValueError(f"invalid VTT timestamp: {value}")
-    return (
-        int(hours) * 3600
-        + int(minutes) * 60
-        + float(seconds)
-    )
-
-
-def clean_vtt_cue_text(lines: list[str]) -> str:
-    text = "\n".join(lines)
-
-    # Ruby annotation text is pronunciation metadata; keep the base text only.
-    text = re.sub(r"<rt\b[^>]*>.*?</rt>", "", text, flags=re.I | re.S)
-    text = re.sub(r"<rp\b[^>]*>.*?</rp>", "", text, flags=re.I | re.S)
-
-    # Strip VTT/HTML cue markup while retaining visible text.
-    text = re.sub(r"</?[^>]+>", "", text)
-    text = html.unescape(text)
-
-    # Cue line wrapping is layout, not prose structure.
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
-
-
-def parse_webvtt(text: str) -> list[dict]:
-    """
-    Parse useful cue text and timing while discarding subtitle-file metadata.
-    """
-    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    lines = text.split("\n")
-
-    if lines and lines[0].strip().upper().startswith("WEBVTT"):
-        lines = lines[1:]
-
-    # WebVTT cue blocks are separated by one or more blank lines.
-    blocks = re.split(r"\n[ \t]*\n+", "\n".join(lines).strip())
-    cues = []
-
-    for block in blocks:
-        raw_lines = [x.rstrip() for x in block.split("\n")]
-        meaningful = [x for x in raw_lines if x.strip()]
-        if not meaningful:
-            continue
-
-        first = meaningful[0].strip()
-        if (
-            first.startswith("NOTE")
-            or first == "STYLE"
-            or first.startswith("STYLE ")
-            or first == "REGION"
-            or first.startswith("REGION ")
-        ):
-            continue
-
-        timing_index = None
-        timing_match = None
-        for i, line in enumerate(raw_lines):
-            m = VTT_TIMING_RE.match(line)
-            if m:
-                timing_index = i
-                timing_match = m
-                break
-
-        if timing_index is None or timing_match is None:
-            # Header metadata such as Kind:/Language: is not prose.
-            continue
-
-        cue_text = clean_vtt_cue_text(raw_lines[timing_index + 1:])
-        if not cue_text:
-            continue
-
-        cues.append({
-            "start": vtt_time_seconds(timing_match.group("start")),
-            "end": vtt_time_seconds(timing_match.group("end")),
-            "text": cue_text,
-        })
-
-    return cues
-
-
-def subtitle_overlap_trim(previous: str, current: str) -> str:
-    """
-    Remove only substantial rolling-caption overlap.
-
-    Require at least two repeated words so legitimate rhetorical repetitions
-    such as `Forward,` -> `forward, down!` are preserved.
-    """
-    prev_words = previous.split()
-    cur_words = current.split()
-    max_n = min(12, len(prev_words), len(cur_words))
-
-    def norm(word: str) -> str:
-        return re.sub(r"^\W+|\W+$", "", word, flags=re.UNICODE).casefold()
-
-    for n in range(max_n, 1, -1):
-        a = [norm(x) for x in prev_words[-n:]]
-        b = [norm(x) for x in cur_words[:n]]
-        if a and a == b and all(a):
-            return " ".join(cur_words[n:]).strip()
-
-    return current
-
-
-def webvtt_to_prose(
-    text: str,
-    *,
-    paragraph_gap: float = VTT_PARAGRAPH_GAP_SECONDS,
-) -> str:
-    cues = parse_webvtt(text)
-    if not cues:
-        return ""
-
-    paragraphs = []
-    current = []
-    previous_end = None
-    previous_text = None
-
-    for cue in cues:
-        cue_text = cue["text"]
-
-        overlaps_previous = (
-            previous_end is not None
-            and cue["start"] < previous_end
-        )
-
-        # Rolling/generated captions often repeat or extend text while their
-        # cue intervals overlap. Only de-duplicate in that case. Separate
-        # non-overlapping repetitions are real transcript content.
-        if (
-            overlaps_previous
-            and previous_text is not None
-            and cue_text.casefold() == previous_text.casefold()
-        ):
-            previous_end = max(previous_end, cue["end"])
-            continue
-
-        if overlaps_previous and previous_text:
-            trimmed = subtitle_overlap_trim(previous_text, cue_text)
-            if trimmed:
-                cue_text = trimmed
-            else:
-                previous_end = max(previous_end, cue["end"])
-                continue
-
-        gap = (
-            cue["start"] - previous_end
-            if previous_end is not None
-            else None
-        )
-
-        if current and gap is not None and gap >= paragraph_gap:
-            paragraphs.append(" ".join(current).strip())
-            current = []
-
-        current.append(cue_text)
-        previous_text = cue["text"]
-        previous_end = cue["end"]
-
-    if current:
-        paragraphs.append(" ".join(current).strip())
-
-    return "\n\n".join(p for p in paragraphs if p).strip()
 
 
 def ingest_vtt(

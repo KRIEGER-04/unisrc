@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from html.parser import HTMLParser
+from .html_text import PageText
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from docsrc.core.commands import CoreError
@@ -13,67 +13,6 @@ from .documents import document, readable_text
 
 MAX_WEB_BYTES = 8 * 1024 * 1024
 MEDIA = ("text/html", "application/xhtml+xml", "text/plain", "application/pdf")
-
-
-class PageText(HTMLParser):
-    """Adapted from the native visible-text parser; prefer article/main content."""
-    ignored = frozenset({"head", "script", "style", "template", "noscript", "svg",
-                         "form", "iframe", "canvas", "nav", "footer", "aside"})
-    void = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input",
-                      "link", "meta", "param", "source", "track", "wbr"})
-    blocks = frozenset({"p", "div", "main", "article", "section", "li", "br", "tr",
-                        "h1", "h2", "h3", "h4", "blockquote"})
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.stack: list[tuple[str, bool, bool]] = []
-        self.text: list[str] = []
-        self.main: list[str] = []
-        self.title: list[str] = []
-        self.metadata: dict[str, str] = {}
-        self.has_markup = False
-
-    def _append(self, value: str) -> None:
-        if not any(item[1] for item in self.stack):
-            self.text.append(value)
-            if any(item[2] for item in self.stack):
-                self.main.append(value)
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attributes = dict(attrs)
-        if tag in self.blocks or tag in {"html", "body", "head", "title", "span", "a"}:
-            self.has_markup = True
-        if tag == "meta":
-            key = (attributes.get("property") or attributes.get("name") or "").lower()
-            content = attributes.get("content") or ""
-            if key in {"og:title", "author", "article:author", "article:published_time", "date"} and content:
-                self.metadata.setdefault(key, content[:512])
-        if tag in self.blocks:
-            self._append("\n")
-        if tag not in self.void:
-            if len(self.stack) >= 256:
-                raise ValueError("HTML nesting exceeds limit")
-            hide = (tag in self.ignored or "hidden" in attributes
-                    or attributes.get("aria-hidden") == "true")
-            self.stack.append((tag, hide, tag in {"main", "article"}))
-
-    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.handle_starttag(tag, attrs)
-        if tag not in self.void:
-            self.handle_endtag(tag)
-
-    def handle_endtag(self, tag: str) -> None:
-        for index in range(len(self.stack) - 1, -1, -1):
-            if self.stack[index][0] == tag:
-                del self.stack[index:]
-                break
-        if tag in self.blocks:
-            self._append("\n")
-
-    def handle_data(self, data: str) -> None:
-        if self.stack and self.stack[-1][0] == "title":
-            self.title.append(data)
-        self._append(data)
 
 
 def _visible(parts: list[str]) -> str:
@@ -131,7 +70,7 @@ def website(request: AcquisitionRequest) -> DocumentPacket:
         body = readable_text(data).strip()
     else:
         decoded = readable_text(data)
-        parser = PageText()
+        parser = PageText(prefer_article=True)
         parser.feed(decoded)
         parser.close()
         if not parser.has_markup:
