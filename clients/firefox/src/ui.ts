@@ -14,6 +14,7 @@ export type ViewState = {
     viewBinding?: string;
     options?: Options;
     connected: boolean;
+    connectionError?: string;
     capabilities?: Capabilities;
     pending?: {
         id: string;
