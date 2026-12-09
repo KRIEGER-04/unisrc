@@ -27,6 +27,32 @@ import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse, unquote
 
+from docsrc.acquisition.vision import (
+    VisionJSONError,
+    VisionRequestError,
+    provider_error_info,
+    retry_after_from_http_error,
+    extract_message_text,
+    isolate_json_object,
+    decode_model_json,
+)
+from docsrc.acquisition.vision import request_vision_json as shared_request_vision_json
+from docsrc.acquisition.screenshot import (
+    compact_context_tweet,
+    _tweet_has_absolute_visible_date,
+    normalize_conversation_structure,
+    normalize_screenshot_post,
+    mixed_vision_prompt,
+    _normalize_mixed_vision_result,
+    tweet_vision_prompt,
+    quote_lines,
+    render_screenshot_body,
+)
+from docsrc.acquisition.image_io import (
+    image_for_api,
+)
+from docsrc.acquisition.image_io import ocr_text
+
 from docsrc.acquisition.native_io import (
     sha256_file,
     vault_rel,
@@ -2852,96 +2878,6 @@ def import_raw(
 
 
 
-class VisionJSONError(RuntimeError):
-    def __init__(
-        self,
-        message: str,
-        *,
-        raw_content: str = "",
-        finish_reason: str | None = None,
-        attempt_details: list[dict] | None = None,
-        counts_toward_content_limit: bool = True,
-    ):
-        super().__init__(message)
-        self.raw_content = raw_content
-        self.finish_reason = finish_reason
-        self.attempt_details = attempt_details or []
-        self.counts_toward_content_limit = counts_toward_content_limit
-
-
-class VisionRequestError(RuntimeError):
-    """Per-file vision transport/provider failure."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        status: int | None = None,
-        reason: str | None = None,
-        retry_after: int | None = None,
-        provider_attempts: int | None = None,
-        total_wait_seconds: float | None = None,
-        provider: str | None = None,
-        chain_failures: list[dict] | None = None,
-    ):
-        super().__init__(message)
-        self.status = status
-        self.reason = reason
-        self.retry_after = retry_after
-        self.provider_attempts = provider_attempts
-        self.total_wait_seconds = total_wait_seconds
-        self.provider = provider
-        self.chain_failures = chain_failures or []
-
-
-def provider_error_info(body: str) -> tuple[str | None, str | None, int | None]:
-    """Extract OpenAI/OpenRouter-style error metadata without depending on it."""
-    try:
-        obj = json.loads(body)
-    except Exception:
-        return None, None, None
-
-    err = obj.get("error") if isinstance(obj, dict) else None
-    if not isinstance(err, dict):
-        return None, None, None
-
-    message = err.get("message")
-    metadata = err.get("metadata")
-    reason = metadata.get("reason") if isinstance(metadata, dict) else None
-
-    retry_after = None
-    if isinstance(metadata, dict):
-        headers = metadata.get("headers")
-        if isinstance(headers, dict):
-            raw = headers.get("Retry-After") or headers.get("retry-after")
-            try:
-                retry_after = int(float(raw))
-            except (TypeError, ValueError):
-                pass
-
-    return message, reason, retry_after
-
-
-def retry_after_from_http_error(
-    error: urllib.error.HTTPError,
-    body: str,
-) -> int | None:
-    raw = None
-    try:
-        raw = error.headers.get("Retry-After")
-    except Exception:
-        pass
-
-    if raw is not None:
-        try:
-            return max(0, int(float(raw)))
-        except (TypeError, ValueError):
-            pass
-
-    _, _, body_retry = provider_error_info(body)
-    return body_retry
-
-
 def progress_log(label: str | None, message: str) -> None:
     log(f"{label} {message}" if label else message)
 
@@ -3067,133 +3003,6 @@ def print_failed_items(failures: list[dict], *, heading: str) -> None:
 
     print("")
     print("These items were NOT marked processed and will be retried next run.")
-
-
-def extract_message_text(response: dict) -> tuple[str, str | None]:
-    choice = (response.get("choices") or [{}])[0]
-    finish_reason = choice.get("finish_reason")
-    content = (choice.get("message") or {}).get("content", "")
-
-    if isinstance(content, list):
-        content = "".join(
-            x.get("text", "")
-            for x in content
-            if isinstance(x, dict)
-        )
-
-    return str(content or ""), finish_reason
-
-
-def isolate_json_object(content: str) -> str:
-    content = re.sub(
-        r"^```(?:json)?\s*|\s*```$",
-        "",
-        content.strip(),
-        flags=re.I,
-    )
-    a, b = content.find("{"), content.rfind("}")
-    if a >= 0 and b > a:
-        return content[a:b + 1]
-    return content
-
-
-def decode_model_json(content: str) -> tuple[dict, str | None]:
-    """
-    Decode one JSON object from model output.
-
-    Handles common LLM formatting failures:
-    - prose/code fences before or after the JSON;
-    - a valid JSON object followed by harmless prose;
-    - the exact same JSON object emitted twice.
-
-    Distinct multiple JSON objects remain an error because silently choosing one
-    could lose source material.
-    """
-    cleaned = re.sub(
-        r"^```(?:json)?\s*|\s*```$",
-        "",
-        content.strip(),
-        flags=re.I,
-    )
-
-    first_brace = cleaned.find("{")
-    if first_brace < 0:
-        raise json.JSONDecodeError("No JSON object found", cleaned, 0)
-
-    candidate = cleaned[first_brace:]
-
-    last_error = None
-    for strict in (True, False):
-        decoder = json.JSONDecoder(strict=strict)
-        try:
-            obj, end = decoder.raw_decode(candidate)
-        except json.JSONDecodeError as e:
-            last_error = e
-            continue
-
-        if not isinstance(obj, dict):
-            raise json.JSONDecodeError(
-                "Top-level JSON value is not an object",
-                candidate,
-                0,
-            )
-
-        remainder = candidate[end:].strip()
-        remainder = re.sub(
-            r"^```(?:json)?\s*|\s*```$",
-            "",
-            remainder,
-            flags=re.I,
-        ).strip()
-
-        if not remainder:
-            return obj, None
-
-        # Harmless prose after a complete object: accept the JSON but record it.
-        if "{" not in remainder and "[" not in remainder:
-            return obj, "ignored trailing non-JSON text"
-
-        # A surprisingly common model failure is emitting the exact same JSON
-        # object twice. Accept it only when the duplicate is identical.
-        next_brace = remainder.find("{")
-        if next_brace >= 0:
-            second_candidate = remainder[next_brace:]
-            try:
-                second, second_end = decoder.raw_decode(second_candidate)
-                second_rest = second_candidate[second_end:].strip()
-                second_rest = re.sub(
-                    r"^```(?:json)?\s*|\s*```$",
-                    "",
-                    second_rest,
-                    flags=re.I,
-                ).strip()
-
-                if isinstance(second, dict) and second == obj and not second_rest:
-                    return obj, "ignored duplicated JSON object"
-
-                # If a second distinct object exists, do not guess which one is
-                # authoritative.
-                if isinstance(second, dict):
-                    raise json.JSONDecodeError(
-                        "Multiple distinct JSON objects returned",
-                        candidate,
-                        end,
-                    )
-            except json.JSONDecodeError as e:
-                if "Multiple distinct JSON objects" in str(e):
-                    raise
-                # Fall through: unresolved trailing structured content.
-                pass
-
-        raise json.JSONDecodeError(
-            "Extra structured data after complete JSON object",
-            candidate,
-            end,
-        )
-
-    assert last_error is not None
-    raise last_error
-
 
 
 VISION_FAILOVER_REASONS = {
@@ -3686,267 +3495,8 @@ def request_text_json_chain(
 
 
 
-def request_vision_json(
-    *,
-    base_url: str,
-    key: str | None,
-    payload: dict,
-    attempts: int = 2,
-    validator=None,
-    progress_label: str | None = None,
-    retry_content: bool = True,
-    retry_quota: bool = True,
-) -> dict:
-    """
-    Call an OpenAI-compatible vision endpoint and require one usable JSON object.
-
-    Retries transient network/5xx failures once by default.
-
-    402/429 quota/rate-limit responses are retried only when `retry_quota`
-    is true, normally only when there is no later active provider.
-
-    Content/model retries (malformed JSON or semantic extraction failure) are
-    optional. Dedicated tweet parsing disables them because retrying the same
-    screenshot immediately with the same model rarely improves extraction.
-
-    Authentication/model-configuration failures remain global fatal errors.
-    """
-    last_error = None
-    last_content = ""
-    last_finish_reason = None
-    attempt_details = []
-    retry_instruction = None
-    requested_max_tokens = int(payload.get("max_tokens") or 4096)
-    total_wait_seconds = 0.0
-
-    for attempt in range(1, attempts + 1):
-        request_payload = json.loads(json.dumps(payload))
-        request_payload["max_tokens"] = requested_max_tokens
-
-        if attempt > 1 and retry_instruction:
-            content_items = request_payload["messages"][0]["content"]
-            for item in content_items:
-                if isinstance(item, dict) and item.get("type") == "text":
-                    item["text"] += "\n\nRETRY REQUIREMENT: " + retry_instruction
-                    break
-
-        req = urllib.request.Request(
-            base_url + "/chat/completions",
-            data=json.dumps(request_payload).encode(),
-            headers={
-                "Content-Type": "application/json",
-                **({"Authorization": f"Bearer {key}"} if key else {}),
-            },
-            method="POST",
-        )
-
-        try:
-            with urllib.request.urlopen(req, timeout=180) as r:
-                response = json.loads(r.read())
-
-        except urllib.error.HTTPError as e:
-            body = e.read().decode(errors="replace")
-            message, reason, body_retry = provider_error_info(body)
-            retry_after = retry_after_from_http_error(e, body)
-            if retry_after is None:
-                retry_after = body_retry
-
-            # These normally indicate bad global configuration/credentials.
-            if e.code in {401, 403, 404}:
-                die(
-                    f"vision API HTTP {e.code}: "
-                    f"{message or body[:1200]}"
-                )
-
-            last_error = (
-                f"vision API HTTP {e.code}: "
-                f"{message or body[:1200]}"
-            )
-            attempt_details.append({
-                "attempt": attempt,
-                "type": "http_error",
-                "status": e.code,
-                "provider_reason": reason,
-                "retry_after": retry_after,
-                "error": last_error,
-            })
-
-            retryable_budget = (
-                e.code == 402
-                and reason == "in_flight_budget_exhausted"
-            )
-            retryable_rate = e.code == 429
-            retryable_server = 500 <= e.code <= 599
-
-            if attempt < attempts and (
-                retryable_server
-                or (
-                    retry_quota
-                    and (retryable_budget or retryable_rate)
-                )
-            ):
-                if retryable_budget or retryable_rate:
-                    wait = (
-                        retry_after
-                        if retry_after is not None
-                        else min(30, 2 ** (attempt - 1))
-                    )
-                else:
-                    wait = min(5, 2 ** (attempt - 1))
-
-                if retryable_budget:
-                    progress_log(
-                        progress_label,
-                        f"WAIT OpenRouter in-flight budget exhausted; "
-                        f"sleeping {wait}s before retry "
-                        f"{attempt + 1}/{attempts}",
-                    )
-                elif retryable_rate:
-                    progress_log(
-                        progress_label,
-                        f"WAIT provider rate limit; sleeping {wait}s before "
-                        f"retry {attempt + 1}/{attempts}",
-                    )
-                else:
-                    progress_log(
-                        progress_label,
-                        f"RETRY provider HTTP {e.code}; sleeping {wait}s "
-                        f"before retry {attempt + 1}/{attempts}",
-                    )
-                total_wait_seconds += float(wait)
-                time.sleep(wait)
-                retry_instruction = None
-                continue
-
-            raise VisionRequestError(
-                message or last_error,
-                status=e.code,
-                reason=reason,
-                retry_after=retry_after,
-                provider_attempts=attempt,
-                total_wait_seconds=total_wait_seconds,
-                provider="openrouter",
-            )
-
-        except urllib.error.URLError as e:
-            last_error = f"vision API network error: {e}"
-            attempt_details.append({
-                "attempt": attempt,
-                "type": "network_error",
-                "error": last_error,
-            })
-            if attempt < attempts:
-                wait = min(10, 2 ** (attempt - 1))
-                progress_log(
-                    progress_label,
-                    f"RETRY network error; sleeping {wait}s before "
-                    f"retry {attempt + 1}/{attempts}",
-                )
-                total_wait_seconds += float(wait)
-                time.sleep(wait)
-                retry_instruction = None
-                continue
-            raise VisionRequestError(
-                last_error,
-                provider_attempts=attempt,
-                total_wait_seconds=total_wait_seconds,
-                provider="openrouter",
-            )
-
-        content, finish_reason = extract_message_text(response)
-        last_content = content
-        last_finish_reason = finish_reason
-
-        try:
-            parsed, parse_warning = decode_model_json(content)
-            if parse_warning:
-                progress_log(
-                    progress_label,
-                    f"JSON warning: {parse_warning}",
-                )
-        except Exception as e:
-            last_error = (
-                f"invalid JSON: {e}"
-                + (
-                    f" (finish_reason={finish_reason})"
-                    if finish_reason
-                    else ""
-                )
-            )
-            attempt_details.append({
-                "attempt": attempt,
-                "type": "invalid_json",
-                "finish_reason": finish_reason,
-                "parse_error": str(e),
-                "response_chars": len(content),
-                "raw_model_response": content,
-            })
-
-            if finish_reason == "length":
-                requested_max_tokens = max(requested_max_tokens, 8000)
-                retry_instruction = (
-                    "The previous response was truncated. Return the same "
-                    "schema, but be concise enough to complete the entire JSON "
-                    "object. Do not omit the focal tweet text."
-                )
-            else:
-                retry_instruction = (
-                    "Your previous response was not valid JSON. Return exactly "
-                    "one complete JSON object. Escape every quote, backslash, "
-                    "tab, carriage return, and newline that occurs inside a "
-                    "JSON string. Do not use Markdown fences."
-                )
-
-            if retry_content and attempt < attempts:
-                progress_log(
-                    progress_label,
-                    f"RETRY invalid JSON on attempt {attempt}/{attempts}",
-                )
-                time.sleep(min(2, attempt))
-                continue
-            break
-
-        if validator is not None:
-            try:
-                parsed = validator(parsed)
-            except Exception as e:
-                last_error = f"semantic extraction error: {e}"
-                attempt_details.append({
-                    "attempt": attempt,
-                    "type": "semantic_error",
-                    "finish_reason": finish_reason,
-                    "error": str(e),
-                    "response_chars": len(content),
-                    "raw_model_response": content,
-                })
-                retry_instruction = (
-                    "The previous response was valid JSON but did not satisfy "
-                    f"the extraction requirement: {e}. Inspect the screenshot "
-                    "again. It is being processed as a tweet screenshot, so "
-                    "identify the visually selected/in-focus tweet and return "
-                    "it in tweets[0]. In an A -> B reply chain with B selected "
-                    "at the bottom, tweets[0] MUST use B's author/handle/text; "
-                    "put A and other thread/reply context only in nested fields."
-                )
-                if retry_content and attempt < attempts:
-                    progress_log(
-                        progress_label,
-                        f"RETRY extraction incomplete on attempt "
-                        f"{attempt}/{attempts}: {e}",
-                    )
-                    time.sleep(min(2, attempt))
-                    continue
-                break
-
-        return parsed
-
-    raise VisionJSONError(
-        f"vision extraction failed: {last_error}",
-        raw_content=last_content,
-        finish_reason=last_finish_reason,
-        attempt_details=attempt_details,
-    )
-
+def request_vision_json(**kwargs):
+    return shared_request_vision_json(**kwargs, progress=progress_log)
 
 
 def save_vision_failure(
@@ -3989,138 +3539,6 @@ def save_vision_failure(
 # ---------------------------------------------------------------------------
 # Mixed textual-image classification
 # ---------------------------------------------------------------------------
-
-def mixed_vision_prompt() -> str:
-    prompt = """Classify and extract this reference screenshot/photo.
-
-    Return ONLY JSON with this shape:
-    {
-      "kind": "tweet|book_excerpt|quote|text|non_text",
-      "classification_evidence": "short explanation based only on visible evidence",
-      "tweet_result": null,
-      "clipping": null
-    }
-
-    CLASSIFICATION:
-    - `tweet`: only when there is clear visible Twitter/X evidence: tweet UI/layout,
-      @handles in tweet cards, reply/thread structure, an expanded tweet timestamp,
-      X/Twitter controls, or equivalent unmistakable platform evidence.
-    - Do NOT classify as tweet merely because the text contains an @handle.
-    - `book_excerpt`: photographed/scanned book page or clearly book-like excerpt.
-    - `quote`: standalone quotation/quote graphic or short attributed quotation.
-    - `text`: other primarily textual screenshot/photo.
-    - `non_text`: image is not primarily useful for its text.
-
-    When kind=`tweet`, tweet_result MUST be:
-    {
-      "tweets": [
-    {
-      "author": "display name or null",
-      "handle": "@handle or null",
-
-      "timestamp": "YYYY-MM-DD or YYYY-MM-DDTHH:MM only when an absolute date/year is explicitly visible; otherwise null",
-      "timestamp_raw": "exact visible date/time text or null",
-      "text": "focal tweet text preserving paragraph breaks",
-      "relation": "primary",
-      "context_note": "brief structural context or null",
-      "is_partial": false,
-      "media": [],
-      "quoted_tweet": null,
-      "conversation_context": []
-    }
-      ]
-    }
-
-    TWEET AUTHOR IDENTITY RULE:
-- `author` is the visible display name. Copy it literally from the focal tweet.
-- Preserve spelling, capitalization, punctuation, emoji, diacritics, unusual
-  spacing, and apparent typos in the display name.
-- Never normalize, spell-correct, expand, abbreviate, translate, or replace the
-  visible display name with a known/canonical real-world name.
-- `handle` is an identifier, not a name.
-- Set it only when a literal @handle is visibly readable in the screenshot.
-- Copy the handle character-for-character, including any apparent typo.
-- Never spell-correct, normalize, complete, or infer a handle from the display
-  name, context, prior knowledge, or a similar known account.
-- If the literal @handle is not readable, return null.
-
-Tweet rules:
-    - Return AT MOST ONE item in the top-level `tweets` array.
-    - That item is the focal archived tweet.
-    - In a conversation-detail screenshot, the tweet with the expanded absolute
-      timestamp/footer is the focal archived tweet.
-    - If that focal tweet is at the bottom, earlier visible posts above it belong
-      in its `conversation_context`, in screen order; do not emit them separately.
-    - Relative labels such as `15h` belong only in timestamp_raw; never convert them
-      into calendar dates.
-    - Embedded quote tweets stay nested under quoted_tweet, never top-level.
-    - Any other visible tweet cards are context, never separate canonical records.
-    - Never infer dates from screenshot/file metadata.
-    - Preserve visible context; it is important.
-
-    For conversation_context items use:
-    {
-      "author": "display name or null",
-      "handle": "@handle or null",
-
-      "timestamp": null,
-      "timestamp_raw": "visible relative/absolute time or null",
-      "text": "visible text",
-      "is_partial": false,
-      "media": [],
-      "quoted_tweet": null
-    }
-
-    For quoted_tweet use:
-    {
-      "author": "display name or null",
-      "handle": "@handle or null",
-
-      "timestamp": "absolute ISO date only if explicitly visible, otherwise null",
-      "timestamp_raw": "visible date/time text or null",
-      "text": "quoted tweet text",
-      "is_partial": false,
-      "media": []
-    }
-
-    Each media item:
-    {
-      "type": "image|chart|meme|video_thumbnail|other",
-      "description": "concise semantic description",
-      "visible_text": "important text inside media or null"
-    }
-
-    When kind is NOT tweet, clipping MUST be:
-    {
-      "text": "faithful transcription of the useful visible text",
-      "author": "visible/explicit author or speaker, otherwise null",
-      "work": "visible/explicit book, article, document, or source title, otherwise null",
-      "page": "visible page number, otherwise null",
-      "heading": "visible heading/title if useful, otherwise null",
-      "context": "brief note about what the image is (e.g. photographed book page), otherwise null",
-      "is_partial": false
-    }
-
-    Extraction rules:
-    - Never invent author, work, page number, title, date, or provenance.
-    - If a non-tweet author/speaker is written as an @handle, copy that handle
-      exactly as visible. Never spell-correct or normalize an @handle.
-    - Preserve paragraph breaks.
-    - Correct obvious OCR glyph confusion only when visually unambiguous.
-    - If text is cropped/truncated, set is_partial=true.
-    - For `non_text`, clipping may still contain any small amount of useful visible
-      text, but do not fabricate a transcription.
-    """
-
-    # JSON validity is mandatory. Retrying malformed output is cheaper and
-    # safer than aborting a whole batch.
-    prompt += (
-        "\n\nJSON FORMAT REQUIREMENT: Return one complete valid JSON object "
-        "only. Escape quotes, backslashes and newlines inside string values. "
-        "Do not use Markdown fences."
-    )
-    return prompt
-
 
 def _parse_mixed_text_image_openrouter(
     path: Path,
@@ -4182,25 +3600,6 @@ def _parse_mixed_text_image_openrouter(
         parsed["tweet_result"] = normalize_conversation_structure(tr)
     return parsed
 
-
-
-def _normalize_mixed_vision_result(parsed: dict) -> dict:
-    kind = parsed.get("kind")
-    if kind not in {"tweet", "book_excerpt", "quote", "text", "non_text"}:
-        raise VisionJSONError(
-            f"vision model returned invalid classification: {kind!r}",
-            raw_content=json.dumps(parsed, ensure_ascii=False),
-        )
-
-    if kind == "tweet":
-        tr = parsed.get("tweet_result") or {"tweets": []}
-        if not isinstance(tr.get("tweets"), list):
-            raise VisionJSONError(
-                "tweet classification has no tweet_result.tweets[]",
-                raw_content=json.dumps(parsed, ensure_ascii=False),
-            )
-        parsed["tweet_result"] = normalize_conversation_structure(tr)
-    return parsed
 
 
 def _parse_mixed_text_image_codex(
@@ -4566,318 +3965,6 @@ def clippings_command(argv, root, d, db, *, refresh_views=True):
 # Tweet screenshot parsing
 # ---------------------------------------------------------------------------
 
-def image_for_api(path: Path) -> tuple[bytes, str]:
-    if path.suffix.lower() in {".heic", ".tif", ".tiff"}:
-        require("sips", "macOS normally includes sips.")
-        with tempfile.TemporaryDirectory() as td:
-            out = Path(td) / "image.jpg"
-            run(
-                ["sips", "-s", "format", "jpeg", str(path), "--out", str(out)],
-                capture=True,
-            )
-            return out.read_bytes(), "image/jpeg"
-    return path.read_bytes(), mimetypes.guess_type(path.name)[0] or "image/jpeg"
-
-
-def compact_context_tweet(t: dict) -> dict:
-    return {
-        "author": t.get("author"),
-        "handle": t.get("handle"),
-        "timestamp": norm_ts(t.get("timestamp")),
-        "timestamp_raw": t.get("timestamp_raw"),
-        "text": (t.get("text") or "").strip(),
-        "is_partial": bool(t.get("is_partial")),
-        "media": t.get("media") or [],
-        "quoted_tweet": t.get("quoted_tweet") or None,
-    }
-
-
-def compact_context_tweet(t: dict) -> dict:
-    return {
-        "author": t.get("author"),
-        "handle": t.get("handle"),
-        "timestamp": validated_screenshot_timestamp(
-            t.get("timestamp"),
-            t.get("timestamp_raw"),
-        ),
-        "timestamp_raw": t.get("timestamp_raw"),
-        "text": (t.get("text") or "").strip(),
-        "is_partial": bool(t.get("is_partial")),
-        "media": t.get("media") or [],
-        "quoted_tweet": t.get("quoted_tweet") or None,
-    }
-
-
-def _tweet_has_absolute_visible_date(t: dict) -> bool:
-    return bool(
-        validated_screenshot_timestamp(
-            t.get("timestamp"),
-            t.get("timestamp_raw"),
-        )
-    )
-
-
-def normalize_conversation_structure(parsed: dict) -> dict:
-    """
-    Guarantee one canonical tweet per screenshot.
-
-    The canonical tweet is the visually selected/in-focus tweet. Parent/root
-    posts, replies above it, and other visible standalone posts are stored only
-    as conversation context. Embedded quote tweets remain nested.
-    """
-    tweets = [t for t in (parsed.get("tweets") or []) if isinstance(t, dict)]
-    if not tweets:
-        parsed["tweets"] = []
-        return parsed
-
-    # Defensive quote folding for models that still emit an embedded QT as a
-    # standalone top-level item.
-    no_quotes = []
-    for t in tweets:
-        relation = (t.get("relation") or "").lower()
-        if relation == "quoted":
-            if no_quotes and not no_quotes[-1].get("quoted_tweet"):
-                no_quotes[-1]["quoted_tweet"] = compact_context_tweet(t)
-            elif no_quotes:
-                no_quotes[-1].setdefault("conversation_context", []).append(
-                    compact_context_tweet(t)
-                )
-            continue
-        no_quotes.append(t)
-    tweets = no_quotes
-
-    if not tweets:
-        parsed["tweets"] = []
-        return parsed
-
-    # Gather nested standalone context as candidate posts too. This lets us
-    # recover when the model mistakenly makes parent A canonical and places the
-    # selected bottom reply B in conversation_context.
-    candidates = []
-    for top_i, t in enumerate(tweets):
-        candidates.append({
-            "tweet": t,
-            "top_index": top_i,
-            "nested": False,
-            "context_index": None,
-        })
-        for ctx_i, c in enumerate(t.get("conversation_context") or []):
-            if not isinstance(c, dict):
-                continue
-            candidates.append({
-                "tweet": c,
-                "top_index": top_i,
-                "nested": True,
-                "context_index": ctx_i,
-            })
-
-    # Strongest objective signal: the selected/detail tweet has the expanded
-    # absolute timestamp/footer. If a nested context item has that signal, it
-    # must be promoted over a parent/root tweet that lacks it.
-    absolute_candidates = [
-        c for c in candidates
-        if _tweet_has_absolute_visible_date(c["tweet"])
-    ]
-
-    chosen = None
-    if absolute_candidates:
-        # Prefer the visually/later candidate. Top-level screen order is
-        # preserved by the model; within one top-level record, a nested item
-        # with the expanded timestamp is treated as the selected reply.
-        chosen = absolute_candidates[-1]
-
-    if chosen is None:
-        # Without absolute timestamp evidence, preserve an explicitly selected
-        # top-level primary if unique. Otherwise use the last visible top-level
-        # tweet, matching the screenshot convention where the selected reply is
-        # at the bottom.
-        primaries = [
-            (i, t) for i, t in enumerate(tweets)
-            if (t.get("relation") or "").lower() == "primary"
-        ]
-        if len(primaries) == 1:
-            focal_i, focal = primaries[0]
-        else:
-            focal_i = len(tweets) - 1
-            focal = tweets[focal_i]
-        chosen = {
-            "tweet": focal,
-            "top_index": focal_i,
-            "nested": False,
-            "context_index": None,
-        }
-
-    focal = dict(chosen["tweet"])
-
-    # Validate focal absolute date before DB insertion.
-    focal["timestamp"] = validated_screenshot_timestamp(
-        focal.get("timestamp"),
-        focal.get("timestamp_raw"),
-    )
-
-    # Build context from every other visible standalone post. Quote tweets are
-    # not candidates and therefore remain nested under their owner.
-    context_candidates = []
-    for c in candidates:
-        if c is chosen:
-            continue
-        t = c["tweet"]
-
-        # If chosen was a nested context object, skip that same object by
-        # identity/content rather than relying only on wrapper identity.
-        if (
-            chosen["nested"]
-            and c["nested"]
-            and c["top_index"] == chosen["top_index"]
-            and c["context_index"] == chosen["context_index"]
-        ):
-            continue
-
-        # Avoid re-adding nested context from the chosen top-level record after
-        # promoting one of those nested items.
-        context_candidates.append(compact_context_tweet(t))
-
-    # If the selected focal was itself top-level, its already-nested context is
-    # present in candidates above. Remove nested data from the canonical object
-    # before installing the normalized list.
-    focal.pop("conversation_context", None)
-
-    def ctx_key(c: dict):
-        return (
-            norm_handle(c.get("handle")),
-            norm_text(c.get("text")),
-            c.get("timestamp_raw") or "",
-        )
-
-    focal_key = ctx_key(compact_context_tweet(focal))
-    seen = {focal_key}
-    combined_context = []
-    for c in context_candidates:
-        key = ctx_key(c)
-        if key in seen:
-            continue
-        seen.add(key)
-        combined_context.append(c)
-
-    focal["conversation_context"] = combined_context
-    focal["relation"] = "primary"
-
-    # Final persistence invariant.
-    parsed["tweets"] = [focal]
-    return parsed
-
-
-def tweet_vision_prompt(author_hint: str | None) -> str:
-    hint = ""
-    if author_hint:
-        hint = (
-            f"\nThe source directory is named {author_hint!r}. "
-            "Treat this only as a weak hint about the account being archived."
-        )
-
-    prompt = f"""Extract the archived Twitter/X tweet and its visible conversation context from this screenshot.{hint}
-
-    Return ONLY JSON:
-    {{
-      "tweets": [
-    {{
-      "author": "display name or null",
-      "handle": "@handle or null",
-
-      "timestamp": "YYYY-MM-DD or YYYY-MM-DDTHH:MM only when an absolute date/year is explicitly visible; otherwise null",
-      "timestamp_raw": "exact visible date/time text or null",
-      "text": "focal tweet text preserving paragraph breaks",
-      "relation": "primary",
-      "context_note": "brief structural context or null",
-      "is_partial": false,
-      "media": [],
-      "quoted_tweet": null,
-      "conversation_context": [
-        {{
-          "author": "display name or null",
-          "handle": "@handle or null",
-
-          "timestamp": "absolute ISO date/time only if explicitly visible; otherwise null",
-          "timestamp_raw": "exact visible time label such as 15h, or null",
-          "text": "earlier visible post text",
-          "is_partial": false,
-          "media": [],
-          "quoted_tweet": null
-        }}
-      ]
-    }}
-      ]
-    }}
-
-    For any embedded quote tweet, quoted_tweet contains:
-    {{
-      "author": "display name or null",
-      "handle": "@handle or null",
-
-      "timestamp": "absolute ISO date/time only if explicitly visible; otherwise null",
-      "timestamp_raw": "exact visible date/time text or null",
-      "text": "quoted tweet text",
-      "is_partial": false,
-      "media": []
-    }}
-
-    Each media item:
-    {{
-      "type": "image|chart|meme|video_thumbnail|other",
-      "description": "concise semantic description",
-      "visible_text": "important text inside media or null"
-    }}
-
-    TWEET AUTHOR IDENTITY RULE:
-- `author` is the visible display name. Copy it literally from the focal tweet.
-- Preserve spelling, capitalization, punctuation, emoji, diacritics, unusual
-  spacing, and apparent typos in the display name.
-- Never normalize, spell-correct, expand, abbreviate, translate, or replace the
-  visible display name with a known/canonical real-world name.
-- `handle` is an identifier, not a name.
-- Set it only when a literal @handle is visibly readable in the screenshot.
-- Copy the handle character-for-character, including any apparent typo.
-- Never spell-correct, normalize, complete, or infer a handle from the display
-  name, context, prior knowledge, or a similar known account.
-- If the literal @handle is not readable, return null.
-
-FOCAL-TWEET RULE:
-    - Return AT MOST ONE item in the top-level `tweets` array.
-    - That one item is the visually selected/in-focus tweet being archived.
-    - In a Twitter/X conversation-detail screenshot, the tweet with the expanded absolute timestamp/footer (for example `10:52 PM · Aug 15, 2026 · 278 Views`) is the focal tweet.
-    - In an A -> B reply chain where B is the bottom selected/detail tweet, B is ALWAYS the focal tweet. The canonical `author` and `handle` MUST be B's, not A's.
-    - The fact that A appears above B, starts the thread, or provides the parent text does NOT make A canonical.
-    - When the selected/expanded tweet is at the bottom of the screenshot, ALL earlier visible posts above it are conversation/thread/reply context for that focal tweet.
-    - Put those earlier posts, in screen order, in `conversation_context`.
-    - Do NOT emit contextual/thread/reply posts as separate top-level items in `tweets`.
-    - An embedded quoted tweet belongs only in the focal tweet's `quoted_tweet` field.
-    - Do NOT emit an embedded quoted tweet as a separate top-level item in `tweets`.
-    - This applies even when context alternates between multiple authors.
-    - Context is important and must not be discarded.
-
-    DATE RULES:
-    - Use the absolute timestamp visible on the focal tweet.
-    - Never infer dates from screenshot metadata, file creation time, saved_at, or relative labels.
-    - Relative labels such as `15h`, `2d`, or `Yesterday` go only in `timestamp_raw`; `timestamp` must be null.
-    - Do not convert relative context timestamps into calendar dates.
-
-    OTHER RULES:
-    - An embedded quoted tweet is never a separate top-level tweet; keep it under `quoted_tweet`.
-    - Preserve visible text faithfully.
-    - Ignore engagement counts and UI chrome.
-    - Describe meaningful attached media.
-    - If no clear focal tweet exists, return visible posts conservatively rather than inventing structure.
-    - Return {{"tweets":[]}} if there is no tweet.
-    """
-
-    prompt += (
-        "\n\nJSON FORMAT REQUIREMENT: Return one complete valid JSON object "
-        "only. Escape quotes, backslashes and newlines inside string values. "
-        "Do not use Markdown fences."
-    )
-    return prompt
-
-
 def _parse_tweet_image_openrouter(
     path: Path,
     model: str,
@@ -5040,26 +4127,7 @@ def add_tweet(
     if not text and not media and not quoted and not conversation:
         return None
 
-    display_author, author_key = canonical_tweet_identity(
-        t.get("author"),
-        t.get("handle"),
-    )
-    t["author"] = display_author
-    t["author_key"] = author_key
-    # `handle` remains an internal/model compatibility mirror only.
-    t["handle"] = f"@{author_key}" if author_key else None
-
-    original_timestamp = t.get("timestamp")
-    t["timestamp"] = validated_screenshot_timestamp(
-        original_timestamp,
-        t.get("timestamp_raw"),
-    )
-    if original_timestamp and not t["timestamp"]:
-        log(
-            "date warning: discarded model-derived absolute timestamp "
-            f"{original_timestamp!r} because the visible timestamp text "
-            f"{t.get('timestamp_raw')!r} does not contain matching year evidence"
-        )
+    normalize_screenshot_post(t, warn=log)
     # Also handle multi-tweet screenshots and clipping-routed screenshots.
     # One raw image can support more than one canonical tweet. The legacy
     # single-match table is retained; this table handles N-to-N associations.
@@ -5152,13 +4220,6 @@ def add_tweet(
         (fp, shot_hash, source_path),
     )
     return fp
-
-
-def quote_lines(text: str, prefix: str = "> ") -> list[str]:
-    out = []
-    for line in (text or "").splitlines():
-        out.append(prefix + line if line else prefix.rstrip())
-    return out or [prefix.rstrip()]
 
 
 def screenshot_note_by_fp(posts_dir: Path, fp: str) -> Path | None:
@@ -5264,81 +4325,18 @@ def render_screenshot_notes(
         fields = merge_preserved_note_fields(out, fields)
 
         lines = [frontmatter(fields), ""]
-        lines += quote_lines(r["text"])
+        def stored_json(key, default):
+            try:
+                return json.loads(r[key] or json.dumps(default))
+            except Exception:
+                return default
 
-        try:
-            quoted = json.loads(r["quoted_tweet_json"] or "null")
-        except Exception:
-            quoted = None
-
-        if quoted:
-            qhandle = norm_handle(quoted.get("handle"))
-            label = qhandle or quoted.get("author") or "quoted tweet"
-            lines += [">", f"> > [!quote] Quoting {label}"]
-            lines += quote_lines(quoted.get("text") or "", "> > ")
-
-            for m in quoted.get("media") or []:
-                if not isinstance(m, dict):
-                    continue
-                desc = (m.get("description") or "").strip()
-                vis = (m.get("visible_text") or "").strip()
-                if desc or vis:
-                    val = desc + (f" — {vis}" if vis else "")
-                    lines += ["> >", f"> > **Media:** {val}"]
-
-        try:
-            media = json.loads(r["media_json"] or "[]")
-        except Exception:
-            media = []
-
-        if media:
-            lines += ["", "> [!info]- Attached media"]
-            for m in media:
-                if not isinstance(m, dict):
-                    continue
-                desc = (m.get("description") or "").strip()
-                vis = (m.get("visible_text") or "").strip()
-                val = desc + (f" — visible text: {vis}" if vis else "")
-                lines.append(f"> - {val or m.get('type') or 'media'}")
-
-        try:
-            conversation = json.loads(r["conversation_json"] or "[]")
-        except Exception:
-            conversation = []
-
-        if conversation:
-            lines += ["", "> [!abstract]- Conversation context"]
-            for i, c in enumerate(conversation):
-                if not isinstance(c, dict):
-                    continue
-                chandle = norm_handle(c.get("handle"))
-                cauthor = c.get("author")
-                when = c.get("timestamp_raw") or c.get("timestamp")
-
-                if cauthor and chandle:
-                    who = f"**{cauthor} ({chandle})**"
-                elif chandle:
-                    who = f"**{chandle}**"
-                elif cauthor:
-                    who = f"**{cauthor}**"
-                else:
-                    who = "**Unknown author**"
-
-                if when:
-                    who += f" — {when}"
-
-                if i:
-                    lines.append(">")
-                lines.append(f"> {who}")
-                for text_line in (c.get("text") or "").splitlines():
-                    lines.append(f"> {text_line}" if text_line else ">")
-
-                cq = c.get("quoted_tweet") or None
-                if cq:
-                    qh = norm_handle(cq.get("handle"))
-                    qlabel = qh or cq.get("author") or "quoted tweet"
-                    lines += [">", f"> > [!quote] Quoting {qlabel}"]
-                    lines += quote_lines(cq.get("text") or "", "> > ")
+        lines += render_screenshot_body({
+            "text": r["text"],
+            "quoted_tweet": stored_json("quoted_tweet_json", None),
+            "media": stored_json("media_json", []),
+            "conversation_context": stored_json("conversation_json", []),
+        })
 
         if source_rows:
             lines += ["", "> [!info]+ Source screenshot"]
@@ -10354,7 +9352,6 @@ def generic_ocr(
     *,
     source_relpath: Path | None = None,
 ) -> bool:
-    require("mac-ocr", "Install with `npm install -g mac-ocr`.")
     digest = sha256_file(src)
     # A mixed-clipping classification may already have routed this exact image
     # here as generic_image. Do not OCR it a second time.
@@ -10369,10 +9366,7 @@ def generic_ocr(
     out = ledger_output(db, "generic_image", digest, root, default_out)
 
     try:
-        text = (
-            run(["mac-ocr", str(raw)], capture=True).stdout.strip()
-            or "_No text recognized._"
-        )
+        text = ocr_text(raw) or "_No text recognized._"
         write_simple_note(
             out,
             [
