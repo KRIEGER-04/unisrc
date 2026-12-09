@@ -56,8 +56,10 @@ class ServiceTest(unittest.TestCase):
         self.process=None
         self.addCleanup(self.stop)
 
-    def start(self,lan=None):
+    def start(self,lan=None,authentication="required"):
         extra=["--lan",lan] if lan is not None else []
+        if authentication is not None:
+            extra.extend(["--auth",authentication])
         self.process=subprocess.Popen([sys.executable,"-m","docsrc","--installation",str(self.state),"serve","--port","0",*extra],
                                       stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         deadline=time.monotonic()+15
@@ -129,6 +131,41 @@ class ServiceTest(unittest.TestCase):
         code,headers,body=self.http("POST",path,value,self.bearer(cred))
         self.assertEqual(code,202,body)
         return json.loads(body)
+
+    def test_default_localhost_trusted_access_and_browser_fences(self):
+        self.start(authentication=None)
+        code,_,raw=self.http("GET","/api/v2/access")
+        self.assertEqual((code,json.loads(raw)),(200,{"authentication":"trusted"}))
+        self.assertEqual(self.http("GET","/api/v2/capabilities")[0],401)
+        native={"X-Docsrc-Client":"1"}
+        code,_,raw=self.http("GET","/api/v2/capabilities",headers=native)
+        self.assertEqual(code,200)
+        caps=json.loads(raw)
+        self.assertTrue(caps["capture_only"])
+        self.assertEqual(caps["principal_id"],"trusted-capture")
+        self.assertEqual(caps["installation_id"],self.installation.id)
+        pinned=native|{"X-Docsrc-Installation":self.installation.id,"X-Docsrc-Principal":"trusted-capture"}
+        value=envelope("Credential-free fixture")
+        self.assertEqual(self.http("POST","/api/v2/captures",value,native|{"Origin":"https://evil.example"})[0],403)
+        self.assertEqual(self.http("POST","/api/v2/captures",value,pinned|{"X-Docsrc-Installation":"wrong"})[0],409)
+        code,_,raw=self.http("POST","/api/v2/captures",value,pinned)
+        self.assertEqual(code,202,raw)
+        self.assertEqual(self.http("GET","/api/v2/captures/"+value["capture_id"],headers=pinned)[0],200)
+        self.assertEqual(self.http("GET","/api/v2/library",headers=pinned)[0],403)
+        self.assertEqual(self.http("POST","/api/v2/session",{},{"Origin":"https://evil.example"})[0],403)
+        self.assertEqual(self.http("POST","/api/v2/session",{})[0],403)
+        code,headers,raw=self.http("POST","/api/v2/session",{},{"Origin":self.origin})
+        self.assertEqual(code,200,raw)
+        self.cookie=headers["Set-Cookie"].split(";",1)[0]
+        self.csrf=json.loads(raw)["csrf"]
+        self.assertEqual(len(self.owner_call("GET","/api/v2/library")["items"]),1)
+        self.assertEqual(self.http("POST","/api/v2/collections",{"id":"bad"},{"Cookie":self.cookie,"Origin":self.origin})[0],403)
+        self.assertEqual(self.owner_call("POST","/api/v2/collections",{"id":"biology"})["id"],"biology")
+        body=envelope("Biology fixture",requested_destination="biology")
+        self.assertEqual(self.http("POST","/api/v2/collections/biology/captures",body,pinned)[0],202)
+        self.assertEqual(self.http("GET","/api/v2/collections/biology/captures/"+body["capture_id"],headers=pinned)[0],200)
+        self.assertEqual(self.http("GET","/api/v2/collections/reference/captures/"+body["capture_id"],headers=pinned)[0],404)
+        self.assertEqual(self.http("GET","/api/v2/capabilities",headers=native|{"Host":"evil.example"})[0],400)
 
     def test_real_service_cli_parity_and_writer_fence(self):
         before=self.root/"before.txt"
