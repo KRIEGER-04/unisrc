@@ -15,12 +15,15 @@ Implement Docsrc as one Python application, starting with an empty installation.
 
 Acquisition functions and their fixture tests, dashboard assets, Firefox client and contract fixtures are implementation inputs. The shared command handlers and final HTTP contract must be wired to the SQLite core before the dashboard or browser client is an integrated service. The browser client's own tests use a fixture server.
 
-### Implemented first U1/U2 slice
+### Implemented U1/U2 slices
 
 - Installable `docsrc` CLI: init, single local UTF-8 Markdown/text save, explicit bookmark, list/show, status.
 - Scoped typed intake and receipt; one private SQLite WAL registry with foreign keys, writer lock, library binding, source/version/artifact records, observations and durable save intents.
 - Exact original/managed Markdown verification, request replay/conflict, duplicate saves, interrupted publication recovery and refusal to overwrite changed or symlinked content.
-- Disposable real-SQLite and CLI tests. Neither U1 nor U2 is closed: remaining acquisition profiles, batches, changed revisions, aliases, shared assets, section ownership, metadata reconciliation, search/export, and recovery/maintenance completeness are outstanding. The legacy tools remain regression inputs; they are not invoked by the new core.
+- Verified source revision replacement at a stable current note path, independent exact history beside the current note (preserving relative asset references), replay of historical versions without rolling back current state, and durable recovery across displacement/publication/registration. The writer lock governs Docsrc processes; external editors are not coordinated writers. Changed bytes are refused or preserved for reconciliation.
+- Explicit owner-attested identity aliases with collision/scope checks and per-observation original identity; no automated fuzzy merges. Collection-scoped content-addressed assets with ownership by version manifest references. Deletion and cleanup of unreferenced assets remain U3 work.
+- Disposable real-SQLite and CLI tests. Neither U1 nor U2 is closed: remaining acquisition profiles, batches, automatic screenshot/URL identity reconciliation, section ownership, metadata reconciliation, search/export, and recovery/maintenance completeness are outstanding. The legacy tools remain regression inputs; they are not invoked by the new core.
+- Schema 2 is a fresh-install development schema, not a migration of schema 1. Existing schema 1 installations fail closed; no automatic conversion or destructive upgrade.
 
 ## Acceptance
 

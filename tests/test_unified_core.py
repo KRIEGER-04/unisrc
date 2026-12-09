@@ -83,8 +83,7 @@ class UnifiedCoreTest(unittest.TestCase):
                 library.save(Actor("readonly", frozenset({"reference"})), request("forbidden"))
             with self.assertRaises(Conflict):
                 library.save(LOCAL_OWNER, request("first", packet(b"different")))
-            with self.assertRaises(Conflict):
-                library.save(LOCAL_OWNER, request("third", packet(b"different")))
+            self.assertEqual(library.save(LOCAL_OWNER, request("third", packet(b"different"))).status, "saved")
         with open_installation(self.state) as (i, db):
             self.assertEqual(Library(i, db).list(LOCAL_OWNER)[0]["source_id"], saved.source_id)
 
@@ -155,6 +154,162 @@ class UnifiedCoreTest(unittest.TestCase):
             with self.assertRaises(IntegrityError):
                 library.read_markdown(LOCAL_OWNER, receipt.source_id)
             self.assertEqual(outside.read_bytes(), b"external file")
+
+    def test_version_replacement_and_exact_history(self) -> None:
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            first = library.save(LOCAL_OWNER, request("first"))
+            first_bytes = library.read_markdown(LOCAL_OWNER, first.source_id)
+            second = library.save(LOCAL_OWNER, request("second", packet(b"# Revised\n")))
+            self.assertEqual(first.source_id, second.source_id)
+            self.assertNotEqual(first.version_id, second.version_id)
+            self.assertEqual(first.markdown_path, second.markdown_path)
+            self.assertTrue(library.read_markdown(LOCAL_OWNER, first.source_id).endswith(b"# Revised\n"))
+            self.assertEqual(library.read_markdown(LOCAL_OWNER, first.source_id, version_id=first.version_id), first_bytes)
+            replay = library.save(LOCAL_OWNER, request("first"))
+            self.assertEqual(replay.version_id, first.version_id)
+            self.assertEqual(replay.markdown_sha256, first.markdown_sha256)
+            self.assertNotEqual(replay.markdown_path, first.markdown_path)
+            self.assertEqual(library.save(LOCAL_OWNER, request("old-again")).status, "duplicate")
+            self.assertEqual(library.list(LOCAL_OWNER)[0]["version_id"], second.version_id)
+            versions = library.versions(LOCAL_OWNER, first.source_id)
+            self.assertEqual([v["is_current"] for v in versions], [True, False])
+            rows = db.execute("SELECT path FROM artifacts WHERE role='original'").fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["path"], rows[1]["path"])
+            self.assertEqual(db.execute("SELECT count(*) FROM replacement_cleanup").fetchone()[0], 0)
+            self.assertFalse(list(self.notes.rglob(".replace-*.md")))
+            self.assertEqual(list(i.work.iterdir()), [])
+            self.assertEqual((self.notes / replay.markdown_path).stat().st_nlink, 1)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_recovery_after_displacement_and_before_publication(self) -> None:
+        from docsrc.core import library as implementation
+        real_write = implementation.write_new
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            first = library.save(LOCAL_OWNER, request("first"))
+            first_bytes = library.read_markdown(LOCAL_OWNER, first.source_id)
+
+            def interrupted(path: Path, data: bytes) -> None:
+                if path.name == "document.md":
+                    raise OSError("simulated interruption")
+                real_write(path, data)
+
+            with patch.object(implementation, "write_new", side_effect=interrupted):
+                with self.assertRaises(OSError):
+                    library.save(LOCAL_OWNER, request("second", packet(b"revised")))
+            self.assertFalse((self.notes / first.markdown_path).exists())
+            self.assertEqual(db.execute("SELECT count(*) FROM save_intents").fetchone()[0], 1)
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            library.recover()
+            second = library.save(LOCAL_OWNER, request("second", packet(b"revised")))
+            self.assertEqual(library.read_markdown(LOCAL_OWNER, first.source_id, version_id=first.version_id), first_bytes)
+            self.assertTrue(library.read_markdown(LOCAL_OWNER, second.source_id).endswith(b"revised"))
+            self.assertFalse(list(self.notes.rglob(".replace-*.md")))
+            self.assertEqual(db.execute("SELECT count(*) FROM save_intents").fetchone()[0], 0)
+
+    def test_recovery_after_registration_preserves_edited_displacement(self) -> None:
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            first = library.save(LOCAL_OWNER, request("first"))
+            with patch.object(library, "_cleanup", side_effect=OSError("simulated process interruption")):
+                with self.assertRaises(OSError):
+                    library.save(LOCAL_OWNER, request("second", packet(b"revised")))
+            row = db.execute("SELECT * FROM replacement_cleanup").fetchone()
+            self.assertIsNotNone(row)
+            displaced = self.notes / row["path"]
+            original = displaced.read_bytes()
+            displaced.write_bytes(b"late external edit")
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            with self.assertRaises(IntegrityError):
+                library.recover()
+            self.assertEqual(displaced.read_bytes(), b"late external edit")
+            self.assertEqual(len(library.versions(LOCAL_OWNER, first.source_id)), 2)
+            # Simulate explicit operator reconciliation of the displaced edit.
+            preserved = self.root / "preserved-edit.md"
+            preserved.write_bytes(displaced.read_bytes())
+            displaced.write_bytes(original)
+            library.recover()
+            self.assertFalse(displaced.exists())
+            self.assertEqual(preserved.read_bytes(), b"late external edit")
+            self.assertEqual(db.execute("SELECT count(*) FROM replacement_cleanup").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM requests WHERE operation_id IS NOT NULL").fetchone()[0], 0)
+            self.assertEqual(library.save(LOCAL_OWNER, request("second", packet(b"revised"))).status, "saved")
+
+    def test_edited_current_blocks_replacement(self) -> None:
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            first = library.save(LOCAL_OWNER, request("first"))
+            path = self.notes / first.markdown_path
+            path.write_bytes(b"user edit")
+            with self.assertRaises(IntegrityError):
+                library.save(LOCAL_OWNER, request("second", packet(b"revised")))
+            self.assertEqual(path.read_bytes(), b"user edit")
+            self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM save_intents").fetchone()[0], 0)
+
+    def test_alias_scope_dedup_and_cross_source_asset_sharing(self) -> None:
+        from dataclasses import replace
+        alias = SourceIdentity("fixture", "alternate")
+        other = SourceIdentity("fixture", "other")
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            first = library.save(LOCAL_OWNER, request("first"))
+            with self.assertRaises(CoreError):
+                library.add_alias(Actor("capture", frozenset({"reference"}), True), first.source_id, alias, "evidence")
+            library.add_alias(LOCAL_OWNER, first.source_id, alias, "fixture establishes equivalence")
+            equivalent = library.save(LOCAL_OWNER, request("alias", replace(packet(), identity=alias)))
+            self.assertEqual(equivalent.source_id, first.source_id)
+            self.assertEqual(equivalent.version_id, first.version_id)
+            self.assertEqual(equivalent.status, "duplicate")
+            with self.assertRaises(Conflict):
+                library.save(LOCAL_OWNER, request("first", replace(packet(), identity=alias)))
+            self.assertEqual(db.execute("SELECT observed_external_id FROM observations WHERE request_id='alias'").fetchone()[0], "alternate")
+            self.assertEqual(db.execute("SELECT count(*) FROM aliases").fetchone()[0], 1)
+            second = library.save(LOCAL_OWNER, request("other", replace(packet(), identity=other)))
+            self.assertNotEqual(second.source_id, first.source_id)
+            self.assertEqual(db.execute("SELECT count(DISTINCT path) FROM artifacts WHERE role='original'").fetchone()[0], 1)
+            self.assertEqual(library.read_artifact(LOCAL_OWNER, second.source_id, second.version_id, "original", "test.txt"), b"original")
+            with self.assertRaises(CoreError):
+                library.read_artifact(LOCAL_OWNER, second.source_id, first.version_id, "original", "test.txt")
+            with self.assertRaises(Conflict):
+                library.add_alias(LOCAL_OWNER, second.source_id, alias, "conflicting claim")
+            with self.assertRaises(Conflict):
+                library.add_alias(LOCAL_OWNER, first.source_id, other, "conflicting claim")
+            with self.assertRaises(CoreError):
+                library.versions(Actor("other", frozenset()), first.source_id)
+            # Content deduplication cannot silently cross authorization scopes.
+            with db:
+                db.execute("INSERT INTO collections VALUES ('isolated')")
+            isolated = Actor("isolated", frozenset({"isolated"}), True)
+            library.save(isolated, IntakeRequest("first", "isolated", AdmissionPolicy.AUTO_SAVE, packet()))
+            self.assertEqual(db.execute("SELECT count(DISTINCT path) FROM artifacts WHERE role='original'").fetchone()[0], 2)
+
+    def test_corrupt_shared_asset_is_not_reused(self) -> None:
+        from dataclasses import replace
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            first = library.save(LOCAL_OWNER, request("first"))
+            path = self.notes / db.execute("SELECT path FROM artifacts WHERE role='original'").fetchone()[0]
+            path.write_bytes(b"edited asset")
+            with self.assertRaises(IntegrityError):
+                library.save(LOCAL_OWNER, request("other", replace(packet(), identity=SourceIdentity("fixture", "other"))))
+            self.assertEqual(path.read_bytes(), b"edited asset")
+            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 1)
+
+    def test_untracked_asset_is_not_adopted_even_if_bytes_match(self) -> None:
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            target = self.notes / ".docsrc" / "assets" / "reference" / sha256(b"original")
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"original")
+            with self.assertRaises(Conflict):
+                library.save(LOCAL_OWNER, request("first"))
+            self.assertEqual(target.read_bytes(), b"original")
+            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 0)
 
     def test_cli_round_trip(self) -> None:
         def cli(*args: str) -> subprocess.CompletedProcess:
