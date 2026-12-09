@@ -1,0 +1,511 @@
+"""Offline, owner-operated, same-schema collection transfer.
+
+A bundle is not a running installation. It contains only an explicit
+relational closure and manifest-owned files. The source is durably frozen
+before export, and an imported installation is fenced until the owner
+commits the handoff on the source. No host credentials travel with data.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager, closing
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import secrets
+import shutil
+import sqlite3
+import stat
+import tempfile
+from typing import Iterator
+from uuid import uuid4
+
+from .catalog import Catalog
+from .collections import local_collection_actor, validate_collection_id
+from .commands import Conflict, CoreError, IntegrityError
+from .deletion import _blockers, _stage_entries
+from .filesystem import checked_dir, fsync_dir, managed_path, read_regular, verify, write_new
+from .installation import Installation, connect, ensure_separate, marker_bytes, normalized_root, prevent_nested_libraries
+from .library import Library
+from .models import fingerprint
+from .schema import SCHEMA, SCHEMA_VERSION
+
+FORMAT = "DocsrcCollectionTransfer/v1"
+MAX_MANIFEST = 64 * 1024**2
+HEX_ID = re.compile(r"[0-9a-f]{32}")
+DIGEST = re.compile(r"[0-9a-f]{64}")
+
+# Explicit ownership rules, including children whose scope is indirect.
+# Every new authoritative table must be classified before export can run.
+DIRECT = (
+    "collection_lineage", "sources", "aliases", "path_tag_vocabulary",
+    "export_checkpoints", "requests", "acquisition_requests",
+    "acquisition_groups", "observations", "observation_artifacts",
+    "staging_limits", "stage_payloads", "stage_candidates", "stage_requests",
+    "review_requests", "lifecycle_events", "suppressed_identities",
+    "suppressed_acquisitions", "revoked_requests", "deletion_operations",
+    "capture_requests", "connector_instances",
+)
+SCOPE = {
+    "collections": "id=?",
+    **{name: "collection=?" for name in DIRECT},
+    "versions": "source_id IN (SELECT id FROM sources WHERE collection=?)",
+    "artifacts": """version_id IN (SELECT v.id FROM versions v
+        JOIN sources s ON s.id=v.source_id WHERE s.collection=?)""",
+    "tweet_match_index": "source_id IN (SELECT id FROM sources WHERE collection=?)",
+    "deletion_files": "operation_id IN (SELECT id FROM deletion_operations WHERE collection=?)",
+    **{name: "instance_id IN (SELECT id FROM connector_instances WHERE collection=?)"
+       for name in ("connector_runtime", "connector_items", "connector_batches")},
+    "save_intents": "id IN (SELECT operation_id FROM requests WHERE collection=?)",
+    "replacement_cleanup": "operation_id IN (SELECT operation_id FROM requests WHERE collection=?)",
+}
+EXCLUDED = {
+    "installation", "service_credentials", "collection_transfers",
+    "library_catalog", "library_authors", "library_tags", "library_keywords",
+}
+
+
+def _json(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=True, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _state(db: sqlite3.Connection, collection: str):
+    return db.execute("SELECT * FROM collection_transfers WHERE collection=?",
+                      (collection,)).fetchone()
+
+
+def _check_tables(db: sqlite3.Connection) -> None:
+    tables = {r[1] for r in db.execute("PRAGMA table_list")
+              if r[0] == "main" and r[2] in ("table", "virtual") and not r[1].startswith("sqlite_")}
+    if tables != set(SCOPE) | EXCLUDED:
+        raise IntegrityError("registry has unclassified transfer tables")
+
+
+def _rows(db: sqlite3.Connection, table: str, collection: str):
+    # Names are fixed by SCOPE. Primary keys give stable ordering independent
+    # of rowid, insertion order and host. All stored values are JSON scalars.
+    keys = sorted((r[5], r[1]) for r in db.execute(f"PRAGMA table_info({table})") if r[5])
+    order = ",".join('"' + name.replace('"', '""') + '"' for _, name in keys)
+    if not order:
+        raise IntegrityError("transfer table is missing a stable key")
+    return db.execute(f"SELECT * FROM {table} WHERE {SCOPE[table]} ORDER BY {order}", (collection,))
+
+
+def _row_manifest(db: sqlite3.Connection, collection: str) -> dict:
+    _check_tables(db)
+    result = {}
+    for table in sorted(SCOPE):
+        digest = hashlib.sha256()
+        count = 0
+        for row in _rows(db, table, collection):
+            digest.update(_json(dict(row)) + b"\n")
+            count += 1
+        result[table] = {"count": count, "sha256": digest.hexdigest()}
+    if result["collections"]["count"] != 1:
+        raise CoreError("unknown collection")
+    return result
+
+
+def _check_quiescent(db: sqlite3.Connection, collection: str) -> list[str]:
+    # Existing lifecycle blockers already cover unfinished save/review/delete,
+    # private payload cleanup and frozen connector batches.
+    # _blockers accepts a Library and uses only its db.
+    checks = [
+        ("SELECT 1 FROM connector_instances WHERE collection=? AND enabled=1",
+         "pause all collection connectors before transfer"),
+        ("""SELECT 1 FROM connector_runtime r JOIN connector_instances i ON i.id=r.instance_id
+            WHERE i.collection=? AND r.lease_until IS NOT NULL""",
+         "connector lease must be cleared"),
+        ("SELECT 1 FROM review_requests WHERE collection=? AND status='pending'",
+         "unfinished review request"),
+        ("SELECT 1 FROM sources WHERE collection=? AND visibility='deleting'",
+         "unfinished source deletion"),
+    ]
+    return [message for sql, message in checks if db.execute(sql, (collection,)).fetchone()]
+
+
+def _owned_files(db: sqlite3.Connection, collection: str) -> tuple[list[dict], list[str]]:
+    entries: dict[tuple[str, str], dict] = {}
+    stage_dirs: list[str] = []
+
+    def add(root: str, path: str, sha256: str, size: int) -> None:
+        parts = PurePosixPath(path).parts
+        if (not parts or PurePosixPath(path).is_absolute() or
+                PurePosixPath(path).as_posix() != path or "\\" in path or
+                any(p in {".", ".."} for p in parts) or
+                not DIGEST.fullmatch(sha256) or type(size) is not int or size < 0):
+            raise IntegrityError("invalid transfer file manifest")
+        if root == "library" and not (parts[0] == collection or
+                parts[:3] == (".docsrc", "assets", collection)):
+            raise IntegrityError("artifact path crosses collection boundary")
+        entry = {"root": root, "path": path, "sha256": sha256, "size": size}
+        key = (root, path)
+        if key in entries and entries[key] != entry:
+            raise IntegrityError("conflicting transfer artifact ownership")
+        entries[key] = entry
+
+    for table in ("artifacts", "observation_artifacts"):
+        for row in _rows(db, table, collection):
+            add("library", row["path"], row["sha256"], row["size"])
+    # Refuse a corrupt registry claiming another collection's file even if
+    # the selected collection's path prefix looks correct.
+    for row in db.execute("""SELECT a.path FROM artifacts a JOIN versions v ON v.id=a.version_id
+        JOIN sources s ON s.id=v.source_id WHERE s.collection<>?
+        UNION ALL SELECT path FROM observation_artifacts WHERE collection<>?""",
+        (collection, collection)):
+        if ("library", row["path"]) in entries:
+            raise IntegrityError("cross-collection artifact ownership")
+
+    for row in _rows(db, "stage_payloads", collection):
+        if row["status"] != "owned" or not HEX_ID.fullmatch(row["id"]):
+            raise IntegrityError("unsettled or invalid staged payload")
+        owner = db.execute("""SELECT 1 FROM stage_candidates WHERE collection=? AND id=?
+            AND (input_payload=? OR prepared_payload=?)""",
+            (collection, row["candidate_id"], row["id"], row["id"])).fetchone()
+        if owner is None:
+            raise IntegrityError("staged payload has no authorized owner")
+        blobs = _stage_entries(json.loads(row["plan"]))
+        if sum(blobs.values()) != row["byte_size"]:
+            raise IntegrityError("staged payload size mismatch")
+        directory = "staging/" + row["id"]
+        stage_dirs.append(directory)
+        for digest, size in blobs.items():
+            add("state", directory + "/" + digest, digest, size)
+    return [entries[key] for key in sorted(entries)], sorted(stage_dirs)
+
+
+def _file(root: Path, path: str, *, create: bool = False) -> Path:
+    return managed_path(root, path, create_parents=create)
+
+
+def _verify_files(roots: dict[str, Path], files: list[dict], dirs: list[str]) -> None:
+    for directory in dirs:
+        checked_dir(_file(roots["state"], directory))
+    for entry in files:
+        verify(_file(roots[entry["root"]], entry["path"]), entry["sha256"], entry["size"])
+
+
+def _snapshot(db: sqlite3.Connection, collection: str, roots: dict[str, Path]) -> dict:
+    tables = _row_manifest(db, collection)
+    files, dirs = _owned_files(db, collection)
+    _verify_files(roots, files, dirs)
+    value = {"collection": collection, "schema_version": SCHEMA_VERSION,
+             "tables": tables, "files": files, "stage_directories": dirs}
+    return {**value, "snapshot_digest": fingerprint(value)}
+
+
+def _roots(library: Library) -> dict[str, Path]:
+    return {"library": library.installation.library, "state": library.installation.state}
+
+
+def plan_transfer(library: Library, collection: str) -> dict:
+    validate_collection_id(collection)
+    if not library.db.execute("SELECT 1 FROM collections WHERE id=?", (collection,)).fetchone():
+        raise CoreError("unknown collection")
+    state = _state(library.db, collection)
+    blockers = _blockers(library, collection) + _check_quiescent(library.db, collection)
+    if state is not None and state["state"] != "frozen":
+        blockers.append("collection already retired or awaiting activation")
+    result = {"collection": collection, "state": state["state"] if state else "active",
+              "can_export": not blockers, "blockers": blockers}
+    if not blockers:
+        snapshot = _snapshot(library.db, collection, _roots(library))
+        result.update(snapshot_digest=snapshot["snapshot_digest"],
+                      files=len(snapshot["files"]), bytes=sum(e["size"] for e in snapshot["files"]),
+                      tables={k: v["count"] for k, v in snapshot["tables"].items()})
+    return result
+
+
+def _copy_rows(source: sqlite3.Connection, target: sqlite3.Connection, collection: str) -> None:
+    _check_tables(source)
+    _check_tables(target)
+    with target:
+        target.execute("PRAGMA defer_foreign_keys=ON")
+        for table in SCOPE:
+            for row in _rows(source, table, collection):
+                target.execute(f"INSERT INTO {table} VALUES (" + ",".join("?" for _ in row) + ")",
+                               tuple(row))
+        if target.execute("PRAGMA foreign_key_check").fetchone():
+            raise IntegrityError("transfer registry has missing or cross-collection references")
+
+
+def _check_registry(db: sqlite3.Connection) -> None:
+    if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+        raise CoreError("unsupported collection bundle schema")
+    _check_tables(db)
+    if db.execute("PRAGMA integrity_check").fetchall()[0][0] != "ok":
+        raise IntegrityError("transfer registry integrity check failed")
+    if db.execute("PRAGMA foreign_key_check").fetchone():
+        raise IntegrityError("transfer registry has invalid foreign keys")
+
+
+def _registry_digest(path: Path) -> dict:
+    digest = hashlib.sha256()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        before = os.fstat(file.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise IntegrityError("bundle registry is not a regular file")
+        size = 0
+        while block := file.read(1024**2):
+            digest.update(block)
+            size += len(block)
+        after = os.fstat(file.fileno())
+        if size != before.st_size or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise IntegrityError("bundle registry changed during verification")
+    return {"sha256": digest.hexdigest(), "size": size}
+
+
+def _copy_files(source: dict[str, Path], target: dict[str, Path], snapshot: dict) -> None:
+    for root in target.values():
+        checked_dir(root)
+    for directory in snapshot["stage_directories"]:
+        checked_dir(_file(target["state"], directory, create=True), create=True)
+    for entry in snapshot["files"]:
+        data = verify(_file(source[entry["root"]], entry["path"]), entry["sha256"], entry["size"])
+        path = _file(target[entry["root"]], entry["path"], create=True)
+        write_new(path, data)
+        verify(path, entry["sha256"], entry["size"])
+
+
+def _new_bundle_registry(path: Path, source: sqlite3.Connection, collection: str) -> None:
+    # A freshly created SQLite database: no deleted pages, old WAL or
+    # unselected rows from the live installation ever enter the bundle.
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    os.close(fd)
+    with closing(sqlite3.connect(path)) as target:
+        target.row_factory = sqlite3.Row
+        target.execute("PRAGMA foreign_keys=ON")
+        target.execute("PRAGMA synchronous=FULL")
+        target.executescript(SCHEMA)
+        target.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        target.commit()
+        _copy_rows(source, target, collection)
+        _check_registry(target)
+    fsync_dir(path.parent)
+
+
+def export_transfer(library: Library, collection: str, bundle: Path, confirmed: str) -> dict:
+    bundle = normalized_root(bundle)
+    for root in _roots(library).values():
+        ensure_separate(root, bundle)
+    if os.path.lexists(bundle):
+        raise Conflict("choose a new, nonexistent bundle directory")
+    checked_dir(bundle.parent)
+    plan = plan_transfer(library, collection)
+    if not plan["can_export"] or plan.get("snapshot_digest") != confirmed:
+        raise Conflict("transfer plan is stale or blocked; inspect a fresh plan")
+    db = library.db
+    state = _state(db, collection)
+    if state is None:
+        secret = secrets.token_hex(32)
+        with db:
+            db.execute("INSERT INTO collection_transfers VALUES (?,?,'frozen',?,NULL,?,?,?)",
+                       (collection, uuid4().hex, library.installation.id, confirmed,
+                        hashlib.sha256(secret.encode("ascii")).hexdigest(), secret))
+        state = _state(db, collection)
+    elif state["snapshot_digest"] != confirmed:
+        raise Conflict("frozen snapshot changed; abort or restore exact bytes")
+    # Once frozen, a failed export remains frozen. Retry into a new
+    # directory, or explicitly abort before cutover.
+    snapshot = _snapshot(db, collection, _roots(library))
+    if snapshot["snapshot_digest"] != confirmed:
+        raise IntegrityError("collection changed after freeze")
+    bundle.mkdir(mode=0o700)
+    fsync_dir(bundle.parent)
+    roots = {"library": bundle / "library", "state": bundle / "state"}
+    for root in roots.values():
+        checked_dir(root, create=True)
+    registry = bundle / "registry.sqlite3"
+    _new_bundle_registry(registry, db, collection)
+    _copy_files(_roots(library), roots, snapshot)
+    if _snapshot(db, collection, _roots(library)) != snapshot:
+        raise IntegrityError("collection changed during export")
+    manifest = {"format": FORMAT, "transfer_id": state["transfer_id"],
+                "source_installation": state["source_installation"],
+                "commitment": state["commitment"], "registry": _registry_digest(registry),
+                **snapshot}
+    encoded = _json(manifest)
+    if len(encoded) > MAX_MANIFEST:
+        raise CoreError("transfer manifest exceeds limit")
+    write_new(bundle / "manifest.json", encoded)
+    # Verify the exact published bundle before reporting completion.
+    with _open_bundle(bundle) as (_, checked):
+        if checked != manifest:
+            raise IntegrityError("published bundle differs from its manifest")
+    return {"status": "frozen", "transfer_id": state["transfer_id"],
+            "snapshot_digest": confirmed, "bundle": str(bundle)}
+
+
+@contextmanager
+def _open_bundle(bundle: Path) -> Iterator[tuple[sqlite3.Connection, dict]]:
+    checked_dir(bundle)
+    manifest = json.loads(read_regular(bundle / "manifest.json", MAX_MANIFEST))
+    if not isinstance(manifest, dict) or manifest.get("format") != FORMAT or manifest.get("schema_version") != SCHEMA_VERSION:
+        raise CoreError("invalid or incompatible collection bundle")
+    collection = validate_collection_id(manifest["collection"])
+    if not HEX_ID.fullmatch(manifest["transfer_id"]) or not HEX_ID.fullmatch(manifest["source_installation"]) or not DIGEST.fullmatch(manifest["commitment"]):
+        raise IntegrityError("invalid collection transfer identity")
+    registry = bundle / "registry.sqlite3"
+    if _registry_digest(registry) != manifest["registry"]:
+        raise IntegrityError("collection bundle registry digest mismatch")
+    # Immutable, read-only connection: no journal replay or source mutation.
+    with closing(sqlite3.connect(registry.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        _check_registry(db)
+        # Compare actual table/trigger/index definitions to the known schema.
+        # Never execute schema or SQL supplied by a bundle during import.
+        with closing(sqlite3.connect(":memory:")) as expected:
+            expected.executescript(SCHEMA)
+            sql = "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
+            if [tuple(r) for r in db.execute(sql)] != [tuple(r) for r in expected.execute(sql)]:
+                raise IntegrityError("collection bundle schema differs from current schema")
+        for table in EXCLUDED:
+            if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                raise IntegrityError("bundle contains excluded installation or derived state")
+        for table in SCOPE:
+            if db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] != manifest["tables"][table]["count"]:
+                raise IntegrityError("bundle contains extra or missing rows")
+        roots = {"library": bundle / "library", "state": bundle / "state"}
+        for root in roots.values():
+            checked_dir(root)
+        snapshot = _snapshot(db, collection, roots)
+        if any(manifest.get(k) != v for k, v in snapshot.items()):
+            raise IntegrityError("collection bundle snapshot mismatch")
+        # Validate quiescence independent of the manifest. A bundle has no
+        # outstanding filesystem operations, enabled collectors or leases.
+        fake = Library(Installation(manifest["source_installation"], roots["state"], roots["library"]), db)
+        if _blockers(fake, collection) or _check_quiescent(db, collection):
+            raise IntegrityError("bundle contains unsettled work")
+        if _registry_digest(registry) != manifest["registry"]:
+            raise IntegrityError("bundle registry changed")
+        yield db, manifest
+
+
+def _handoff(manifest: dict, target_id: str) -> dict:
+    return {k: manifest[k] for k in ("collection", "transfer_id", "source_installation", "snapshot_digest", "commitment")} | {
+        "target_installation": target_id}
+
+
+def import_transfer(bundle: Path, target: Path) -> dict:
+    bundle, target = normalized_root(bundle), normalized_root(target)
+    ensure_separate(bundle, target)
+    if os.path.lexists(target):
+        raise Conflict("collection import requires a nonexistent target root")
+    checked_dir(target.parent)
+    for parent in target.parents:
+        if os.path.lexists(parent / ".docsrc/installation.json"):
+            raise Conflict("target cannot be inside an existing managed library")
+    with _open_bundle(bundle) as (source, manifest):
+        collection = manifest["collection"]
+        id = uuid4().hex
+        # Build an isolated tree, then publish the complete installation
+        # with one rename. Until publication it cannot be used as a service.
+        temporary = Path(tempfile.mkdtemp(prefix=".docsrc-import-", dir=target.parent))
+        try:
+            state, library = temporary / "state", temporary / "library"
+            for root in (state, library):
+                checked_dir(root, create=True)
+            for directory in (state / "work", state / "staging", library / ".docsrc", library / collection):
+                checked_dir(directory, create=True)
+            prevent_nested_libraries(library)
+            installation = Installation(id, state, library)
+            write_new(installation.marker, marker_bytes(id))
+            with closing(connect(state, create=True)) as db:
+                _copy_rows(source, db, collection)
+                _copy_files({"library": bundle / "library", "state": bundle / "state"},
+                            {"library": library, "state": state}, manifest)
+                if _snapshot(db, collection, {"library": library, "state": state})["snapshot_digest"] != manifest["snapshot_digest"]:
+                    raise IntegrityError("restored collection differs from bundle")
+                lib = Library(installation, db)
+                result = Catalog(lib).rebuild(local_collection_actor(db, collection), collection)
+                if result["issues"]:
+                    raise IntegrityError("restored catalog verification failed")
+                with db:
+                    db.execute("INSERT INTO installation VALUES (1,?,?,1)", (id, str(target / "library")))
+                    db.execute("INSERT INTO collection_transfers VALUES (?,?,'incoming',?,?,?,?,NULL)",
+                               (collection, manifest["transfer_id"], manifest["source_installation"],
+                                id, manifest["snapshot_digest"], manifest["commitment"]))
+                _check_registry(db)
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if os.path.lexists(target):
+                raise Conflict("target root appeared during import")
+            os.rename(temporary, target)
+            fsync_dir(target.parent)
+        finally:
+            # Only this invocation's private temporary tree is owned here.
+            if temporary.exists():
+                shutil.rmtree(temporary)
+                fsync_dir(temporary.parent)
+    return {"status": "incoming", "state": str(target / "state"), "library": str(target / "library"),
+            "handoff": _handoff(manifest, id)}
+
+
+def _matching_handoff(row, handoff: dict) -> None:
+    expected = _handoff(dict(row), handoff.get("target_installation", ""))
+    if (handoff != expected or not HEX_ID.fullmatch(expected["target_installation"]) or
+            expected["target_installation"] == row["source_installation"] or
+            (row["target_installation"] is not None and row["target_installation"] != expected["target_installation"])):
+        raise Conflict("handoff does not match this collection transfer")
+
+
+def commit_transfer(library: Library, collection: str, handoff: dict) -> dict:
+    db = library.db
+    row = _state(db, collection)
+    if row is None or row["state"] not in ("frozen", "retired"):
+        raise Conflict("no source transfer to commit")
+    _matching_handoff(row, handoff)
+    if row["source_installation"] != library.installation.id or row["secret"] is None:
+        raise IntegrityError("transfer source authority mismatch")
+    if row["state"] == "frozen":
+        if _snapshot(db, collection, _roots(library))["snapshot_digest"] != row["snapshot_digest"]:
+            raise Conflict("source snapshot changed; cannot retire")
+        with db:
+            db.execute("UPDATE collection_transfers SET state='retired',target_installation=? WHERE collection=?",
+                       (handoff["target_installation"], collection))
+    # The receipt is returned only after durable retirement; repeat the
+    # exact request after a lost reply. A different target is rejected.
+    return {**handoff, "secret": row["secret"]}
+
+
+def activate_transfer(library: Library, collection: str, approval: dict) -> dict:
+    db = library.db
+    row = _state(db, collection)
+    handoff = {k: v for k, v in approval.items() if k != "secret"}
+    if row is None:
+        prior = db.execute("SELECT * FROM collection_lineage WHERE collection=? AND transfer_id=?",
+                           (collection, handoff.get("transfer_id"))).fetchone()
+        if prior and all(handoff.get(k) == prior[k] for k in
+                         ("collection", "transfer_id", "source_installation", "target_installation", "snapshot_digest")):
+            return {"status": "active", "transfer_id": prior["transfer_id"]}
+        raise Conflict("no incoming transfer to activate")
+    if row["state"] != "incoming":
+        raise Conflict("only an imported collection can activate")
+    _matching_handoff(row, handoff)
+    secret = approval.get("secret")
+    if (library.installation.id != row["target_installation"] or not isinstance(secret, str) or
+            not DIGEST.fullmatch(secret) or not secrets.compare_digest(
+                hashlib.sha256(secret.encode("ascii")).hexdigest(), row["commitment"])):
+        raise Conflict("source cutover authorization is missing or invalid")
+    if _snapshot(db, collection, _roots(library))["snapshot_digest"] != row["snapshot_digest"]:
+        raise Conflict("imported snapshot changed; cannot activate")
+    with db:
+        db.execute("INSERT INTO collection_lineage VALUES (?,?,?,?,?)",
+                   (collection, row["transfer_id"], row["source_installation"], row["target_installation"], row["snapshot_digest"]))
+        db.execute("DELETE FROM collection_transfers WHERE collection=?", (collection,))
+    return {"status": "active", "transfer_id": row["transfer_id"]}
+
+
+def abort_transfer(library: Library, collection: str, transfer_id: str) -> dict:
+    db = library.db
+    row = _state(db, collection)
+    if row is None or row["state"] != "frozen" or row["transfer_id"] != transfer_id:
+        raise Conflict("only the matching uncommitted source transfer can be aborted")
+    with db:
+        db.execute("DELETE FROM collection_transfers WHERE collection=?", (collection,))
+    return {"status": "active", "aborted_transfer": transfer_id}
