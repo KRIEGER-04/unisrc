@@ -32,7 +32,28 @@ Local CLI commands route to the active service for the same installation. For tr
 
 ## Collection placement and transfer
 
-Initially biology and finance can share a Docsrc installation and subscribe independent backends to their authorized collections. Later deploy a separate Docsrc installation on each host; use the planned explicit verified collection bundle transfer to a fresh same-schema registry and managed library. Preserve collection/source/version/event IDs and state, pause work and fence the old authority before resuming at the new host, reprovision secrets and update only the migrated destination profile in each client. Do not manually copy active SQLite/WAL files or filter only the sources table. Transfer and multi-destination client commands remain implementation targets; see [Design §6](../docs/DESIGN.md#6-collection-export-and-optional-delivery).
+Initially biology and finance can share a Docsrc installation and subscribe independent backends to their authorized collections. Later deploy a separate Docsrc installation on each host; use the planned explicit verified collection bundle transfer to a fresh same-schema registry and managed library. Preserve collection/source/version/event IDs and state, pause work and fence the old authority before resuming at the new host, reprovision secrets and update only the migrated destination profile in each client. Do not manually copy active SQLite/WAL files or filter only the sources table. Use the offline transfer commands below. Multi-destination client profiles remain an implementation target; see [Design §6](../docs/DESIGN.md#6-collection-export-and-optional-delivery).
+
+### Transfer procedure
+
+Move a single collection to a fresh installation while keeping all other collections on the original host. This is a private same-schema transfer, not a corpus export, live replica, or legacy database migration. Stop the source service, pause the selected collection's connectors and settle unfinished saves/reviews/deletions/batches. Ordinary collection selection (explicit flag, cwd or sole collection) still applies.
+
+```sh
+# Source host (choose the actual installation and collection)
+umask 077
+docsrc --collection biology transfer plan
+docsrc --collection biology transfer export /private/biology-bundle --confirm SNAPSHOT_DIGEST
+# Copy the private bundle to the destination host using a trusted channel.
+docsrc transfer import /private/biology-bundle /private/biology-instance > handoff.json
+# Return handoff.json to the source and commit there:
+docsrc --collection biology transfer commit handoff.json > approval.json
+# Return approval.json securely to the destination:
+docsrc --installation /private/biology-instance/state transfer activate approval.json
+```
+
+Replace SNAPSHOT_DIGEST with the digest from the successful plan. Import creates `state/` and `library/` beneath a new target directory and rebuilds the search index. It stays read-only until activation; the source remains read-only after commit. The new installation has a single collection, so routine commands do not require a collection flag. Choose an explicit installation path if it is not the default. Reissue owner/capture credentials and explicitly resume connectors as desired. Historical capture principals can be reissued on the activated target with `auth create --role capture --label LABEL --rebind-principal capture-OLD_CREDENTIAL_ID` if they have a retained receipt in that collection. New tokens only; old credentials do not travel. Reconcile uncertain client requests before moving and explicitly change their destination; automated client migration is not yet implemented.
+
+A failed export leaves the source frozen. Use `status` to find the transfer ID; retry into a new bundle directory or run `transfer abort --confirm TRANSFER_ID` on the source before commit. A committed source cannot be aborted; replay commit with the same handoff if its response was lost. Source retirement never deletes files. The handoff/approval and bundle are trusted private operator artifacts, not an authenticated remote protocol; keep approval secrets out of Git and logs. Do not clone an activated installation or manually edit receipts to bypass the single-authority protocol. Pending connector batches and unresolved writes must settle before this initial transfer slice; no live migration or rollback after cutover. A later move back uses another verified transfer.
 
 ## Maintenance
 
