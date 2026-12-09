@@ -11,7 +11,7 @@ import time
 from uuid import uuid4
 
 from docsrc.core.commands import Actor, CoreError
-from docsrc.core.collections import local_installation_actor, select_collection
+from docsrc.core.collections import local_installation_actor, select_collection, require_collection_writable
 
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 SESSION_SECONDS = 900
@@ -45,7 +45,8 @@ class Credentials:
     def __init__(self, db: sqlite3.Connection):
         self.db = db
 
-    def create(self, role: str, label: str, *, collection: str | None = None) -> dict:
+    def create(self, role: str, label: str, *, collection: str | None = None,
+               rebind_principal: str | None = None) -> dict:
         if role not in {"owner","capture"} or not isinstance(label,str) or not label.strip() or len(label.encode())>120 or any(ord(c)<32 or ord(c)==127 for c in label):
             raise ValueError("invalid credential role or label")
         if role=="capture":
@@ -53,6 +54,18 @@ class Credentials:
         elif collection is not None:
             raise ValueError("owner credential is installation-wide")
         id = uuid4().hex
+        if rebind_principal is not None:
+            if role != "capture" or not isinstance(rebind_principal,str) or not re.fullmatch(r"capture-[0-9a-f]{32}",rebind_principal):
+                raise ValueError("rebind requires a historical capture principal")
+            require_collection_writable(self.db,collection)
+            if not self.db.execute("SELECT 1 FROM collection_lineage WHERE collection=?",(collection,)).fetchone():
+                raise CoreError("principal rebinding requires an activated imported collection")
+            if not self.db.execute("SELECT 1 FROM capture_requests WHERE collection=? AND actor=?",
+                                   (collection,rebind_principal)).fetchone():
+                raise CoreError("unknown historical capture principal")
+            id=rebind_principal.removeprefix("capture-")
+            if self.db.execute("SELECT 1 FROM service_credentials WHERE id=?",(id,)).fetchone():
+                raise CoreError("capture principal already has a local credential")
         token = secrets.token_urlsafe(32)
         with self.db:
             self.db.execute("INSERT INTO service_credentials (id,role,label,token_digest,created_at,collection) VALUES (?,?,?,?,?,?)",
