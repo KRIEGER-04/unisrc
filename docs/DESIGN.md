@@ -1,0 +1,246 @@
+# Docsrc — unified document library: technical design and MVP
+Normative product specification. See the [acquisition and batch input specification](ACQUISITION.md), [connector contract](CONNECTORS.md) and [implementation plan](IMPLEMENTATION.md).
+
+## 1. Purpose and boundaries
+
+Docsrc is a private, lightweight document acquisition and library application. It can run as an ordinary CLI without a persistent process, or as an HTTP service with a dashboard, automatic collection and optional downstream delivery. These are entry points into the same application, not separate products. A user may alternate between them without importing, synchronizing, or converting library state.
+
+A document is an authored/published unit of information: article, post, book, paper, report, filing, newsletter, transcript, episode, image-based record, or explicit bookmark. It may originate in JSON, XML, HTML, text, PDF or another format. Provider-only metadata/abstracts remain documents with accurately declared coverage, not complete full text. Domain datasets such as clinical measurements and market-price series, scientific interpretation, forecasts, and website publication belong to independent domain applications. Confidential clinical originals must not enter this generic service.
+
+**Non-goals:** general-purpose job orchestration, financial or clinical processing, a hosted multi-tenant platform, a full document editor, a vector database, an LLM dependency, or external infrastructure. No mandatory Docker, database server, message broker, Obsidian, external worker, or domain consumer.
+
+## 2. One application and shared core
+
+~~~text
+ Local CLI             HTTP clients + dashboard       Optional scheduler
+ (no daemon needed)   (Firefox, tools, plugins)       (source connectors)
+     |                           |                           |
+     +---------------------------+---------------------------+
+                                 |
+                          Docsrc core commands
+                    validate / submit / acquire / admit
+                    save / deduplicate / review / delete
+                    query / export / deliver / configure
+                                 |
+                    +------------+-------------+
+                    |                          |
+               One SQLite registry       One Markdown library
+               state, metadata,          document files, assets,
+               versions and ACKs         required historical bytes
+                    |                          |
+                    +------------+-------------+
+                                 |
+                     optional independent consumers
+                         via scoped HTTP delivery
+~~~
+
+Core functions accept typed commands with an explicit actor/authorization context, installation, request identity and policy. They own validation, state transitions, transactional invariants, recovery and typed results. CLI, HTTP handlers, dashboard actions and scheduled invocations are thin adapters; they do not implement their own save, deduplication, delete or queue logic. Acquisition adapters and source connectors use the same document contract. Internal adapters use Python interfaces, not CLI subprocess calls or a separate native machine-receipt API. Native executables may still be used for extraction (PDF, caption download, OCR or audio processing); optional dependencies are capability-checked.
+
+Proposed Python package organization (names can be adjusted during refactoring):
+
+- docsrc/core: commands, admission, lifecycle, identity, canonical registry and filesystem repository.
+- docsrc/acquisition: provider retrieval, extraction, parsing and normalization; reusable document-producing functions.
+- docsrc/connectors: typed source discovery adapters; one scheduler runner.
+- docsrc/delivery: independent consumer queues and receipts.
+- docsrc/export: filtered document, author and timeline exports, using the shared registry and library.
+- docsrc/cli and docsrc/server: entry points and authentication; simple HTML/JS dashboard in server.
+
+Use Python typing where reasonable across all project repos: explicit types on public interfaces, data models, service boundaries and nontrivial results. Prefer Pydantic validation at untrusted boundaries, dataclasses, enums and straightforward protocols internally. No mandatory strict checker or cumbersome casts. Keep one storage implementation and one core command path.
+
+## 3. CLI, server and execution modes
+
+The executable and Python package are both named docsrc. Use one CLI for acquisition, library operations, export, configuration and service management.
+
+Illustrative commands:
+
+~~~sh
+docsrc init
+# Optionally choose a library directory:
+docsrc init --library /path/to/notes
+docsrc save URL
+docsrc save /path/to/document.pdf
+docsrc save /path/to/books --profile book
+docsrc save /path/to/screenshots --profile tweet-screenshot
+docsrc save URL --remote prod
+docsrc stage URL
+docsrc review
+docsrc promote ITEM_ID
+docsrc library list --connector paper-watch --query mitochondria
+docsrc delete DOCUMENT_ID --plan
+docsrc delete DOCUMENT_ID --confirm PLAN_DIGEST
+docsrc export ...
+docsrc connectors list
+docsrc connectors configure ...
+docsrc poll --once [CONNECTOR_ID]
+docsrc deliver --once
+docsrc serve
+docsrc status
+docsrc doctor
+docsrc backup BACKUP
+docsrc restore BACKUP --installation NEW_ROOT
+~~~
+
+Exact CLI grammar is illustrative; the lifecycle and command parity are requirements. Save and Stage accept URLs, files and explicitly selected directories with automatic URL/format detection and an explicit semantic profile override. The [acquisition specification](ACQUISITION.md) defines supported book, document, screenshot, clipping, subtitle, audio/video and image workflows. MVP includes local file/directory batches, remote URL requests and individual HTTP image uploads; generalized remote CLI file and directory uploads are post-MVP.
+
+| Mode | How it executes | Continuous activity |
+|---|---|---|
+| Local, no server | CLI opens the configured installation, invokes the core directly, completes a requested operation and exits. | None unless the operator explicitly invokes a one-shot poll or delivery command. |
+| Local, server running | CLI sends the same command to the local service. The dashboard is available in a browser; a desktop integration may use the API or invoke the CLI. | Configured polling, acquisition retries and delivery. |
+| Remote | Client specifies the remote service/profile and authenticates. URL requests and single-image HTTP submissions use the same core on the server's local library. | As configured; optional consumers may be offline indefinitely. |
+
+Starting or stopping the server never creates a new library, forks the registry or changes admission/retention rules. CLI save may wait for completion; HTTP can return a durable pending receipt and the CLI can wait on that same receipt. Both expose staged, saved, queued, failed or uncertain states truthfully. A manual save does not implicitly activate all connectors.
+
+Use a simple installation-level OS lock and a private local service endpoint descriptor: the running server holds the installation writer lock; offline mutating CLI commands acquire it, recover incomplete operations and execute via the same core, then release it. If a service is active, local CLI routes to its authenticated endpoint rather than opening a competing writer. Never fall back to local writes when the remote/service request outcome is uncertain. A stale descriptor is not proof of an inactive writer: check the lock and service identity. Read-only inspection can follow the same routing. Local operations not exposed through the service may be performed directly with the service stopped. Do not require a local HTTP server to perform normal CLI saves or exports. An optional desktop Obsidian plugin can invoke the trusted local CLI or a running service; it must not write registry rows itself. Browser/mobile plugins without local process access use the HTTP API when a service is available.
+
+One service process hosts the dashboard, HTTP API and a bounded scheduler/acquisition/delivery executor. Start no provider polling until explicitly configured; stop/pause new work and allow bounded in-flight recovery on shutdown. A separate timer or OS service manager is optional, not a second scheduler or required dependency.
+
+## 4. Persistence: filesystem content, one SQLite registry
+
+An installation consists of one private state directory, one SQLite registry and one canonical Markdown library tree. Default to the user's platform-appropriate application state directory and ~/Documents/Docsrc for the document library. Allow explicit installation and library paths, including an Obsidian vault. A server uses ordinary local directories without Obsidian. Create missing directories during initialization; refuse conflicting library bindings and overlapping managed roots. No manual configuration file is necessary to start.
+
+Illustrative layout:
+
+~~~text
+installation/
+  state/
+    registry.sqlite3       # one authoritative registry, WAL while running
+    config.toml            # nonsecret bootstrap / local endpoint settings
+    instance.lock
+    staging/               # private bounded candidate inputs/previews
+    work/                  # temporary acquisition and recoverable operations
+  library/
+    reference/
+      websites/ ...
+      documents/ ...
+      tweets/ ...
+      transcripts/ ...
+      ...
+    .docsrc/               # private retained versions/managed asset bookkeeping
+~~~
+
+A library root may be elsewhere, e.g. the actual local Obsidian vault. Keep credentials, private annotations, staging, session state and active SQLite files outside the document library and any synced/published trees. Back up both state and library together. An operator may copy just the Markdown/required assets one-way to another device; this is not a writable replica, another authoritative registry or a required output. Remote consumers use the API, not a mounted database or direct server-file mutation.
+
+### Authority and duplication
+
+- The filesystem holds authoritative document content: finalized Markdown and available original/attachment bytes. Markdown has portable identity, source metadata, provenance, dates and coverage in safe frontmatter; relative asset references remain usable after relocation. No credentials or private review reasons in portable notes.
+- SQLite is the only authoritative lifecycle registry: logical collections, identities and aliases, accepted revisions, manifests (relative paths, hashes, sizes, roles), source observations, provenance, request idempotency, ownership/refcounts or reference queries, staging, recovery/deletion intents, schedules, connector settings/cursors, grants, consumer events/ACKs and notifications. One database also hosts native lookup/export indexes and a rebuildable keyword index. Do not maintain a second Docsrc SQLite ledger beside a separate broker database.
+- Deduplication, identity resolution, file naming and version handling are one shared core implementation used by CLI and server. Provider-specific tweet/thread/author reconciliation belongs to acquisition/identity helpers using the same core registry. Maintain the metadata and relationships needed for author/timeline exports and search; purely derived lookup indexes are rebuildable projections in the same database.
+- Filesystem metadata is sufficient to identify managed files and rebuild a search/catalog projection. It is not sufficient to reconstruct all admission history, suppression tombstones, requests, queue cursors, ACKs, private annotations or exact accepted-version manifests. A database backup is still necessary. A loose Markdown file is not an automatically admitted/authorized document.
+- Store distinct required revisions, not an extra copy of every saved document for the service. A managed current Markdown file can be its accepted revision when unchanged; archive exact previous bytes before core-mediated replacement if history, provenance or outstanding delivery requires them. Original assets may be shared within an authorized collection by verified digest and ownership; never unlink a shared asset while referenced.
+- Never hard-link an editor-mutable note to an immutable promised revision. For an editable local library, maintain independent exact snapshots only for revisions whose immutability is promised (including pending delivery) and not otherwise protected. Default managed generated source notes are read-only by convention; write private/personal annotations separately. If a user edits/moves a managed file outside the core, detect the discrepancy, preserve their edits, and offer explicit reconciliation/import as a new observation. Do not silently serve modified bytes under an old digest, overwrite edits, claim missing history is intact, or adopt unknown paths automatically. Document the scope of guarantees when a user deliberately bypasses managed writes.
+
+### SQLite and reliability
+
+Use the standard Python sqlite3 driver and a compact schema with explicit constraints. SQLite runs on the host's local filesystem with WAL, foreign keys enabled, a bounded busy timeout, appropriate durable synchronization (FULL for committed durable operations), and short transactions. Use independent connections per worker/operation, one installation writer authority and bounded concurrency. Do not hold a write transaction over network calls or slow conversion. Use atomic claim/update with an epoch/revision check for leased work. Expired leases or uncertain native work are recovered from durable intents, not retried blindly.
+
+For a save, prepare bounded private bytes, validate exact identity/manifest and authorization, create a durable operation intent, finalize files atomically with no unsafe overwrite, fsync data/directory as needed, verify checksums, then commit the admitted version and independent delivery events together. Crash windows between filesystem and database are explicit. Recovery reconciles completed/uncommitted writes, missing bytes and conflicts; temporary/orphan cleanup only when the registry and intent prove no remaining reference. Acknowledged Save means files and registry are durable; it does not mean a consumer accepted them.
+
+No SQL queries, path traversal, shell execution or arbitrary URLs supplied by an untrusted source. Keep provider network validation, bounded resources, safe parsing and subprocess timeouts. Protect scope authorization in the core, not just the UI.
+
+## 5. Source-independent document and intake contract
+
+A connector is optional. Manual clients may submit a locator for acquisition, supplied text/file/snapshot, explicit bookmark, or a complete document packet. Any trusted source-side component may generate the finalized Markdown itself; Docsrc acquisition adapters generate the same packet for requested retrieval/conversion. The core never contains RSS-specific, PubMed-specific, tweet-specific or transcript-specific save/delete branches.
+
+Core types (illustrative, actual models defined during implementation):
+
+~~~python
+@dataclass(frozen=True)
+class DocumentPacket:
+    identity: SourceIdentity
+    metadata: DocumentMetadata
+    markdown: bytes             # finalized UTF-8 source representation
+    assets: tuple[Artifact, ...] # originals and attachments, typed bytes/streams
+    coverage: Coverage
+    provenance: Provenance
+
+@dataclass(frozen=True)
+class IntakeRequest:
+    request_id: str
+    collection: str
+    admission: AdmissionPolicy  # stage | auto_save | classify (reserved)
+    input: AcquisitionRequest | DocumentPacket
+~~~
+
+DocumentPacket is a finalized representation, not a required retrieval method; it may truthfully represent a metadata-only PubMed record, RSS item, bookmark, selected excerpt, PDF text layer, transcript, or full content. Its producer supplies normalized Markdown, structured metadata and available originals. For expensive or uncertain inputs a staged candidate may initially contain only a validated discovery/locator and preview. The core validates standardized identity/coverage, fields, bounded byte counts and digests; generates stable safe paths and managed metadata/asset links using a common serializer if necessary, without reinterpreting source semantics. Artifact names are logical roles, not trusted host paths. API accepts bounded individual image uploads; no untrusted server-side local file paths. Generalized remote file-transfer and directory-upload functionality is post-MVP. One input may yield zero, one or multiple finalized DocumentPackets: for example, an image can contain several distinct posts, or an ebook can have derived navigable chapter notes. Preserve artifact roles, parent/derived relationships and shared evidence ownership. A batch contains individual recoverable item outcomes; an acquisition adapter may emit multiple packets without defining a new persistence mechanism. Local CLI reads explicitly selected files/directories. HTTP image capture writes the exact submitted bytes into a private server-side intake directory and invokes the same core acquisition path. See [local batches and HTTP image submission](ACQUISITION.md#3-local-batches-and-http-image-submission).
+
+Canonical identity is scoped to a logical collection and verified namespace/external ID (e.g. status ID, PMID, video ID, verified canonical URL or original content hash). Prefer provider-native identities, not filenames or title similarity. Record verified aliases when multiple locators identify the same source. Canonical content/revision identity uses exact meaningful content and artifacts, not polling time, request time, assessment, or admission policy. Distinguish observation/provenance (many captures or connectors) from source/version (one canonical copy). Repeated requests and overlapping discoveries reuse the accepted revision or existing candidate; same request ID with materially different immutable content is a conflict. A changed document is a new version. Never silently merge unrelated sources or guess cross-provider identifiers.
+
+### Admission and staging
+
+Manual explicit Save requests retention by default, subject to review/security policy. Scheduled defaults are Stage; each connector resolves its own granular rules per item (author/account/channel/subreddit/query/etc.) and returns the admission flag. Acquisition and admission are separate: a request to save does not authorize paid transcription, arbitrary fetching, or unauthorized access. Granular policy changes apply prospectively; replay of a staged/discarded candidate never auto-promotes it. Unknown/restricted content follows applicable review rules; no clinical intake. External producers cannot grant themselves review/delivery permissions.
+
+| Action | Meaning |
+|---|---|
+| Stage | Private durable candidate, sufficient metadata/preview and exact supplied evidence; no accepted version, public library write, ordinary export or delivery. |
+| Save | Accept verified finalized packet, or request authorized acquisition then save. |
+| Promote | Explicitly accept the reviewed frozen candidate; acquire remaining allowed bytes if necessary. If provider content changed, represent it as a new observation and review as needed. |
+| Filter / Restore | Reversibly remove/restore a candidate in the active inbox. |
+| Discard | Erase candidate payload and private metadata; retain minimal replay/suppression state. |
+| Withdraw / Delete | Distinct saved-source operations in §7. |
+
+Stage metadata includes source, authors, publication/discovery date, origin, coverage, retrieval state and admission provenance. Support bounded previews and manual acquisition before promotion. Bulk operations take explicit selected IDs and expected review revisions, report per-item outcomes, and never silently approve stale candidates. Quotas on items/bytes and storage, visible backlog/backpressure, explicit retention if configured; default no unattended silent expiry or automatic save on overflow.
+
+Future optional usefulness classifier: consume immutable permitted candidate/preview plus configurable model, rubric and budget; output typed usefulness rating, concise rationale, uncertainty, proposed disposition/tags and exact input/model/rubric binding. Separate from coverage, factual confidence, user annotations, authorization and domain inference. Reserved classify falls back to stage until supported; failures also stage. Hosted egress opt-in; no tools or source instructions executed; advisory first, never autonomous deletion. No classifier or workflow framework needed for MVP.
+
+## 6. Collection, export and optional delivery
+
+One in-process scheduler belongs to Docsrc. The CLI can invoke its same poll/run-once core entry point without a server. HTTP/dashboard configure persisted instances, not a second timer. See [connector contract](CONNECTORS.md). RSS/Atom and PubMed are first recurring adapters; feeds can cover newsletters, Substack, video channels and podcasts. Approved locator acquisition delegates to shared retrieval functions, not an independent application. Other providers are added by use and authorization.
+
+A logical collection is a scoped library/routing context, not a domain-specific database. Support one default collection for personal use and multiple nonoverlapping managed subtrees/scopes where needed. Zero consumers is fully functional; no required registration with Etiograph or a financial system. Multiple independent consumers may subscribe to authorized collections. Define a compact typed HTTP delivery contract with stable installation, source, version and event IDs; exact manifest/payload digests; leased pull, acknowledgment and revocation. Consumers negotiate supported artifact profiles and use idempotent local writes.
+
+Consumer deliveries are optional per version/collection and tracked separately from saving. One durable event per accepted revision plus independent consumer state, replay/lease/ACK IDs, retry/backoff and revocation events. In the same SQLite commit as registration, enqueue delivery for configured authorized subscriptions. Offline consumers must not block saving or local use. Explicit subscription/backfill policy, no silent global delivery; preserve exactly acknowledged bytes and events across restart. Consumer processing and deletion of its own independent copy are outside Docsrc's authority. HTTP clients, CLI and dashboard query the same scoped state. Keep domain-specific assessment/publication and private capture reasons under the appropriate separate grants.
+
+Export is a core capability shared by CLI and server, including author/timeline and filtered exports. No extra document-reading or corpus-export application. Dashboard focuses on history, lightweight preview and browser download; the editor is the user's tool.
+
+## 7. Safe deletion and recovery
+
+Withdraw blocks normal reads, exports and delivery, emits revocation and retains private bytes. Delete permanently removes the selected saved source from live managed storage/registry, not just its access. The target is a canonical source in one collection including all versions, repeated saves, owned attachments/originals, private assessments/reasons, derived indexes and content-bearing capture metadata. Unrelated notes, user-supplied originals outside the managed library, and assets with remaining valid owners are protected.
+
+Use the same source-independent manifest/ownership mechanism for every document type, regardless of how it was acquired. A minimal persistent deletion operation contains the exact target IDs, ownership/revision plan, digest, state and progress. CLI and dashboard invoke the same commands:
+
+1. Plan read-only: enumerate affected versions, files, references, annotations, consumers and blockers; verify scope, relative paths, ownership and digests. Reject a stale confirmation.
+2. Fence pending/in-flight acquisition, registration, reconciliation, backfill, export and delivery for the target. Deny normal content reads and queue withdrawals. Uncertain writes must be resolved first. Hold the installation writer authority and relevant registry fence.
+3. Delete exclusively owned files and historical snapshots, preserving shared assets. Never follow symlink escapes or infer ownership from name similarity. Edited, moved, missing/untracked or conflicting paths require a visible reconciliation outcome; do not silently erase user changes.
+4. Remove live source-bearing database content and rebuildable indexes, including staged payloads/annotations linked to that source as planned. Keep only minimal non-content IDs, immutable delivery header/digests, technical completion and suppression/ACK state needed for safe replay. Preserve the original event digest before redacting its payload. Do not claim that a changed payload is the same original event.
+5. Verify local deletion and completion; an offline consumer's withdrawal may remain pending. Repeating or restarting each step must converge. Automatic rediscovery/backfill cannot resurrect explicitly deleted sources by default; explicit re-save is a deliberate new admission with appropriate fresh identity, not reviving a revoked version.
+
+Plan and report deletion of personal files visible in Obsidian if those files are managed; no independent Obsidian subsystem. Do not promise forensic erasure of WAL, SSD remnants, old backups, external consumer/publication copies, Git history or sync peers. Those require their own retention/withdrawal process. Backup restoration must reconcile later deletions and external ACKs before resuming.
+
+## 8. Dashboard is a first-class server function
+
+Starting docsrc serve makes the authenticated web dashboard available alongside the API. Use simple HTML, CSS and JavaScript, without a mandatory frontend framework. Visible navigation, dedicated pages/full-size tabs, clear primary actions, compact tables and no false progress animation. Scope every view and mutation to the authenticated actor/collection. Direct CLI equivalents remain available; no UI-only state machine.
+
+| Page | MVP |
+|---|---|
+| Overview | Local library/registry health, active/inactive scheduler, configured connectors, staged/saved/failed counts, overdue work, disk use and consumer backlog. Distinguish real running work from queued, paused, disconnected and unknown. |
+| Capture | URL/single image/text/snapshot, target collection, Save/Stage, acquisition/coverage, receipt and current status. |
+| Staging | Sort/filter by source, connector, author, date and keyword; metadata, preview, review history, selected/bulk save/filter/discard/restore, quota and retry state. |
+| Save history / Library | Paginated canonical source list; filters for connector, source type, author, collection, tags, date, status and keyword; date sort. Show source URL, dates, coverage, repeated observations, versions, receipt and optional consumer state. Open origin, read-only saved Markdown preview, download Markdown/originals/attachments; browser can open downloaded files with user's chosen app. No web editor. Deleted content absent from normal history/search/export. Withdraw and Delete are explicitly distinct and show plan/progress. |
+| Connectors | Available kinds, typed per-kind configuration forms including per-item admission policies, configured instances, interval, initial cutoff/backfill, next due, last attempt/success, coverage, counts and bounded error. Create/edit/test (bounded probe where supported), run once/now, pause/resume, enable/disable. No raw secrets. |
+| Settings | Installation/library/collection paths and status, safe config editing, scope grants, consumer subscriptions, credential references, quotas/retention and backup/diagnostics. Do not permit arbitrary path or command access via HTTP. |
+| Operations / Inbox | Actual work/leases, pending delivery, ACKs, incomplete coverage, reconciliation and deletion jobs, actionable errors/notifications. |
+
+Serve preview safely as text or sanitized Markdown; never execute embedded HTML/scripts. Use scoped downloadable artifacts and bounded search (metadata and content via rebuildable SQLite text index where appropriate). Browser origin links must be validated. Local dashboard uses a short-lived authenticated session, origin/CSRF checks and no persistent bearer token exposure. Capture-only clients cannot gain administrative access.
+
+## 9. Lightweight installation, supervision and backup
+
+Default target macOS laptop and Linux server, same package/runtime and installation format. Install a pinned Python application (uv/pip-compatible), SQLite from the standard library, and optional provider/extraction binaries only for enabled features. No external database server, container runtime, separate worker service or perpetual polling on an offline CLI installation. Test native installation first; container packaging is optional. Run docsrc serve under a standard user/system service manager if continuous operation is desired. Default loopback; remote access requires explicit trusted HTTPS and scoped authentication. No public database listener. Keep secrets outside Git, token values out of logs/responses and owner-only storage; no automatic provider/model fallback. Preflight checks supported SQLite features, permissions/paths, free space, optional tools, schema, version and endpoint health.
+
+Coordinated backup: quiesce writes, fence/settle active operations, use SQLite's consistent backup API or a clean closed DB snapshot, and capture the managed library, retained immutable bytes, necessary staging, receipts, configuration (nonsecret) and deletion/recovery state at one logical checkpoint. Verify manifest, sizes, hashes and registry/file references. Exclude secrets, transient sessions, logs/caches and external unowned files. Use private/encrypted backup storage. Restore only into a fresh target, preserve identity/version/ACK/cursor state, relocate paths, reprovision credentials, disable automatic external effects until reviewed, reconcile later withdrawals. Verify on a disposable relocated installation with no original host available. Never copy only an active WAL-mode main DB file and assume a consistent backup; no shared SQLite over network/sync storage.
+
+A Firefox extension is the first browser client. Use a stable extension ID, minimal permissions, documented persistent installation/signing, and a private bounded on-disk retry outbox with exact serialized request IDs/bytes across restarts, explicit reauthentication and recovery/discard, and no persistent bearer token in request envelopes. Mobile clients/share sheets can use the API; native mobile app and desktop plugin packaging are optional later features.
+
+## 10. Implementation sequence and MVP acceptance
+
+Build against fresh installations and the actual product requirements. Choose the simplest schema, API and configuration that support the lifecycle. The [implementation plan](IMPLEMENTATION.md) gives the order of work.
+
+| Phase | Acceptance |
+|---|---|
+| U1 — Core and acquisition | One installable Python package with a typed acquisition/DocumentPacket contract. Implement the complete [acquisition capability matrix](ACQUISITION.md): automatic URL/file selection, explicit profiles, file/directory batches, tweet screenshot and clipping extraction, structured ebooks/documents, OCR, captions and audio/video transcription. Test bounded retrieval/conversion, exact available originals, multi-document results, provenance, author/tag metadata and truthful coverage with synthetic fixtures. |
+| U2 — Registry and library | Real SQLite and one canonical Markdown tree; offline CLI save, deduplication, versions, metadata, export and explicit reconciliation. Atomic file/registry recovery and exact-version access, including after edits. No second registry or duplicated retained corpus. |
+| U3 — Staging and deletion | Stage and promote generic supplied/locator candidates; preview, bulk review, capacity, policy and replay fencing. Source-independent deletion plan/apply, shared/edited/untracked-file protection, crash/restart, no resurrection and independent downstream withdrawal. |
+| U4 — Optional service and dashboard | Actual browser tests for capture, staging, history/filter/search/preview/download, deletion, configuration and operations. Start/stop/restart service against the same local installation; direct CLI and HTTP command parity, including individual JPEG/PNG screenshot uploads with exact server-verified bytes, server-side parsing and idempotent retry, scoped authentication/CSRF and safe untrusted text rendering. |
+| U5 — Connectors and delivery | One scheduler, persisted typed per-kind configuration, RSS/PubMed and a fake adapter without scheduler changes; mixed per-item flags, cutoff/backfill, opaque cursor, partial page/retry/overlap/fence and no lost item. Local use with zero consumers; remote headless use with two independently acknowledged consumers. Test integration with Etiograph against the defined delivery contract. |
+| U6 — Installation, recovery and client | Clean native install on macOS/Linux, optional service supervision, restart/reconciliation, verified portable backup/restore, Firefox packaging and cross-restart request outbox. |
+
+Use small vertical slices with real SQLite, files, synthetic native acquisition fixtures, HTTP/Chromium and independent consumer tests. Never use live credentials, private data or external publication to test routine behavior. Live provider/server commissioning is separate from implementation acceptance. Domain-specific data, analysis, clinical state and publication remain outside Docsrc.
