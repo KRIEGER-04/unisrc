@@ -98,7 +98,10 @@ class DeliveryTest(unittest.TestCase):
             receipt=ack(lib,one,first)
             self.assertEqual(ack(lib,one,first,id=receipt["ack_id"]),receipt)
             self.assertEqual(delivery.pull(lib,two),second)
-            self.assertEqual(delivery.pull(lib,one)["event"]["version_id"],new.version_id)
+            replacement=delivery.pull(lib,one)["event"]
+            self.assertEqual(replacement["version_id"],new.version_id)
+            self.assertEqual(replacement["prior_version_id"],saved.version_id)
+            self.assertEqual(delivery.event_status(lib,one,first["event"]["id"])["access_state"],"available")
             self.assertEqual(delivery.pull(lib,other)["event"]["collection"],"finance")
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
@@ -156,6 +159,7 @@ class DeliveryTest(unittest.TestCase):
             with self.assertRaises(Conflict):
                 ack(lib,other,two)
             self.assertEqual(ack(lib,first,one,id=receipt["ack_id"]),receipt)
+            self.assertEqual(delivery.event_status(lib,first,one["event"]["id"])["access_state"],"revoked")
             rev=delivery.pull(lib,first)
             self.assertEqual(rev["event"]["kind"],"withdraw")
             self.assertEqual(rev["event"]["accepted_event_id"],one["event"]["id"])
