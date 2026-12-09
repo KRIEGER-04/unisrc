@@ -1,0 +1,30 @@
+{
+  "schema": "CaptureStatus/v2",
+  "capture_id": "00000000-0000-4000-8000-000000000001",
+  "request_key": "example-article-1",
+  "destination": "health.reference",
+  "received_at": "2026-12-06T12:00:00Z",
+  "items": [{
+    "item_id": "00000000-0000-4000-8000-000000000002",
+    "client_item_id": "article",
+    "processing_state": "registered",
+    "handling_intent": "retain",
+    "disposition": "retained",
+    "reference_state": "partially_saved",
+    "already_saved": false,
+    "publication_state": "unknown",
+    "accepted_scope": "selection",
+    "assessment": {"confidence": "unassessed"},
+    "retrieval_state": "failed",
+    "coverage": "browser_snapshot",
+    "reason_code": "retrieval_unavailable",
+    "native_commit_verified": true,
+    "retryable": false,
+    "source_version_id": "00000000-0000-4000-8000-000000000003",
+    "delivery_state": "pending",
+    "updated_at": "2026-12-06T12:00:03Z",
+    "payload_available": false,
+    "retention": "available",
+    "revision": 1
+  }]
+}

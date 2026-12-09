@@ -1,0 +1,79 @@
+# Acquisition profiles and batch ingestion
+
+Normative functional specification for Docsrc. See [design](DESIGN.md) and [connector contract](CONNECTORS.md).
+
+## 1. One command; intelligent dispatch
+
+Save and Stage accept one or more explicitly selected URLs, local files or directories. URL dispatch recognizes provider identity before falling back to generic web retrieval. File dispatch checks supported format, extension and content; do not trust a suffix or HTTP Content-Type alone. Default profile is auto. Explicit profiles resolve semantic ambiguity (e.g. a PDF book vs article, an image of a tweet vs generic image, or an audio track inside a video container). Bookmark is an explicit no-retrieval mode. Failed recognition or retrieval is a truthful unsupported, partial, staged or failed result, never an empty successful document.
+
+Illustrative CLI:
+
+~~~sh
+docsrc save https://www.youtube.com/watch?v=VIDEO_ID
+docsrc save https://x.com/author/status/STATUS_ID
+docsrc save article.pdf
+docsrc save book.epub
+docsrc save ./books --profile book
+docsrc save ./screenshots --profile tweet-screenshot
+docsrc save ./clippings --profile clipping
+docsrc save recording.m4a --profile audio
+docsrc save lecture.mp4 --profile video
+docsrc save lecture.vtt
+docsrc save URL --bookmark
+docsrc save URL --remote prod
+~~~
+
+All use the shared intake and persistence commands. Profiles are registered acquisition adapters, not independent save implementations. Choose meaningful option names consistently rather than require separate CLI command families for each format. A request contains its profile and validated options; the same contract is available through CLI, HTTP, dashboard and trusted internal adapters.
+
+## 2. Required acquisition capabilities
+
+The following are product requirements for local acquisition and processing on the service host. URL submissions can use the applicable server-side profiles. MVP HTTP file submission supports one image (JPEG, PNG, or another supported image format) per request, with screenshot, clipping or generic image processing. Other remote file types and directory/batch upload are optional post-MVP extensions. Optional tool/model dependencies may be absent; expose their availability and explicit bounded failure rather than silently substituting a weaker profile.
+
+| Profile | Inputs | Expected representation and evidence |
+|---|---|---|
+| Website/article | HTTP(S) article/newsletter/Substack, supplied browser snapshot or authorized HTML | Extract readable body, source URL, title, authors, dates and coverage; preserve exact acquired response and selected excerpt separately. |
+| Tweet | X/Twitter status URL, authorized supplied post/thread | Canonical status identity, focal text, available thread context and media, author/time/provenance, origin link and exact available provider observations. |
+| Tweet screenshot | One or many screenshots or directories; PNG, JPEG, WebP, HEIC, TIFF and other supported image formats | Extract all distinct visible posts with text, handles/display names, available date evidence and thread/context. Keep original image(s), per-post evidence links and uncertainty; reconcile repeated and overlapping captures and matching URL-derived posts. |
+| Clipping | Mixed image files/directories | Classify visible content into tweet, book excerpt, quotation, other text or non-text; use appropriate structured extraction, retain image and attribution evidence. Non-text remains explicitly identified, not an invented transcription. |
+| Book | EPUB, MOBI, AZW3, PDF | Preserve original ebook/PDF; extract available book metadata and clean Markdown with headings, source-derived table of contents, navigable chapter/section structure and page landmarks where applicable. Retain extracted assets needed for representation. |
+| Document | PDF, DOCX, TXT, Markdown | Preserve original; normalize text, formatting and supported assets; retain PDF page/outline/section structure when available. Do not treat text layer as complete visual reproduction or fabricate a missing outline. |
+| YouTube | Video URL, authorized supplied captions | Prefer suitable creator captions, then automatic caption tracks; retain exact subtitle file, language, timing, video identity and provenance. Missing captions are explicitly unavailable; do not auto-download/transcribe audio. |
+| Subtitles | WebVTT (.vtt) file or directory | Readable transcript with timing/provenance and exact original subtitles. |
+| Audio | MP3, M4A, WAV, FLAC, OGG/Opus, AAC and supported media containers | Transcribe the audio track through configured permitted local or hosted transcription, with language, timestamps/segments where available, original media and truthful coverage. |
+| Video | MP4, MKV, MOV, WebM and supported containers | Extract/transcribe the audio track, retain original video and transcript provenance; not a claim of visual analysis. |
+| Image | Supported image files/directories | Archive image and extract readable text with configured OCR; retain original and distinguish no text, partial OCR and failure. |
+| Publication record / feed | DOI/PMID/PubMed, RSS/Atom records | Render a meaningful Markdown record of supplied metadata/abstract/feed item, preserve exact acquired records; retrieve permitted linked full content only under configured acquisition policy. |
+| Additional web adapters | Reddit post/thread, podcast episode and other authorized document sources | Provider-specific identity and bounded retrieval of available text, discussion or transcript; reuse generic document packets. No promise of unrestricted access. |
+| Bookmark / supplied packet | Validated URL or typed Markdown + original/attachment inputs | Explicit link-only or supplied coverage; no network retrieval unless requested. |
+
+For books/documents, support layout-preserving PDF extraction versus prose reflow, page markers, source-structure inspection without saving, and optional chapter/section generation. EPUB structure must come from actual publication navigation/headings rather than arbitrary text splits; MOBI/AZW3 conversion requires supported authorized input and appropriate tools. Keep a canonical full document plus derived linked sections when requested; derived views and asset references share the parent document's lifecycle and ownership, not unrelated source records. Do not bypass DRM or access controls.
+
+Screenshot parsing is not generic OCR alone. The extractor may yield multiple distinct DocumentPackets from one screenshot, and several screenshots may support one post. Separate evidence identity (exact image hash) from source identity (verified post ID or conservative provisional identity based on visible evidence). Merge only with sufficient evidence, retain uncertainty and unresolved cases, and never invent a missing year, author, post ID, quote or thread continuation. Audit ambiguous date attribution and screenshots associated with multiple posts; allow explicit reprocess/retry and review. A screenshot-derived post can later reconcile with a verified URL capture without duplicating the canonical post or losing its screenshot provenance.
+
+Optional extraction dependencies are capability-checked, e.g. Pandoc/ebook converters, PDF tools, ffmpeg, OCR, caption retrieval and transcription or vision providers. Model and language options are explicit and validated against the chosen installation's configured capabilities. No mandatory model or provider keys. Explicitly requesting an audio/video transcription or vision extraction profile authorizes the configured local computation; hosted provider egress and paid calls require the operator's prior explicit policy/approval and bounded budget. Automatic detection never triggers unapproved expensive processing. In particular, do not send local screenshots or book contents to a hosted model merely because a file is saved.
+
+## 3. Local batches and HTTP image submission
+
+### Local batches (MVP)
+
+A selected directory is an explicit recursive batch input. Discover supported regular files in deterministic order within selected roots, skip symlinks, hidden/system files and generated library/state paths, and report unsupported files. Do not expand unspecified directories or scan the entire machine. Accept several inputs in one command. Preserve meaningful relative paths, optional explicit tags and path-derived tags using the configured tag vocabulary; do not infer arbitrary sensitive folder names as tags.
+
+Use bounded per-item processing, stable input hashes and individual results. Deduplicate before expensive extraction; an explicit reprocess request binds the profile/options and processor identity. Repeating an unchanged input must not repeat completed work. Report saved, staged, duplicate, unsupported and failed counts. Cancellation preserves completed work; retry failed or uncertain inputs. No requirement for a separate batch-transfer protocol.
+
+### HTTP single-image input (MVP)
+
+A named remote profile selects an authenticated Docsrc endpoint. URL requests may be sent from the CLI to that endpoint. The HTTP capture API also accepts a single image as a bounded multipart or binary upload, with an explicit or automatic acquisition profile, admission policy, target collection and request ID. The dashboard exposes the same input. Validate the actual format and resource limits before processing; do not trust client paths, filenames or MIME headers. Write the exact bytes into a private server-generated intake/work directory, then invoke the same core acquisition function used for local file/directory ingestion. A screenshot may produce multiple posts. No separate parser, worker service, shared client filesystem or shell command constructed from user input is needed.
+
+Respect admission and authorized processing policy, including staging exact uploaded bytes before expensive extraction if requested. Return a durable receipt and report processing status through the shared core. Retrying the same request with the same bytes is idempotent; a changed request under the same ID conflicts. Clean temporary bytes only when their final disposition is verified. Use the server's configured tools and credentials. Scope all operations to authorized collections, never send model credentials in capture requests, and never silently fall back to saving locally after a failed or uncertain remote request.
+
+### Remote file and directory transfer (post-MVP)
+
+Defer generalized CLI file uploads, recursive remote directory submission, upload manifests spanning many files, resumable/chunked large transfers and remote batch progress. These can later reuse the same per-item admission and acquisition contract. For now, the CLI supports full local file/directory processing and remote URL submission; callers can submit individual supported images directly through HTTP. A local CLI may use the same single-item HTTP operations when its installation service is active. Operations not yet exposed through the service may be performed directly with the service stopped; never introduce a competing writer.
+
+## 4. Common results, metadata and maintenance
+
+One acquired input can produce zero, one or many documents. All producers return typed finalized document packets, coverage, evidence links and bounded diagnostic results. The common persistence core owns source/version identity, deduplication, approval, generated paths, shared assets, deletion, and optional delivery. Preserve both meaningful source identity and exact input/artifact hashes; unchanged repeats do not trigger redundant extraction, notes or delivery events. A changed extraction result or source revision may be a new version, with provenance and the review rules defined in the core. Never make acquisition handlers independently write the permanent library or maintain their own registry.
+
+Provide explicit inspect/reprocess/retry commands or options for books, documents, screenshot extraction and transcripts. Offer a cheap library metadata/index reconciliation operation that does not re-run OCR, transcription, vision or source retrieval. Provide author/year views, tag indexing, counts/diagnostics and author/timeline/filtered exports as shared registry/library functions. Generated views are rebuildable. Local personal and remote headless profiles have the same acquisition and maintenance semantics; no downstream consumer is required.
+
+Acceptance includes synthetic fixtures for each required local format/profile, multi-post and overlapping screenshots (including incomplete date/identity evidence), source-derived EPUB chapters and PDF outlines, transcript/caption coverage, missing dependencies, duplicate input skipping, selective reprocessing, tag attribution, shared-asset deletion, local batch partial failure/retry, and a single JPEG/PNG HTTP upload proving exact bytes, server-side screenshot parsing, receipt replay and optional downstream delivery. Remote bulk/file-transfer protocols are not MVP gates. Exercise model-dependent paths with deterministic adapters/fixtures; real provider/model use is separately configured and commissioned.

@@ -1,0 +1,131 @@
+"""Document producers share these values; no persistence or transport dependency."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
+import hashlib
+import json
+import re
+from typing import Literal
+
+from docsrc.acquisition.network import clean_url
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def fingerprint(value: object) -> str:
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+
+
+class AdmissionPolicy(StrEnum):
+    STAGE = "stage"
+    AUTO_SAVE = "auto_save"
+    CLASSIFY = "classify"
+
+
+@dataclass(frozen=True)
+class SourceIdentity:
+    namespace: str
+    external_id: str
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", self.namespace):
+            raise ValueError("invalid source namespace")
+        if not self.external_id.strip() or len(self.external_id.encode()) > 2048 or any(ord(c) < 32 for c in self.external_id):
+            raise ValueError("invalid source identity")
+
+
+@dataclass(frozen=True)
+class DocumentMetadata:
+    title: str
+    source_url: str | None = None
+    authors: tuple[str, ...] = ()
+    published_at: str | None = None
+    tags: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.title.strip() or len(self.title.encode()) > 4096:
+            raise ValueError("invalid title")
+        if self.source_url is not None:
+            object.__setattr__(self, "source_url", clean_url(self.source_url))
+        if len(self.authors) > 256 or len(self.tags) > 100:
+            raise ValueError("metadata count exceeds limit")
+        if any(len(s.encode()) > 512 for s in (*self.authors, *self.tags)):
+            raise ValueError("metadata exceeds limit")
+
+
+@dataclass(frozen=True)
+class Artifact:
+    role: str
+    name: str
+    media_type: str
+    data: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", self.role):
+            raise ValueError("invalid artifact role")
+        if (not self.name or self.name.startswith(".") or "/" in self.name
+                or "\\" in self.name or len(self.name.encode()) > 180
+                or any(ord(c) < 32 or ord(c) == 127 for c in self.name)):
+            raise ValueError("expected a logical artifact name, not a filesystem path")
+        if not isinstance(self.data, bytes) or not self.data:
+            raise ValueError("expected nonempty artifact bytes")
+        if not re.fullmatch(r"[\w.+-]+/[\w.+-]+", self.media_type):
+            raise ValueError("invalid artifact media type")
+
+    @property
+    def digest(self) -> str:
+        return sha256(self.data)
+
+    def manifest(self) -> dict[str, str | int]:
+        return {"role": self.role, "name": self.name, "media_type": self.media_type,
+                "sha256": self.digest, "bytes": len(self.data)}
+
+
+@dataclass(frozen=True)
+class Provenance:
+    producer: str
+    observed_at: datetime
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.producer or self.observed_at.utcoffset() is None:
+            raise ValueError("provenance needs a producer and timezone-aware observation time")
+
+
+Coverage = Literal["metadata_only", "feed_item_only", "bibliographic_record",
+                   "bookmark", "excerpt", "partial", "full_text", "transcript", "image"]
+
+
+@dataclass(frozen=True)
+class DocumentPacket:
+    identity: SourceIdentity
+    metadata: DocumentMetadata
+    markdown: bytes = field(repr=False)
+    assets: tuple[Artifact, ...]
+    coverage: Coverage
+    provenance: Provenance
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.markdown, bytes) or not self.markdown.decode("utf-8").strip():
+            raise ValueError("expected nonempty UTF-8 Markdown")
+        if len({(a.role, a.name) for a in self.assets}) != len(self.assets):
+            raise ValueError("duplicate artifact role/name")
+        if self.coverage not in {"metadata_only", "feed_item_only", "bibliographic_record",
+                                 "bookmark", "excerpt", "partial", "full_text", "transcript", "image"}:
+            raise ValueError("invalid document coverage")
+
+
+@dataclass(frozen=True)
+class AcquisitionRequest:
+    locator: str
+    profile: str = "auto"
+    evidence: tuple[Artifact, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "locator", clean_url(self.locator))
+        if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", self.profile):
+            raise ValueError("invalid acquisition profile")

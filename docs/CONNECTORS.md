@@ -1,0 +1,122 @@
+# Docsrc source connector and document producer contract
+Normative adapter contract. See [design](DESIGN.md).
+
+## 1. One scheduler; optional adapters
+
+A source connector discovers new or changed documents from a configured source. It is an optional adapter inside Docsrc, not a separately installed service with its own scheduler or database. The same application can be used without any connectors. In service mode the scheduler invokes due instances; the CLI can invoke that same poll path once. External producers can submit a document packet or a retrieval request through the authenticated API or local CLI without implementing a polling adapter.
+
+Start with a static registry of trusted, reviewed Python adapters. Do not add runtime code upload, a plugin execution platform, arbitrary scripts or a generic rule engine. Each kind exposes a typed configuration model and derived JSON schema, label/description, contract version, supported initial collection/acquisition modes, capability/availability, named secret references and optional bounded connectivity probe. The dashboard renders that schema and validates with the core; no separately maintained validation DSL.
+
+~~~python
+class AdmissionPolicy(StrEnum):
+    STAGE = "stage"
+    AUTO_SAVE = "auto_save"
+    CLASSIFY = "classify"  # reserved; stages until supported
+
+class SourceConnector(Protocol):
+    kind: ClassVar[str]
+    config_model: ClassVar[type[BaseModel]]
+    contract_version: ClassVar[int]
+
+    def poll(self, config: BaseModel, context: PollContext) -> PollResult: ...
+
+@dataclass(frozen=True)
+class PollContext:
+    instance_id: str
+    cursor: JsonValue | None
+    started_at: datetime
+    deadline: datetime
+    limits: PollLimits
+    fetch: ScopedFetcher
+    secrets: ScopedSecrets
+
+@dataclass(frozen=True)
+class Discovery:
+    provider_item_id: str
+    revision_key: str
+    observed_at: datetime
+    identity: SourceIdentity
+    metadata: DocumentMetadata
+    admission: AdmissionPolicy
+    input: AcquisitionRequest | DocumentPacket
+    change: Literal["upsert", "unavailable", "retracted"] = "upsert"
+
+@dataclass(frozen=True)
+class PollResult:
+    items: tuple[Discovery, ...]
+    next_cursor: JsonValue | None
+    coverage: Literal["complete_window", "provider_window", "continuation"]
+~~~
+
+These are illustrative Python interfaces; concrete validated models must satisfy the contract. Use Python typing pragmatically, with runtime validation at boundaries. Core document and acquisition types are shared with manual capture, not connector-specific wire subclasses. AcquisitionRequest describes a validated source locator or explicitly supplied input and allowed acquisition profile; DocumentPacket contains finalized UTF-8 Markdown, typed originals/attachments, source identity, metadata, coverage and provenance. An adapter can return a complete packet directly or a cheap discovery/locator for later acquisition. A metadata-only feed item or PMID is a complete *representation of that metadata record*, not a full-text article. Its producer renders its Markdown; the core saves the same generic packet used for any other source. Never implement per-source persistence or deletion inside the core scheduler.
+
+Do not fetch/transcribe expensive content before approval unless explicitly configured and authorized. Shared acquisition functions can normalize authorized input directly without a database, permanent write, independent ledger or CLI subprocess. Connector methods return bounded values; they never save files into the permanent library, invoke consumers, commit the registry or decide domain analysis. Provider retractions are observations for review or a declared policy, not automatic permission to destroy a saved document. Disappearance from a feed is not deletion evidence.
+
+## 2. Per-item policy and configuration
+
+Each persisted instance has a stable ID, kind, label, logical collection, enabled/paused state, interval, validated per-kind settings, default admission policy, acquisition preferences/budget, initial collection choice, named secret references and config revision. Runtime state (cursor, due time, lease epoch, last attempt/success, failure count, coverage, counts and safe error code) is separately managed by the scheduler.
+
+Connector-owned rules resolve admission for each discovery, not just each instance. A Twitter adapter may auto-save one author's posts, stage another author's posts and request future classification for a third. Reddit rules may distinguish accounts, subreddits or item types. The core receives only the resolved policy and enforces its own authorization/sensitivity constraints. No hardcoded author rules in the generic scheduler. Rules apply prospectively; existing staged/discarded observations do not auto-promote on replay. Classify stages until the optional classifier is authorized and available, and failures leave the item staged.
+
+Example portable connector configuration:
+
+~~~toml
+[[instance]]
+id = "newsletters"
+kind = "rss"
+collection = "reference"
+interval_seconds = 3600
+initial_mode = "from_now"
+admission_default = "stage"
+[instance.settings]
+endpoint = "https://example.org/feed"
+acquisition = "fetch_link"
+[instance.settings.author_policies]
+"Trusted Author" = "auto_save"
+"Other Author" = "stage"
+
+[[instance]]
+id = "paper-watch"
+kind = "pubmed"
+collection = "reference"
+interval_seconds = 86400
+initial_mode = "backfill"
+backfill_days = 7
+admission_default = "stage"
+[instance.settings]
+query = "mitochondrial dysfunction[Title/Abstract]"
+~~~
+
+Initial collection is from now (provider-aware baseline), currently available window, or explicit bounded backfill if supported. Make limitations visible. RSS often only exposes a moving window; PubMed date granularity and provider limits are not exact timestamps. Acquisition settings (metadata, bookmark, link retrieval, available full content/captions, later paid transcription) are independent from admission. Never silently escalate. Use explicit budgets.
+
+SQLite is the sole runtime configuration authority; the CLI and dashboard invoke the same create/edit/control commands. A TOML export/import is portable, explicit and idempotent; importing a duplicate instance must not overwrite live edits without confirmation. Change label/interval/admission/acquisition rules with a config revision fence, without resetting cursor or promoting history. An identity-changing account/feed/query/collection change starts a new instance/generation with explicit initial cutoff. Pause/resume, run now/once, disable and bounded catch-up do not delete saved items. Optional connectivity test is a bounded read-only probe without checkpoint or admission side effects.
+
+## 3. Polling, identity and retry
+
+- The one scheduler leases due work atomically in the shared SQLite registry, with epoch and config revision, bounded deadlines and retry. Perform network reads outside write transactions. Revalidate lease/revision before persisting anything. On a laptop without the server, no recurring poll occurs; run-once uses the same lease and result handling.
+- Cursor is provider-owned, validated bounded JSON opaque to the scheduler. The adapter interprets paging, overlap, watermark and coverage. Persist a cursor only after every item has a durable recoverable intake disposition (staged, accepted, queued, duplicate, suppressed, etc.). Use one transaction for durable intake bookkeeping and cursor; filesystem preparations have recoverable intents. Failure/capacity pressure leaves previous checkpoint and visible incomplete coverage, not lost content.
+- Replay key uses stable collection, instance/generation, provider item ID and revision key; observation time and changing admission policy are not content identity. Same key with changed immutable content conflicts. Core verifies canonical source identity and content hash, deduplicates across watchers and preserves all observation provenance. Use provider-native identities and verified aliases; no guessed cross-provider identity merges.
+- Complete_window is complete only for the declared window. Provider_window is limited to the provider's exposed results. Continuation is a safe persisted page and does not mark a full search complete; schedule another bounded page. Empty successful results are distinct from failed or incomplete polling.
+- Typed safe errors: temporary/unavailable, rate-limited with bounded retry-after, credential required, invalid configuration, unsupported, budget exceeded and incomplete. Retry/backoff and visible operator-action status; persistent auth/config failures pause/throttle as appropriate. Coalesce notifications. No secret-bearing errors or fabricated successful coverage.
+- Use scoped fetchers and explicit approved hosts/schemes with DNS/public-address checks at connection time, bounded redirect and byte/request/time policies, TLS and credential isolation. No private-address SSRF, arbitrary shell commands, unrestricted host paths or source text execution. Authenticated adapters use authorized APIs/feeds with scoped secret references. Native extraction tools have their own limits and egress restrictions.
+
+Integration acceptance: add a fake adapter with its own model and opaque cursor without changing scheduler dispatch. Exercise mixed admission flags in one batch, replay with changed policy, partial pages, failure before checkpoint, expired lease/config change and restart, capacity backpressure, exact metadata/bytes and cross-connector deduplication. Verify that CLI run-once and persistent service invoke the same implementation. Test representative RSS/PubMed fixtures, source identity, exact provider records and truthful coverage.
+
+## 4. Connector catalogue
+
+These are possible adapters, not promises of unrestricted provider access. Start with RSS/Atom and PubMed plus generic manual/supplied capture; prioritize actual use rather than implementing every provider.
+
+| Kind | Configuration / discovery | Acquisition after admission | Priority |
+|---|---|---|---|
+| RSS / Atom | Authorized HTTPS feed, optional author policies | Render item Markdown and retain exact feed bytes; link acquisition or explicit bookmark | MVP |
+| PubMed | Saved query, bounded date overlap/backfill | Bibliographic record Markdown, exact XML, permitted abstract/full-text link | MVP |
+| Substack/newsletters | Authorized publication/feed or subscriber capture | Feed preview, article, supplied authorized content | Reuse RSS |
+| YouTube channel/playlist | Channel, feed, video ID | Caption retrieval, language/coverage/provenance; no empty transcript claims | First feed extension |
+| Podcast | RSS/video feed, episode/enclosure ID | Published transcript or captions; optional bounded audio/transcription under explicit policy | Feed first; audio later |
+| X/Twitter | Authorized account/list/query with author policy | Focal post, permitted thread and media; preserve native status identity | Later, authorized |
+| Reddit | Account/subreddit/query and per-item policy | Focal post and separately identified comment/thread context | Later, authorized |
+| Paper/preprint | arXiv, journal feeds, Crossref/OpenAlex | Metadata/abstract, verified DOI/PMID, permitted PDF | Use-driven |
+| Official releases/filings | Agency/issuer/release feed | Published report, filing, transcript | Use-driven; not financial price data |
+| Other document producers | Authorized newsletter email, read-later export, watched folder, repository release feed, webhook | Supplied document/locator, bounded acquisition | Later; passive intake can use API/CLI |
+
+A new provider may share extraction utilities with other adapters. It must not add a second scheduler, database or lifecycle. Expensive transcription, paid/private scraping, a general-purpose rule engine and LLM assessment are not dependencies of this contract or MVP.

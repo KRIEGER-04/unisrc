@@ -1,0 +1,101 @@
+{
+  "schema": "CaptureCapabilities/v2",
+  "capture_only": true,
+  "protocol_versions": [
+    1,
+    2
+  ],
+  "destinations": [
+    "fixture.reference",
+    "other.reference"
+  ],
+  "destination_profiles": [
+    {
+      "id": "fixture.reference",
+      "kind": "reference",
+      "profiles": [
+        "explicit_bookmark",
+        "browser_snapshot",
+        "https_plain_text",
+        "https_html",
+        "https_pdf",
+        "public_focal_post",
+        "public_caption_track"
+      ],
+      "sensitivity": [
+        "public",
+        "restricted",
+        "unknown"
+      ],
+      "acquisition_policies": [
+        "none",
+        "server_if_allowed"
+      ]
+    },
+    {
+      "id": "other.reference",
+      "kind": "reference",
+      "profiles": [
+        "explicit_bookmark",
+        "browser_snapshot",
+        "https_plain_text",
+        "https_html",
+        "https_pdf",
+        "public_focal_post",
+        "public_caption_track"
+      ],
+      "sensitivity": [
+        "public",
+        "restricted",
+        "unknown"
+      ],
+      "acquisition_policies": [
+        "none",
+        "server_if_allowed"
+      ]
+    }
+  ],
+  "dashboard_path": "/capture",
+  "inputs": [
+    "text",
+    "utf8_text_file",
+    "explicit_bookmark",
+    "browser_snapshot"
+  ],
+  "acquisition_policies": [
+    "none",
+    "server_if_allowed"
+  ],
+  "retrieval_profiles": [
+    "https_html",
+    "https_pdf",
+    "https_plain_text",
+    "public_caption_track",
+    "public_focal_post"
+  ],
+  "processing_states": [
+    "queued",
+    "leased",
+    "registered",
+    "needs_review",
+    "needs_reconciliation",
+    "failed",
+    "dismissed",
+    "blocked_clinical"
+  ],
+  "limits": {
+    "selection_bytes": 65536,
+    "snapshot_bytes": 1048576,
+    "request_bytes": 2097152,
+    "metadata_fields": 20
+  },
+  "stage": true,
+  "status": "CaptureStatus/v2",
+  "assessment": "SourceAssessment/v1",
+  "retrieval": "destination_policy",
+  "provider_fallbacks": {
+    "tweet": "visible_snapshot_or_authorized_native_import",
+    "youtube": "retry_or_review_retained_input",
+    "pdf": "authorized_native_import"
+  }
+}

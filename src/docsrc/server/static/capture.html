@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Docsrc</title><link rel="stylesheet" href="/capture.css">
+<main><h1>Docsrc</h1>
+<form id="connect"><label>Access token <input id="token" type="password" required autocomplete="off"></label> <button>Connect</button></form>
+<p role="status" id="status"></p>
+<section id="dashboard" hidden>
+<header class="toolbar"><nav aria-label="Dashboard sections">
+<button type="button" data-panel="capture-page" aria-pressed="true">Capture &amp; staging</button>
+<button type="button" data-panel="library-page" aria-pressed="false" class="review-only">Save history</button>
+<button type="button" data-panel="connectors-page" aria-pressed="false" class="review-only">Connectors</button>
+<button type="button" data-panel="operations-page" aria-pressed="false">Operations &amp; inbox</button>
+</nav><button id="logout">Sign out</button></header>
+<section id="capture-page" class="dashboard-page">
+<form id="capture" hidden>
+<h2>Capture</h2>
+<label>Destination <select id="dest"></select></label>
+<label>Input <select id="kind"><option value="text">Text</option><option value="url">Retrieve URL</option><option value="bookmark">Bookmark URL</option></select></label>
+<p><label>Content or URL <textarea id="content" required rows="5" cols="50"></textarea></label></p>
+<label>Sensitivity <select id="sensitivity"><option>unknown</option><option>public</option><option>restricted</option></select></label>
+<label>Handling <select id="handling"><option value="retain">Retain</option><option value="stage">Stage for review</option></select></label>
+<label>Confidence <select id="confidence"><option>unassessed</option><option>low</option><option>medium</option><option>high</option></select></label>
+<button>Submit</button></form>
+<h2>Captures</h2>
+<form id="filters"><label>Destination filter <select id="destination"></select></label>
+<label>Disposition <select id="disposition"><option value="">All</option><option>staged</option><option>retained</option><option>filtered</option></select></label>
+<label>Processing state <select id="state"><option value="">All</option><option>queued</option><option>leased</option><option>needs_review</option><option>failed</option><option>needs_reconciliation</option><option>registered</option><option>dismissed</option><option>blocked_clinical</option></select></label>
+<button id="refresh">Refresh</button></form>
+<div id="bulk" class="toolbar" hidden></div>
+<div id="results" class="rows"></div><div id="review" class="detail"></div><button id="next" hidden>Next captures</button>
+</section>
+<section id="library-page" class="dashboard-page" hidden>
+<h2>Save history</h2>
+<form id="library-filters" class="toolbar">
+<label>Destination <select id="library-destination"></select></label>
+<label>Connector ID <input id="library-connector" placeholder="Any connector" maxlength="128"></label>
+<label>Keyword (metadata) <input id="library-keyword" maxlength="200"></label>
+<label>Sort <select id="library-order"><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select></label>
+<button>Search</button></form>
+<div id="library-results" class="rows"></div><button id="library-next" hidden>Next sources</button><div id="library-detail" class="detail"></div>
+</section>
+<section id="connectors-page" class="dashboard-page" hidden><h2>Source connectors</h2>
+<p id="scheduler-health"></p><div id="connector-list" class="rows"></div><div id="connector-editor" class="detail"></div>
+</section>
+<section id="operations-page" class="dashboard-page" hidden><section id="ops"></section><section id="inbox"></section></section>
+</section></main><script src="/capture.js" defer></script></html>

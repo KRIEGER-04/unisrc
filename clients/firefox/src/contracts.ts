@@ -1,0 +1,467 @@
+/* Browser-facing contract boundary. v1 is the inspected API; v2 follows Unisink CaptureRequest/v2 and CaptureStatus/v2. */
+export const LIMITS = { url: 2048, title: 512, note: 2000, selection: 65536, snapshot: 1048576, request: 2097152, text: 16384 } as const;
+export const DATA_TYPES = ['authenticationInfo', 'browsingActivity', 'websiteContent', 'personallyIdentifyingInfo', 'personalCommunications', 'financialAndPaymentInfo', 'healthInfo', 'locationInfo', 'searchTerms'];
+export const ID = /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/;
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const MODES = ['auto', 'url', 'bookmark', 'page', 'selection', 'content', 'paired'] as const;
+export type Mode = typeof MODES[number];
+export type Sensitivity = 'unknown' | 'restricted' | 'public';
+export type Acquisition = 'none' | 'server_if_allowed';
+export type Profile = 'article' | 'tweet' | 'youtube' | 'pdf' | 'community' | 'generic' | 'content';
+export type Intent = 'auto' | 'link_only' | 'page' | 'selection' | 'content_only';
+export type Scope = 'article_extract' | 'visible_post' | 'selection' | 'content_only';
+export type Confidence = 'unassessed' | 'low' | 'medium' | 'high';
+export type Handling = 'retain' | 'stage';
+export type Snapshot = {
+    scope: Scope;
+    format: 'text' | 'markdown';
+    content: string;
+    extractor: string;
+    extractor_version: string;
+    truncated: boolean;
+    warnings: string[];
+};
+export type Metadata = {
+    title?: string;
+    language?: string;
+    author?: string;
+    published_at?: string;
+    source_id?: string;
+    canonical_url?: string;
+};
+export type Observation = {
+    locator?: string;
+    observed_at: string;
+    profile_hint: Profile;
+    metadata: Metadata;
+    snapshot?: Snapshot;
+    warnings: string[];
+    privateSignals: boolean;
+};
+export type Target = {
+    tabId?: number;
+    url?: string;
+    title?: string;
+    mode: Mode;
+    error?: string;
+    privateSignals?: boolean;
+    observation?: Observation;
+    linkTarget?: boolean;
+    selectionAvailable?: boolean;
+};
+export type Options = {
+    base: string;
+    development: boolean;
+    dashboardPath: string;
+    destination: string;
+    publicDefault: boolean;
+};
+export type Destination = {
+    id: string;
+    label: string;
+    profiles: Profile[];
+    intents: Intent[];
+    acquisition: Acquisition[];
+    assessment: boolean;
+    handling: Handling[];
+    sensitivity: Sensitivity[];
+    mechanisms?: string[];
+    suppliedText?: boolean;
+};
+export type Bounds = {
+    url: number;
+    title: number;
+    note: number;
+    selection: number;
+    snapshot: number;
+    request: number;
+    text: number;
+    metadataFields?: number;
+};
+export type Capabilities = {
+    version: 1 | 2;
+    destinations: Destination[];
+    limits: Bounds;
+    dashboardPath?: string;
+};
+export type Draft = {
+    destination: string;
+    mode: Mode;
+    sensitivity: Sensitivity;
+    acquisition: Acquisition;
+    note: string;
+    tags: string[];
+    confidence: Confidence;
+    rationale: string;
+    handling: Handling;
+    observation: Observation;
+    confirmed: boolean;
+};
+export type Envelope = {
+    schema_version: 1 | 2;
+    capture_id: string;
+    source_channel: 'firefox';
+    submitted_at: string;
+    requested_destination: string;
+    sensitivity: Sensitivity;
+    context: {
+        user_note?: string;
+        tags: string[];
+    };
+    items: Record<string, unknown>[];
+};
+export type Receipt = {
+    id: string;
+    destination: string;
+    principal?: string;
+    request_key?: string;
+    received_at?: string;
+    items: {
+        id: string;
+        client_id: string;
+        kind?: string;
+        state: string;
+        reason?: string | null;
+        version_id?: string | null;
+        handling_intent?: Handling;
+        user_assessment?: {
+            confidence: Confidence;
+            rationale?: string;
+        };
+        coverage?: string | null;
+        retrieval_state?: string;
+        delivery_state?: string;
+        reference_state?: string;
+        disposition?: string;
+        retention?: string;
+        native_commit_verified?: boolean;
+        already_saved?: boolean;
+        retryable?: boolean;
+        payload_available?: boolean;
+        accepted_scope?: string;
+        updated_at?: string;
+        revision?: number | null;
+        publication_state?: string;
+    }[];
+};
+export function fail(message: string): never { throw new Error(message); }
+export const byteLength = (s: string) => new TextEncoder().encode(s).length;
+export function utf8Cut(s: string, n: number): string { let size = 0, out = ''; for (const ch of s) {
+    size += byteLength(ch);
+    if (size > n)
+        break;
+    out += ch;
+} return out; }
+export function obj(v: unknown): Record<string, unknown> { if (!v || typeof v !== 'object' || Array.isArray(v))
+    fail('Invalid structured data.'); return v as Record<string, unknown>; }
+export function str(v: unknown, max: number, allowEmpty = false): string { if (typeof v !== 'string' || (!allowEmpty && !v.trim()) || byteLength(v) > max || /\u0000|[\uD800-\uDFFF]/u.test(v))
+    fail('Invalid or oversized text field.'); return v; }
+function enumValue<T extends string>(v: unknown, allowed: readonly T[]): T { if (typeof v !== 'string' || !allowed.includes(v as T))
+    fail('Unsupported value.'); return v as T; }
+function enumList<T extends string>(v: unknown, allowed: readonly T[]): T[] { if (!Array.isArray(v) || v.length > allowed.length || new Set(v).size !== v.length)
+    fail('Invalid advertised capabilities.'); return v.map(x => enumValue(x, allowed)); }
+export function safeId(v: unknown): string { if (typeof v !== 'string' || !ID.test(v))
+    fail('Invalid identifier.'); return v; }
+export function uuid(v: unknown): string { if (typeof v !== 'string' || !UUID.test(v))
+    fail('Invalid receipt identifier.'); return v; }
+export function iso(v: unknown): string { const s = str(v, 64); if (!/^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(s) || !Number.isFinite(Date.parse(s)))
+    fail('Invalid observation time.'); return s; }
+export function baseUrl(raw: string, development: boolean): string {
+    if (typeof raw !== 'string' || !raw || raw !== raw.trim() || !/^https?:\/\//i.test(raw) || /[\s\\?#%]/u.test(raw))
+        fail('Enter a clean HTTPS server base URL without query, fragment or escapes.');
+    let u: URL;
+    try {
+        u = new URL(raw);
+    }
+    catch {
+        fail('Invalid server URL.');
+    }
+    if (u.username || u.password || !u.hostname || !(u.protocol === 'https:' || development && u.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(u.hostname)))
+        fail('HTTPS is required; HTTP is only allowed on explicit loopback development.');
+    if (/\/\.{1,2}(?:\/|$)/.test(raw) || !/^\/[A-Za-z0-9_./~-]*$/.test(u.pathname))
+        fail('Invalid API base path.');
+    return u.origin + u.pathname.replace(/\/+$/, '');
+}
+export function permissionPattern(base: string): string { const u = new URL(base); return `${u.protocol}//${u.hostname}/*`; }
+export function dashboardUrl(base: string, path: string): string | undefined { if (!path)
+    return undefined; if (!/^\/[A-Za-z0-9_./~-]+$/.test(path) || path.startsWith('//') || path.split('/').some(s => s === '.' || s === '..'))
+    fail('Dashboard must be a same-origin absolute path without query or fragment.'); return new URL(base).origin + path; }
+export function validateOptions(v: unknown): Options { const o = obj(v); if (typeof o.development !== 'boolean' || typeof o.publicDefault !== 'boolean')
+    fail('Invalid settings.'); const base = baseUrl(str(o.base, 2048), o.development); const path = str(o.dashboardPath, 1024, true); dashboardUrl(base, path); return { base, development: o.development, dashboardPath: path, destination: o.destination === '' ? '' : safeId(o.destination), publicDefault: o.publicDefault }; }
+export function validateToken(v: unknown): string { if (typeof v !== 'string' || !/^[!-~]{32,256}$/.test(v))
+    fail('Expected a 32–256 character bearer credential.'); return v; }
+const privateKeys = new Set(['accesskey', 'apikey', 'auth', 'authorization', 'code', 'credential', 'key', 'password', 'passwd', 'secret', 'session', 'sessionid', 'sig', 'signature', 'token', 'jwt', 'state', 'ticket', 'sso', 'assertion', 'xamzcredential', 'xamzsignature', 'xamzsecuritytoken', 'xgoogsignature', 'xgoogcredential', 'policy', 'keypairid']);
+export function locator(raw: unknown): string {
+    const value = str(raw, LIMITS.url);
+    if (/[\s\\\u0000-\u001f\u007f]/u.test(value))
+        fail('Unsafe source URL.');
+    let u: URL;
+    try {
+        u = new URL(value);
+    }
+    catch {
+        fail('Source locator is not a valid URL.');
+    }
+    const host = u.hostname.toLowerCase().replace(/\.$/, '');
+    // Deliberately reject all IP literals, local names and private paths. The server must still validate DNS/redirects.
+    if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password || !host.includes('.') || /^[\d.]+$/.test(host) || host.includes(':') || /\.(?:local|localhost|internal|lan|home|test|invalid|onion)$/.test(host))
+        fail('Internal, credentialed or non-HTTP(S) source URL is unavailable. Use authorized content-only input.');
+    for (const component of [u.search, u.hash])
+        for (const pair of component.split(/[?&#;]/)) {
+            const key = pair.split('=')[0] || '';
+            let k: string;
+            try {
+                k = decodeURIComponent(key.replace(/\+/g, ' ')).toLowerCase().replace(/[^a-z0-9]/g, '');
+            }
+            catch {
+                fail('Malformed source URL.');
+            }
+            if (privateKeys.has(k) || /(token|signature|credential|secret)$/.test(k))
+                fail('Credential-bearing source URL is unavailable.');
+        }
+    let path: string;
+    try {
+        path = decodeURIComponent(u.pathname);
+    }
+    catch {
+        fail('Malformed source URL.');
+    }
+    if (/(?:^|\/)(?:login|log-in|signin|sign-in|oauth|sso|account|accounts|settings|inbox|messages|dm|direct|private|patient|patients|medical-records|checkout|reset-password|password-reset)(?:\/|$)/i.test(path) || /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/.test(value))
+        fail('Potentially private source locator is blocked. Use a permitted, redacted content-only input.');
+    if (byteLength(u.href) > LIMITS.url)
+        fail('Source URL exceeds the size limit.');
+    return u.href;
+}
+export const PROFILES = ['article', 'tweet', 'youtube', 'pdf', 'community', 'generic', 'content'] as const;
+export const INTENTS = ['auto', 'link_only', 'page', 'selection', 'content_only'] as const;
+export const ACQUISITIONS = ['none', 'server_if_allowed'] as const;
+export const SENSITIVITIES = ['unknown', 'restricted', 'public'] as const;
+export const CONFIDENCES = ['unassessed', 'low', 'medium', 'high'] as const;
+export const HANDLINGS = ['retain', 'stage'] as const;
+export function recognize(url: string): {
+    profile: Profile;
+    id?: string;
+} {
+    const u = new URL(url), host = u.hostname.toLowerCase();
+    if (['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(host)) {
+        const m = u.pathname.match(/^\/(?:[A-Za-z0-9_]{1,15}|i\/web)\/status\/([0-9]{1,25})(?:\/.*)?$/);
+        return m?.[1] ? { profile: 'tweet', id: m[1] } : { profile: 'community' };
+    }
+    if (['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'www.youtube-nocookie.com', 'youtu.be'].includes(host)) {
+        const id = host === 'youtu.be' ? u.pathname.slice(1) : u.pathname === '/watch' ? u.searchParams.getAll('v').find(v => v !== '') : /^\/(?:shorts|embed|live)\//.test(u.pathname) ? u.pathname.split('/').at(-1) : undefined;
+        return id && /^[\w-]{11}$/.test(id) ? { profile: 'youtube', id } : { profile: 'community' };
+    }
+    if (/\.pdf$/i.test(u.pathname))
+        return { profile: 'pdf' };
+    if (/(?:^|\.)(?:reddit\.com|discord\.com|discordapp\.com|discourse\.org|stackoverflow\.com)$/.test(host) || /\/(?:forum|forums|thread|threads|discussion|discussions)\//i.test(u.pathname))
+        return { profile: 'community' };
+    return { profile: 'generic' };
+}
+function referenceId(v: unknown): string { const id = safeId(v); if (/(?:^|[.:-])clinical(?:$|[.:-])/i.test(id))
+    fail('Clinical intake is disabled.'); return id; }
+export function legacyCapabilities(v: unknown): Capabilities { const o = obj(v); if (!Array.isArray(o.submit) || o.submit.length > 100)
+    fail('Invalid legacy client profile.'); if (o.capture_only !== true || !Array.isArray(o.review) || !Array.isArray(o.inbox) || o.review.length || o.inbox.length)
+    fail('Use a dedicated capture credential with no review or inbox grants.'); const ids = o.submit.map(referenceId); if (new Set(ids).size !== ids.length)
+    fail('Duplicate destinations.'); return { version: 1, destinations: ids.map(id => ({ id, label: id, profiles: [...PROFILES], intents: ['link_only', 'content_only'], acquisition: ['none'], assessment: false, handling: ['retain'], sensitivity: [...SENSITIVITIES] })), limits: { ...LIMITS } }; }
+const MECHANISMS = ['explicit_bookmark', 'browser_snapshot', 'https_plain_text', 'https_html', 'https_pdf', 'public_focal_post', 'public_caption_track'] as const;
+const INPUTS = ['text', 'utf8_text_file', 'explicit_bookmark', 'browser_snapshot'] as const;
+export function richCapabilities(v: unknown): Capabilities {
+    const o = obj(v);
+    if (o.schema !== 'CaptureCapabilities/v2' || o.status !== 'CaptureStatus/v2' || !Array.isArray(o.protocol_versions) || !o.protocol_versions.includes(2) || !Array.isArray(o.destinations) || o.destinations.length > 100 || !Array.isArray(o.destination_profiles))
+        fail('Unsupported capability protocol. No fallback attempted.');
+    // The server must positively assert that this credential is capture-only; missing is not safe.
+    if (o.capture_only !== true) fail('Server has not confirmed a capture-only credential. Install the credential-scope patch and reconnect with the dedicated token.');
+    const inputs = enumList(o.inputs, INPUTS), globalPolicies = enumList(o.acquisition_policies, ACQUISITIONS);
+    const retrieval = enumList(o.retrieval_profiles, MECHANISMS.slice(2));
+    enumList(o.processing_states, STATES);
+    if (typeof o.stage !== 'boolean' || o.assessment !== 'SourceAssessment/v1') fail('Invalid assessment/staging capability.');
+    const ids = o.destinations.map(referenceId);
+    if (new Set(ids).size !== ids.length || ids.length !== o.destination_profiles.length) fail('Contradictory destinations.');
+    const l = obj(o.limits), limits: Bounds = { ...LIMITS };
+    for (const [key, wire] of [['selection','selection_bytes'],['snapshot','snapshot_bytes'],['request','request_bytes']] as const) {
+        const n = l[wire]; if (typeof n !== 'number' || !Number.isSafeInteger(n) || n <= 0) fail('Missing or invalid server size limit.');
+        limits[key] = Math.min(n, LIMITS[key]);
+    }
+    if (typeof l.metadata_fields !== 'number' || !Number.isSafeInteger(l.metadata_fields) || l.metadata_fields < 0) fail('Invalid metadata field limit.');
+    limits.metadataFields = Math.min(20, l.metadata_fields);
+    const destinations: Destination[] = o.destination_profiles.map(v => {
+        const d = obj(v), id = referenceId(d.id);
+        if (!ids.includes(id) || d.kind !== 'reference') fail('Unauthorized or non-reference destination.');
+        const mechanisms = enumList(d.profiles, MECHANISMS), acquisition = enumList(d.acquisition_policies, ACQUISITIONS), sensitivity = enumList(d.sensitivity, SENSITIVITIES);
+        if (acquisition.some(p => !globalPolicies.includes(p)) || mechanisms.slice().some(p => p !== 'explicit_bookmark' && p !== 'browser_snapshot' && !retrieval.includes(p))) fail('Contradictory acquisition capabilities.');
+        const bookmark = mechanisms.includes('explicit_bookmark') && inputs.includes('explicit_bookmark');
+        const snapshot = mechanisms.includes('browser_snapshot') && inputs.includes('browser_snapshot');
+        const suppliedText = inputs.includes('text');
+        const intents: Intent[] = [];
+        if (bookmark || acquisition.includes('server_if_allowed')) intents.push('link_only');
+        if (snapshot) intents.push('page','selection');
+        if (snapshot || suppliedText || acquisition.includes('server_if_allowed')) intents.push('auto');
+        if (suppliedText) intents.push('content_only');
+        return { id, label: id, profiles: [...PROFILES], intents, acquisition, assessment: true, handling: o.stage ? ['retain','stage'] : ['retain'], sensitivity, mechanisms: mechanisms.filter(p => p !== 'explicit_bookmark' || bookmark).filter(p => p !== 'browser_snapshot' || snapshot), suppliedText };
+    });
+    if (new Set(destinations.map(d => d.id)).size !== ids.length) fail('Duplicate destinations.');
+    const advertised = new Set(destinations.flatMap(d => d.mechanisms || []).filter(p => p !== 'explicit_bookmark' && p !== 'browser_snapshot'));
+    if (retrieval.some(p => !advertised.has(p))) fail('Contradictory retrieval profiles.');
+    const dashboardPath = o.dashboard_path === undefined || o.dashboard_path === null ? undefined : str(o.dashboard_path,1024);
+    if (dashboardPath) dashboardUrl('https://example.org', dashboardPath);
+    return { version: 2, destinations, limits, dashboardPath };
+}
+export function retrievalAvailable(target: Destination, raw?: string): boolean {
+    if (!target.acquisition.includes('server_if_allowed') || !raw) return false;
+    let url: URL; try { url = new URL(locator(raw)); } catch { return false; }
+    return ['http:', 'https:'].includes(url.protocol) && !url.port;
+}
+export function validateObservation(value: unknown, limits: Bounds): Observation {
+    const o = obj(value), meta = obj(o.metadata);
+    const profile = enumValue(o.profile_hint, PROFILES);
+    const metadata: Metadata = {};
+    for (const key of ['title', 'language', 'author', 'published_at', 'source_id', 'canonical_url'] as const) {
+        if (meta[key] !== undefined)
+            metadata[key] = key === 'canonical_url' ? locator(meta[key]) : str(meta[key], key === 'title' ? limits.title : 128);
+    }
+    if (o.locator !== undefined) {
+        const u = locator(o.locator);
+        if (byteLength(u) > limits.url)
+            fail('URL exceeds server limit.');
+        const recognized = recognize(u);
+        if (['tweet', 'youtube'].includes(recognized.profile) && (profile !== recognized.profile || metadata.source_id !== recognized.id))
+            fail('Focal source identity mismatch.');
+        if ((profile === 'tweet' || profile === 'youtube') && recognized.profile !== profile)
+            fail('Invalid profile hint.');
+    }
+    else if (profile !== 'content')
+        fail('A web observation needs a safe locator.');
+    if (typeof o.privateSignals !== 'boolean' || !Array.isArray(o.warnings) || o.warnings.length > 20)
+        fail('Invalid observation warnings.');
+    let snapshot: Snapshot | undefined;
+    if (o.snapshot !== undefined) {
+        const s = obj(o.snapshot), scope = enumValue(s.scope, ['article_extract', 'visible_post', 'selection', 'content_only'] as const);
+        const format = enumValue(s.format, ['text', 'markdown'] as const);
+        if (typeof s.truncated !== 'boolean' || !Array.isArray(s.warnings) || s.warnings.length > 20)
+            fail('Invalid snapshot.');
+        if (scope === 'selection' && (format !== 'text' || s.truncated))
+            fail('Selection must be exact, untruncated text.');
+        snapshot = { scope, format, content: str(s.content, scope === 'selection' ? limits.selection : limits.snapshot), extractor: str(s.extractor, 80), extractor_version: str(s.extractor_version, 64), truncated: s.truncated, warnings: s.warnings.map(w => safeId(w)) };
+    }
+    return { ...(o.locator !== undefined ? { locator: locator(o.locator) } : {}), observed_at: iso(o.observed_at), profile_hint: profile, metadata, ...(snapshot ? { snapshot } : {}), warnings: o.warnings.map(w => safeId(w)), privateSignals: o.privateSignals };
+}
+export function envelope(input: unknown, caps: Capabilities, captureId: string, now: string): Envelope {
+    const d = obj(input);
+    if (d.confirmed !== true)
+        fail('Explicit confirmation is required.');
+    const destination = referenceId(d.destination), target = caps.destinations.find(x => x.id === destination);
+    if (!target)
+        fail('Destination is not authorized.');
+    const mode = enumValue(d.mode, MODES), sensitivity = enumValue(d.sensitivity, SENSITIVITIES), acquisition = enumValue(d.acquisition, ACQUISITIONS), confidence = enumValue(d.confidence, CONFIDENCES), handling = enumValue(d.handling, HANDLINGS);
+    if (typeof d.note === 'string' && (Array.from(d.note).length > LIMITS.note || byteLength(d.note) > caps.limits.note))
+        fail(`Capture reason exceeds 2000 characters or the server limit of ${caps.limits.note} UTF-8 bytes.`);
+    const note = str(d.note, caps.limits.note, true), rationale = str(d.rationale, caps.limits.note, true);
+    if (!Array.isArray(d.tags) || d.tags.length > 20)
+        fail('Use at most 20 valid tags.');
+    const tags = d.tags.map(safeId);
+    const obs = validateObservation(d.observation, caps.limits);
+    const hasSnapshot = !!obs.snapshot;
+    if (!target.sensitivity.includes(sensitivity))
+        fail('Sensitivity is not permitted.');
+    if (obs.privateSignals && (sensitivity === 'public' || acquisition !== 'none'))
+        fail('Potential private page: use restricted/unknown and snapshot-only.');
+    if (sensitivity !== 'public' && acquisition !== 'none' && mode !== 'url')
+        fail('Restricted/unknown captures default to snapshot-only. Use explicit URL-only if appropriate.');
+    if (mode === 'content' && (!hasSnapshot || obs.locator || obs.snapshot?.scope !== 'content_only' || acquisition !== 'none'))
+        fail('Content-only requires supplied text, no locator or retrieval.');
+    if (mode !== 'content' && !obs.locator)
+        fail('This mode needs a meaningful locator.');
+    if (mode === 'selection' && obs.snapshot?.scope !== 'selection')
+        fail('Select nonempty text first.');
+    if ((mode === 'page' || mode === 'paired') && !hasSnapshot)
+        fail('No snapshot prepared.');
+    if (mode === 'page' && obs.snapshot?.scope === 'content_only') fail('Page requires an observed snapshot.');
+    if (mode === 'paired' && obs.snapshot?.scope !== 'content_only')
+        fail('Paired manual input needs supplied text.');
+    if ((mode === 'url' || mode === 'bookmark') && hasSnapshot)
+        fail('Locator-only mode cannot include content.');
+    if (mode === 'bookmark' && acquisition !== 'none')
+        fail('Bookmark never retrieves.');
+    if (mode === 'url' && acquisition !== 'server_if_allowed')
+        fail('URL-only requests retrieval; use Bookmark to save just a locator.');
+    if (mode === 'auto' && sensitivity !== 'public')
+        fail('Unknown or restricted page: choose explicit previewed snapshot, selection or URL-only.');
+    if (mode === 'auto' && !hasSnapshot && acquisition === 'none')
+        fail('Auto has no snapshot; explicitly choose Bookmark or URL-only.');
+    if ((confidence !== 'unassessed' || rationale) && !target.assessment)
+        fail('Server cannot preserve human assessment.');
+    if (!target.handling.includes(handling))
+        fail('Server cannot preserve staging/handling intent.');
+    const intent: Intent = mode === 'bookmark' || mode === 'url' ? 'link_only' : mode === 'content' ? 'content_only' : mode === 'paired' ? 'auto' : mode;
+    if (!target.intents.includes(intent) || !target.acquisition.includes(acquisition) || !target.profiles.includes(obs.profile_hint))
+        fail('Requested capture/retrieval is not supported by this destination. No downgrade.');
+    if (caps.version === 2) {
+        if (acquisition === 'server_if_allowed' && !retrievalAvailable(target, obs.locator)) fail('Requested retrieval mechanism unavailable for this locator. Choose explicit snapshot or bookmark instead.');
+        if (mode === 'bookmark' && !target.mechanisms?.includes('explicit_bookmark')) fail('Bookmark unavailable.');
+        if ((mode === 'content' || mode === 'paired') && !target.suppliedText) fail('Supplied text unavailable.');
+        if (hasSnapshot && obs.snapshot?.scope !== 'content_only' && !target.mechanisms?.includes('browser_snapshot')) fail('Browser snapshot unavailable.');
+    }
+    let item: Record<string, unknown>;
+    if (caps.version === 1) {
+        if (confidence !== 'unassessed' || rationale || handling !== 'retain')
+            fail('Legacy protocol cannot preserve assessment or staging.');
+        if (mode === 'bookmark')
+            item = { item_id: '1', kind: 'url', locator: obs.locator };
+        else if (mode === 'content' && obs.snapshot && byteLength(obs.snapshot.content) <= caps.limits.text)
+            item = { item_id: '1', kind: 'text', text: obs.snapshot.content };
+        else
+            fail('Legacy server accepts explicit bookmarks or standalone text only.');
+    }
+    else {
+        const { source_id, ...metadata } = obs.metadata;
+        const wireMetadata: Record<string,string> = { ...metadata };
+        if (source_id && obs.profile_hint === 'tweet') wireMetadata.status_id = source_id;
+        if (source_id && obs.profile_hint === 'youtube') wireMetadata.video_id = source_id;
+        if (Object.keys(wireMetadata).length > (caps.limits.metadataFields ?? 20) || Object.values(wireMetadata).some(v => byteLength(v) > 512)) fail('Metadata exceeds server limit.');
+        const supplied = mode === 'content' || mode === 'paired';
+        const content = supplied ? { text: str(obs.snapshot?.content, caps.limits.text) } : obs.snapshot ? { snapshot: { ...obs.snapshot, extractor: safeId(obs.snapshot.extractor), warnings: [...new Set([...obs.snapshot.warnings, ...obs.warnings])].slice(0,20) } } : {};
+        if (!supplied && obs.snapshot && new Set([...obs.snapshot.warnings,...obs.warnings]).size > 20) fail('Too many provenance warnings.');
+        item = { item_id: '1', kind: 'web_capture', capture_intent: intent, acquisition_policy: acquisition, profile_hint: ['community','content'].includes(obs.profile_hint) ? 'generic' : obs.profile_hint, user_assessment: { confidence, ...(rationale ? { rationale } : {}) }, handling_intent: handling, ...(obs.locator ? { locator: obs.locator } : {}), observed_at: obs.observed_at, metadata: wireMetadata, ...content };
+        if (!target.assessment || (confidence === 'unassessed' && !rationale))
+            delete item.user_assessment;
+    }
+    const result: Envelope = { schema_version: caps.version, capture_id: uuid(captureId), source_channel: 'firefox', submitted_at: iso(now), requested_destination: destination, sensitivity, context: { ...(note.trim() ? { user_note: note } : {}), tags }, items: [item] };
+    if (byteLength(JSON.stringify(result)) > caps.limits.request)
+        fail('Serialized request exceeds server limit.');
+    return result;
+}
+const STATES = ['queued','leased','registered','needs_review','needs_reconciliation','failed','dismissed','blocked_clinical'] as const;
+function bool(v: unknown): boolean { if (typeof v !== 'boolean') fail('Invalid status flag.'); return v; }
+function nullable<T>(v: unknown, parse: (v: unknown) => T): T | null { return v === null ? null : parse(v); }
+export function receipt(value: unknown, destination: string, version: 1 | 2, expectedId?: string, expectedKey?: string, expectedItem = '1'): Receipt {
+    const o = obj(value), id = uuid(version === 2 ? o.capture_id : o.id);
+    if (expectedId && id !== expectedId) fail('Receipt ID mismatch.');
+    if (o.destination !== destination || !Array.isArray(o.items) || o.items.length !== 1) fail('Receipt does not match submission.');
+    if (version === 1) {
+        const principal = safeId(o.principal);
+        const items = o.items.map(v => { const i = obj(v); if (i.client_id !== expectedItem) fail('Unexpected receipt item.'); return { id: uuid(i.id), client_id: expectedItem, kind: enumValue(i.kind, ['url','text'] as const), state: enumValue(i.state, STATES), reason: i.reason == null ? null : safeId(i.reason), version_id: i.version_id == null ? null : uuid(i.version_id) }; });
+        return { id, destination, principal, items };
+    }
+    if (o.schema !== 'CaptureStatus/v2') fail('Unsupported status schema.');
+    const key = safeId(o.request_key);
+    if (expectedKey && key !== expectedKey) fail('Receipt request key mismatch.');
+    const items = o.items.map(v => {
+        const i = obj(v); if (i.client_item_id !== expectedItem) fail('Unexpected receipt item.');
+        const revision = nullable(i.revision, v => { if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) fail('Invalid revision.'); return v; });
+        return {
+            id: uuid(i.item_id), client_id: expectedItem, state: enumValue(i.processing_state, STATES),
+            reason: nullable(i.reason_code, safeId), version_id: nullable(i.source_version_id, uuid),
+            handling_intent: enumValue(i.handling_intent, HANDLINGS),
+            user_assessment: { confidence: enumValue(obj(i.assessment).confidence, CONFIDENCES) },
+            coverage: nullable(i.coverage, v => safeId(v)), accepted_scope: safeId(i.accepted_scope),
+            retrieval_state: enumValue(i.retrieval_state, ['requested','complete','failed','blocked','not_requested'] as const),
+            delivery_state: enumValue(i.delivery_state, ['not_released','not_configured','pending','quarantined','acknowledged','revoked','unavailable'] as const),
+            reference_state: enumValue(i.reference_state, ['saved','partially_saved','unknown','not_saved','staged','withdrawn','unavailable','vault_not_applicable'] as const),
+            disposition: enumValue(i.disposition, ['retained','staged','filtered'] as const),
+            retention: enumValue(i.retention, ['available','deleted','unavailable'] as const),
+            native_commit_verified: bool(i.native_commit_verified), already_saved: bool(i.already_saved), retryable: bool(i.retryable), payload_available: bool(i.payload_available),
+            updated_at: iso(i.updated_at), revision, publication_state: enumValue(i.publication_state, ['unknown'] as const),
+        };
+    });
+    return { id, destination, request_key: key, received_at: iso(o.received_at), items };
+}
