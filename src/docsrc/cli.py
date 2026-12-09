@@ -36,6 +36,7 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--preserve-layout", action="store_true", help="preserve PDF layout instead of prose reflow")
     save.add_argument("--page-markers", action="store_true", help="use explicit PDF page headings")
     save.add_argument("--sections", action="store_true", help="generate owned section Markdown from source structure")
+    save.add_argument("--vision-model", help="explicitly authorize one hosted OpenRouter call per semantic image, using provider/model")
     inspect = commands.add_parser("inspect", help="inspect local document structure without saving")
     inspect.add_argument("input", type=Path)
     inspect.add_argument("--profile", default="auto")
@@ -104,14 +105,16 @@ def save_inputs(library: Library, args: argparse.Namespace) -> int:
         for value in args.inputs:
             if value.lower().startswith(("https://", "http://")):
                 attempt(value, lambda: AcquisitionRequest(value, profile, tags=tags, reprocess=args.reprocess,
-                    preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections))
+                    preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections,
+                    vision_model=args.vision_model))
                 continue
             for item in discover(Path(value), excluded):
                 if item.error:
                     outcomes.append({"input": item.label, "status": "failed", "error": item.error})
                 else:
                     attempt(item.label, lambda: file_request(item.path, profile, tags, args.reprocess,
-                        preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections))
+                        preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections,
+                        vision_model=args.vision_model))
     except (CoreError, OSError) as exc:
         outcomes.append({"status": "failed", "error": str(exc)})
     if not outcomes:
@@ -132,6 +135,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "inspect":
             packet = produce(file_request(args.input.expanduser().absolute(), args.profile, (), False,
                                           preserve_layout=args.preserve_layout, page_markers=args.page_markers))
+            if isinstance(packet, tuple):
+                raise CoreError("inspect is for single local document or image representations")
             structure = next((json.loads(a.data) for a in packet.assets if a.role == "structure"), None)
             emit({"identity": asdict(packet.identity), "metadata": asdict(packet.metadata),
                   "coverage": packet.coverage, "structure": structure,

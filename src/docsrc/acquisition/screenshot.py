@@ -477,16 +477,16 @@ def quote_lines(text: str, prefix: str = "> ") -> list[str]:
     return out or [prefix.rstrip()]
 
 
-def render_screenshot_body(t: dict) -> list[str]:
-    lines = quote_lines(t["text"])
+def render_screenshot_body(t: dict, *, escape: Callable[[str], str] = lambda text: text) -> list[str]:
+    lines = quote_lines(escape(t["text"]))
 
     quoted = t.get("quoted_tweet")
 
     if quoted:
         qhandle = norm_handle(quoted.get("handle"))
         label = qhandle or quoted.get("author") or "quoted tweet"
-        lines += [">", f"> > [!quote] Quoting {label}"]
-        lines += quote_lines(quoted.get("text") or "", "> > ")
+        lines += [">", f"> > [!quote] Quoting {escape(label)}"]
+        lines += quote_lines(escape(quoted.get("text") or ""), "> > ")
 
         for m in quoted.get("media") or []:
             if not isinstance(m, dict):
@@ -495,7 +495,7 @@ def render_screenshot_body(t: dict) -> list[str]:
             vis = (m.get("visible_text") or "").strip()
             if desc or vis:
                 val = desc + (f" — {vis}" if vis else "")
-                lines += ["> >", f"> > **Media:** {val}"]
+                lines += ["> >", f"> > **Media:** {escape(val)}"]
 
     media = t.get("media") or []
 
@@ -507,7 +507,7 @@ def render_screenshot_body(t: dict) -> list[str]:
             desc = (m.get("description") or "").strip()
             vis = (m.get("visible_text") or "").strip()
             val = desc + (f" — visible text: {vis}" if vis else "")
-            lines.append(f"> - {val or m.get('type') or 'media'}")
+            lines.append(f"> - {escape(val or m.get('type') or 'media')}")
 
     conversation = t.get("conversation_context") or []
 
@@ -516,9 +516,9 @@ def render_screenshot_body(t: dict) -> list[str]:
         for i, c in enumerate(conversation):
             if not isinstance(c, dict):
                 continue
-            chandle = norm_handle(c.get("handle"))
-            cauthor = c.get("author")
-            when = c.get("timestamp_raw") or c.get("timestamp")
+            chandle = escape(norm_handle(c.get("handle")))
+            cauthor = escape(c.get("author") or "")
+            when = escape(c.get("timestamp_raw") or c.get("timestamp") or "")
 
             if cauthor and chandle:
                 who = f"**{cauthor} ({chandle})**"
@@ -535,13 +535,13 @@ def render_screenshot_body(t: dict) -> list[str]:
             if i:
                 lines.append(">")
             lines.append(f"> {who}")
-            for text_line in (c.get("text") or "").splitlines():
+            for text_line in escape(c.get("text") or "").splitlines():
                 lines.append(f"> {text_line}" if text_line else ">")
 
             cq = c.get("quoted_tweet") or None
             if cq:
                 qh = norm_handle(cq.get("handle"))
                 qlabel = qh or cq.get("author") or "quoted tweet"
-                lines += [">", f"> > [!quote] Quoting {qlabel}"]
-                lines += quote_lines(cq.get("text") or "", "> > ")
+                lines += [">", f"> > [!quote] Quoting {escape(qlabel)}"]
+                lines += quote_lines(escape(cq.get("text") or ""), "> > ")
     return lines

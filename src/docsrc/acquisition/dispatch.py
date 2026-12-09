@@ -14,6 +14,7 @@ from .supplied import bookmark
 from .web import website
 from .tweet import tweet
 from .tweet_identity import live_status_id
+from .images import IMAGE_MEDIA, image, screenshot
 
 
 class UnsupportedProfile(CoreError):
@@ -22,7 +23,7 @@ class UnsupportedProfile(CoreError):
 
 # Bump when a processor's output semantics change. Cache keys include the selected
 # profile and exact bytes/options, never just a filesystem name or modification time.
-PROCESSOR_REVISION = "4"
+PROCESSOR_REVISION = "5"
 
 FILE_PROFILES = {
     ".txt": "document", ".md": "document", ".markdown": "document",
@@ -35,6 +36,7 @@ FILE_PROFILES = {
 }
 
 FILE_MEDIA = {
+    **IMAGE_MEDIA,
     ".txt": "text/plain", ".md": "text/markdown", ".markdown": "text/markdown",
     ".pdf": "application/pdf", ".vtt": "text/vtt", ".html": "text/html", ".htm": "text/html",
     ".epub": "application/epub+zip", ".mobi": "application/x-mobipocket-ebook",
@@ -42,7 +44,8 @@ FILE_MEDIA = {
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
 
-IMPLEMENTED = frozenset({"bookmark", "website", "document", "subtitles", "tweet", "book"})
+IMPLEMENTED = frozenset({"bookmark", "website", "document", "subtitles", "tweet", "book", "image", "tweet-screenshot", "clipping"})
+MULTI_PROFILES = frozenset({"tweet-screenshot", "clipping"})
 
 
 def url_profile(locator: str) -> str:
@@ -94,6 +97,10 @@ def validate_request(request: AcquisitionRequest) -> str:
         raise UnsupportedProfile(f"{profile} acquisition is not implemented yet")
     if profile == "tweet":
         live_status_id(request.locator)
+    if request.vision_model is not None and profile not in MULTI_PROFILES:
+        raise ValueError("hosted vision is only used for explicit semantic screenshot profiles")
+    if profile in MULTI_PROFILES and not request.vision_model:
+        raise CoreError("semantic screenshot processing requires explicit --vision-model provider/model")
     suffix = PurePath(request.file.name).suffix.lower() if request.file else ""
     if (request.preserve_layout or request.page_markers) and suffix != ".pdf":
         raise ValueError("PDF layout and page markers require a local PDF")
@@ -116,7 +123,7 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
         "locator": request.locator, "file": request.file.manifest() if request.file else None,
         "evidence": [a.manifest() for a in request.evidence], "tags": request.tags,
         "preserve_layout": request.preserve_layout, "page_markers": request.page_markers,
-        "sections": request.sections,
+        "sections": request.sections, "vision_model": request.vision_model,
     })
 
 
@@ -126,12 +133,19 @@ def acquisition_cache_key(request: AcquisitionRequest, profile: str) -> str | No
         sid = live_status_id(request.locator)
         return request_fingerprint(replace(request, locator=f"https://x.com/i/status/{sid}"), profile)
     if request.file is not None:
+        if profile in MULTI_PROFILES or profile == "image":
+            # Rename alone does not justify rerunning image OCR or paid vision.
+            canonical_file = replace(request.file, name="image" + PurePath(request.file.name).suffix.lower())
+            return request_fingerprint(replace(request, file=canonical_file), profile)
         return request_fingerprint(request, profile)
     return None
 
 
-def produce(request: AcquisitionRequest) -> DocumentPacket:
+def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacket, ...]:
     profile = validate_request(request)
+    if profile in MULTI_PROFILES:
+        return tuple(replace(p, metadata=replace(p.metadata, tags=request.tags), assets=(*p.assets, *request.evidence))
+                     for p in screenshot(request, profile))
     if profile == "bookmark":
         assert request.locator is not None
         packet = bookmark(request.locator)
@@ -142,7 +156,9 @@ def produce(request: AcquisitionRequest) -> DocumentPacket:
         packet = tweet(request.locator)
     else:
         assert request.file is not None
-        if profile == "subtitles":
+        if profile == "image":
+            packet = image(request.file)
+        elif profile == "subtitles":
             packet = subtitles(request.file)
         elif profile == "book":
             packet = structured_document(request.file, book=True, preserve_layout=request.preserve_layout,

@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -71,7 +71,23 @@ CREATE TABLE IF NOT EXISTS acquisition_requests (
     id TEXT NOT NULL,
     binding TEXT NOT NULL,
     cache_key TEXT,
-    PRIMARY KEY (actor, collection, id)
+    parent_id TEXT,
+    ordinal INTEGER,
+    vision_attempted INTEGER NOT NULL DEFAULT 0 CHECK (vision_attempted IN (0,1)),
+    PRIMARY KEY (actor, collection, id),
+    UNIQUE (actor, collection, parent_id, ordinal),
+    FOREIGN KEY (actor, collection, parent_id) REFERENCES acquisition_requests(actor,collection,id),
+    CHECK ((parent_id IS NULL AND ordinal IS NULL) OR (parent_id IS NOT NULL AND ordinal >= 1))
+);
+CREATE TABLE IF NOT EXISTS acquisition_groups (
+    actor TEXT NOT NULL,
+    collection TEXT NOT NULL,
+    id TEXT NOT NULL,
+    work_id TEXT UNIQUE,
+    plan TEXT NOT NULL,
+    completed_at TEXT,
+    PRIMARY KEY (actor, collection, id),
+    FOREIGN KEY (actor,collection,id) REFERENCES acquisition_requests(actor,collection,id)
 );
 CREATE INDEX IF NOT EXISTS acquisition_cache ON acquisition_requests(collection,cache_key);
 CREATE TABLE IF NOT EXISTS observations (
