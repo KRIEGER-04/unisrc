@@ -20,7 +20,7 @@ MAX_RUN_SECONDS = 600
 
 def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[str,...],*,
                  since: str | None=None,until: str | None=None,page_size: int=20,max_pages: int=1,
-                 cursor: str | None=None,include_replies: bool=False,media: str="images",
+                 cursor: str | None=None,include_replies: bool=False,include_thread: bool=True,media: str="images",
                  image_max_bytes: int=8*1024**2,video_max_bytes: int=25*1024**2,
                  admission: AdmissionPolicy=AdmissionPolicy.AUTO_SAVE) -> dict:
     if not 1<=len(authors)<=MAX_AUTHORS:
@@ -39,8 +39,9 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
     end=bound_date(until,default=now)
     if begin>=end:
         raise ValueError("since must precede until (exclusive)")
-    actor.require(collection,save=admission==AdmissionPolicy.AUTO_SAVE,
-                  stage=admission!=AdmissionPolicy.AUTO_SAVE)
+    actor.require(collection,save=admission==AdmissionPolicy.AUTO_SAVE)
+    if admission!=AdmissionPolicy.AUTO_SAVE and not actor.can_stage:
+        raise CoreError("staging is not authorized")
     library.recover()
     library.require_promotion_fence(collection)
     deadline=time.monotonic()+MAX_RUN_SECONDS
@@ -61,7 +62,7 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
             visited.add(current)
             try:
                 page=fetch_page(url,begin=begin,end=end,count=page_size,cursor=current,
-                    include_replies=include_replies,media=media,image_max_bytes=image_max_bytes,
+                    include_replies=include_replies,include_thread=include_thread,media=media,image_max_bytes=image_max_bytes,
                     video_max_bytes=video_max_bytes)
             except (OSError,ValueError,CoreError):
                 report["error"]="timeline page unavailable or invalid; retry this cursor"
