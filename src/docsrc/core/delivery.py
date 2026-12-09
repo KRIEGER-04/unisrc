@@ -31,7 +31,7 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 HEADER_FIELDS = ("id","collection","sequence","origin_installation","source_id",
-                 "version_id","kind","accepted_event_id","manifest_digest","occurred_at")
+                 "version_id","prior_version_id","kind","accepted_event_id","manifest_digest","occurred_at")
 
 
 def _now() -> datetime:
@@ -57,17 +57,17 @@ def _header(row: sqlite3.Row | dict) -> dict:
     return {**header, "event_digest": row["event_digest"]}
 
 
-def _event(library: Library, collection: str, source: str, version: str, kind: str,
-           manifest_digest: str, accepted_event_id: str | None, occurred_at: str) -> dict:
+def _event(library: Library, collection: str, source: str, version: str, prior_version: str | None,
+           kind: str, manifest_digest: str, accepted_event_id: str | None, occurred_at: str) -> dict:
     db = library.db
     sequence = db.execute("SELECT coalesce(max(sequence),0)+1 FROM delivery_events WHERE collection=?",
                           (collection,)).fetchone()[0]
     header = dict(zip(HEADER_FIELDS, (uuid4().hex, collection, sequence, library.installation.id,
-                   source, version, kind, accepted_event_id, manifest_digest, occurred_at), strict=True))
+                   source, version, prior_version, kind, accepted_event_id, manifest_digest, occurred_at), strict=True))
     digest = fingerprint(header)
     db.execute("""INSERT INTO delivery_events
-        (id,collection,sequence,origin_installation,source_id,version_id,kind,
-         accepted_event_id,manifest_digest,occurred_at,event_digest) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (id,collection,sequence,origin_installation,source_id,version_id,prior_version_id,kind,
+         accepted_event_id,manifest_digest,occurred_at,event_digest) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
         (*header.values(), digest))
     return {**header, "event_digest":digest}
 
@@ -78,12 +78,13 @@ def _enqueue(db: sqlite3.Connection, collection: str, subscription: str, event: 
         (collection, subscription, event, due))
 
 
-def register_accepted(library: Library, collection: str, source: str, version: str, accepted_at: str) -> None:
+def register_accepted(library: Library, collection: str, source: str, version: str,
+                      prior_version: str | None, accepted_at: str) -> None:
     """Called only inside the accepted-version publication transaction."""
     db = library.db
     if not db.in_transaction:
         raise IntegrityError("delivery event requires publication transaction")
-    event = _event(library, collection, source, version, "accepted",
+    event = _event(library, collection, source, version, prior_version, "accepted",
                    fingerprint(_manifest(db,version)), None, accepted_at)
     for r in db.execute("SELECT id FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'",
                         (collection,)).fetchall():
@@ -104,7 +105,8 @@ def register_revocation(library: Library, collection: str, source: str, version:
                   (collection,version,kind)).fetchone():
         return
     now = _stamp(_now())
-    event = _event(library,collection,source,version,kind,original["manifest_digest"],original["id"],now)
+    event = _event(library,collection,source,version,original["prior_version_id"],
+                   kind,original["manifest_digest"],original["id"],now)
     # An ACK is immutable history; unacknowledged content becomes unavailable
     # immediately. Even a consumer that merely received a lease may have copied
     # content, so all subscriptions that were offered the version get a notice.
@@ -286,6 +288,22 @@ def _verified_manifest(library: Library, row: sqlite3.Row) -> list[dict]:
         raise IntegrityError("accepted delivery manifest changed")
     library._verify_version(row["version_id"])
     return manifest
+
+
+def event_status(library: Library, subscription: str, event: str) -> dict:
+    """Recheck current authority/visibility without claiming or changing a lease."""
+    _active(library,subscription)
+    library.recover()
+    row=_delivery(library.db,subscription,event)
+    header=_header(row)
+    source=library.db.execute("SELECT visibility FROM sources WHERE id=? AND collection=?",
+                              (row["source_id"],row["collection"])).fetchone()
+    available=(row["kind"]=="accepted" and row["state"]!="revoked" and
+               source is not None and source["visibility"]=="active")
+    if available:
+        _verified_manifest(library,row)
+    return {"schema":CONTRACT,"event":header,"access_state":"available" if available else "revoked",
+            "delivery_state":row["state"]}
 
 
 def _leased_view(row: sqlite3.Row, manifest: list[dict]) -> dict:
