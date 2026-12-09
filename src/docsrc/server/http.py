@@ -207,6 +207,24 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get_all("Origin")!=[self.request_origin]:
             raise AuthorizationError("same-origin browser action required")
 
+    def _trusted_client(self):
+        """A non-browser or privileged extension may use capture-only APIs.
+
+        Ordinary sites cannot set the non-simple header without a CORS
+        preflight, which this server never approves. Reject foreign web
+        origins even if a header somehow reaches us. Host and peer checks
+        apply independently. This is not authentication of a network peer.
+        """
+        app=self.server.app
+        if app.authentication!="trusted":
+            raise AuthenticationError("credential required")
+        if self.headers.get_all("X-Docsrc-Client")!=["1"]:
+            raise AuthenticationError("explicit trusted client header required")
+        origins=self.headers.get_all("Origin") or []
+        if origins and (len(origins)!=1 or not re.fullmatch(r"moz-extension://[a-fA-F0-9-]{36}",origins[0])):
+            raise AuthorizationError("trusted capture requires a native client or Firefox extension")
+        return app.credentials.trusted_capture()
+
     def _auth(self,*,owner: bool=False):
         app=self.server.app
         cookie=self._cookie()
@@ -216,13 +234,15 @@ class Handler(BaseHTTPRequestHandler):
             principal=self._bearer()
             if principal.role=="owner":
                 raise AuthorizationError("owner HTTP access requires a browser session")
-        else:
+        elif cookie:
             principal,session=app.sessions.authenticate(cookie)
             if self.command=="POST":
                 self._same_origin()
                 csrf=self.headers.get_all("X-CSRF-Token") or []
                 if len(csrf)!=1 or not secrets.compare_digest(csrf[0],session.csrf):
                     raise AuthorizationError("invalid CSRF token")
+        else:
+            principal=self._trusted_client()
         if owner and principal.role!="owner":
             raise AuthorizationError("owner access required")
         return principal
@@ -251,19 +271,27 @@ class Handler(BaseHTTPRequestHandler):
                    "capture.js":"text/javascript; charset=utf-8"}[name]
             self._send(200,(STATIC/name).read_bytes(),media)
             return
+        if path=="/api/v2/access" and not post:
+            # Public discovery discloses only listener policy, not collections,
+            # installation identity, credentials or document state.
+            self._json(200,{"authentication":app.authentication})
+            return
         if path=="/api/v2/session":
             if post:
                 self._same_origin()
                 self._body(1024)
-                principal=self._bearer()
+                if self.headers.get("Authorization") is None and app.authentication=="trusted":
+                    principal=app.credentials.trusted_owner()
+                else:
+                    principal=self._bearer()
                 token,session=app.sessions.start(principal)
                 # Replace any old session, but never persist a bearer token.
                 app.sessions.logout(self._cookie())
-                self._json(200,{"csrf":session.csrf,"expires_in":SESSION_SECONDS,"collections":sorted(principal.actor.collections),"installation_id":lib.installation.id},
+                self._json(200,{"csrf":session.csrf,"expires_in":SESSION_SECONDS,"collections":sorted(principal.actor.collections),"installation_id":lib.installation.id,"authentication":app.authentication},
                            {"Set-Cookie":f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"})
             else:
                 principal,session=app.sessions.authenticate(self._cookie())
-                self._json(200,{"csrf":session.csrf,"expires_in":max(0,int(session.expires-time.monotonic())),"collections":sorted(principal.actor.collections),"installation_id":lib.installation.id})
+                self._json(200,{"csrf":session.csrf,"expires_in":max(0,int(session.expires-time.monotonic())),"collections":sorted(principal.actor.collections),"installation_id":lib.installation.id,"authentication":app.authentication})
             return
         if path=="/api/v2/session/logout" and post:
             self._auth(owner=True)
@@ -273,6 +301,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         principal=self._auth()
         actor=principal.actor
+        # Clients may bind each operation to the discovered server/actor.
+        # The actual POST/receipt GET checks the fence, not merely a probe.
+        for name,expected in (("X-Docsrc-Installation",lib.installation.id),
+                              ("X-Docsrc-Principal",actor.id)):
+            values=self.headers.get_all(name)
+            if values is not None and values!=[expected]:
+                raise Conflict("destination installation or principal changed")
         # Explicit collection paths also bind download links. Unprefixed
         # collection-specific endpoints infer only a single authorized grant.
         scoped=re.fullmatch(r"/api/v2/collections/([a-z0-9][a-z0-9_-]{0,63})(/.*)",path)
@@ -282,7 +317,8 @@ class Handler(BaseHTTPRequestHandler):
             actor=replace(actor,collections=frozenset({scoped[1]}))
             path="/api/v2"+scoped[2]
         if path=="/api/v2/capabilities" and not post:
-            self._json(200,{**capabilities(actor,capture_only=principal.role=="capture"),"installation_id":lib.installation.id})
+            self._json(200,{**capabilities(actor,capture_only=principal.role=="capture"),"installation_id":lib.installation.id,"principal_id":actor.id,
+                            "authentication":app.authentication})
             return
         if path in {"/api/v2/captures","/api/v2/images"} and post:
             body=self._body(MAX_IMAGE_REQUEST if path.endswith("/images") else MAX_REQUEST)
@@ -357,7 +393,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/settings" and not post:
             self._json(200,{"installation_id":lib.installation.id,"library":str(lib.installation.library),
-                            "origin":self.request_origin,"lan_http":self.server.bind!="127.0.0.1",
+                            "origin":self.request_origin,"lan_http":self.server.bind!="127.0.0.1","authentication":app.authentication,
                             "staging":Staging(lib).capacity(actor,collection),"tag_vocabulary":Catalog(lib).vocabulary(actor,collection),
                             "credentials":app.credentials.list()})
             return
