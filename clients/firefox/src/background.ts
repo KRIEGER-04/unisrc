@@ -27,7 +27,7 @@ async function active(): Promise<Server|undefined> { const id=await activeId(); 
 async function pending(): Promise<Pending|undefined> { return get<Pending>(local,'pending'); }
 async function putServer(server: Server) {
     const all=await servers();
-    await local.set({servers:[...all.filter(s=>s.id!==server.id),server]});
+    await local.set({servers:all.some(s=>s.id===server.id)?all.map(s=>s.id===server.id?server:s):[...all,server]});
 }
 const tokenKey=(id:string)=>'tokens:'+id, liveKey=(id:string)=>'live:'+id;
 const historyKey=(id:string,collection:string)=>'recent:'+id+':'+collection;
