@@ -10,9 +10,10 @@ from pathlib import Path
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import time
-from typing import Iterator
+from typing import Iterator, Mapping
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES
@@ -56,11 +57,32 @@ def vault_rel(path: Path, root: Path) -> str:
     return path.resolve().relative_to(root.resolve()).as_posix()
 
 
-def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ARTIFACT_BYTES) -> bytes:
+def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ARTIFACT_BYTES,
+                   env: Mapping[str, str] | None = None, cwd: Path | None = None,
+                   watch_directory: Path | None = None, file_budget: int = MAX_ARTIFACT_BYTES) -> bytes:
     """Read at most limit bytes, enforce a wall-clock deadline, never invoke a shell."""
     deadline = min(time.monotonic() + timeout, _deadline.get())
+
+    def check_files() -> None:
+        if watch_directory is None:
+            return
+        total = 0
+        with os.scandir(watch_directory) as entries:
+            for i, entry in enumerate(entries, 1):
+                try:
+                    status = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    # Native writers can atomically rename a temporary file.
+                    continue
+                if i > 64 or not stat.S_ISREG(status.st_mode):
+                    raise CoreError("unexpected native conversion scratch output")
+                total += status.st_size
+                if total > file_budget:
+                    raise CoreError("native conversion scratch output exceeds byte budget")
+
+    check_files()
     with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, start_new_session=True) as process:
+                          stderr=subprocess.DEVNULL, start_new_session=True, env=env, cwd=cwd) as process:
         try:
             assert process.stdout is not None
             output = bytearray()
@@ -68,8 +90,12 @@ def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ART
                 selector.register(process.stdout, selectors.EVENT_READ)
                 while True:
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not selector.select(remaining):
+                    if remaining <= 0:
                         raise TimeoutError("extraction tool timed out")
+                    ready = selector.select(min(remaining, 0.25) if watch_directory is not None else remaining)
+                    check_files()
+                    if not ready:
+                        continue
                     part = process.stdout.read1(min(65536, limit + 1 - len(output)))
                     if not part:
                         break
@@ -82,6 +108,7 @@ def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ART
                 raise TimeoutError("extraction tool timed out") from exc
             if status != 0:
                 raise CoreError("extraction tool failed")
+            check_files()
             return bytes(output)
         finally:
             if process.poll() is None:

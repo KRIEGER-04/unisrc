@@ -7,31 +7,8 @@ import subprocess
 import tempfile
 from docsrc.acquisition.html_text import PageText, extract
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlsplit
-
-
-def video_id(locator):
-    url = urlsplit(locator)
-    if url.hostname not in {
-        "youtube.com",
-        "www.youtube.com",
-        "m.youtube.com",
-        "youtu.be",
-        "music.youtube.com",
-        "www.youtube-nocookie.com",
-    }:
-        raise ValueError("invalid video locator")
-    if url.hostname == "youtu.be":
-        video = url.path.removeprefix("/")
-    elif url.path == "/watch":
-        video = parse_qs(url.query).get("v", [""])[0]
-    elif url.path.startswith(("/embed/", "/shorts/", "/live/")):
-        video = url.path.split("/")[-1]
-    else:
-        raise ValueError("invalid video locator")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video):
-        raise ValueError("invalid video locator")
-    return video
+from urllib.parse import urlencode, urlsplit
+from docsrc.acquisition.media_native import video_id, NoCaptionTrack
 
 
 def library_kind(core, desc, names, body_source):
@@ -81,10 +58,6 @@ def provider_plan(core, profile, locator, language):
         }
         for name, extra in (("creator", {}), ("automatic", {"kind": "asr"}))
     ]
-
-
-class NoCaptionTrack(ValueError):
-    pass
 
 
 def acquire(core, profile, locator, language, directory):

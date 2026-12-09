@@ -1,0 +1,316 @@
+"""Native media acquisition fixtures: real FFmpeg, no live video/model calls."""
+from __future__ import annotations
+
+from dataclasses import replace
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import wave
+
+from docsrc.acquisition import media_native, transcripts
+from docsrc.acquisition.native_io import bounded_stdout
+from docsrc.core.commands import Conflict, CoreError, IntakeRequest, LOCAL_OWNER
+from docsrc.core.installation import initialize, open_installation
+from docsrc.core.intake import acquire
+from docsrc.core.library import Library
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, sha256
+
+VIDEO = "abcdefghijk"
+URL = "https://www.youtube.com/watch?v=" + VIDEO
+VTT = b"WEBVTT\nKind: captions\nLanguage: en\n\n00:00:01.000 --> 00:00:03.000\nWe will begin\n\n00:00:02.000 --> 00:00:04.000\nwill begin today\n\n00:00:08.000 --> 00:00:09.000\nNext point\n"
+TRANSCRIPT = b'{ "text": "Local fixture speech.", "language": "en", "segments": [{"start":0.0,"end":0.75,"text":"Local fixture speech."}] }\n'
+MEDIA_TOOLS = shutil.which("ffmpeg") and shutil.which("ffprobe")
+
+
+def wav_bytes() -> bytes:
+    out = io.BytesIO()
+    with wave.open(out, "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(8000)
+        stream.writeframes(b"\x00\x00"*8000)
+    return out.getvalue()
+
+
+class TranscriptIntakeTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.state = self.root / "state"
+        self.notes = self.root / "notes"
+        initialize(self.state, self.notes)
+        model = self.root / "fixture-model"
+        model.mkdir()
+        (model / "config.json").write_text('{"model_type":"whisper"}')
+        (model / "model.safetensors").write_bytes(b"synthetic model weights, never loaded")
+        self.model = model
+        self.env = patch.dict(os.environ, {"DOCSRC_WHISPER_MODEL": str(model), "DOCSRC_WHISPER_MODEL_ID": "fixture-whisper"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def command(self, key, **options):
+        return IntakeRequest(key, "reference", AdmissionPolicy.AUTO_SAVE, AcquisitionRequest(**options))
+
+    def info(self, lib, receipt, name):
+        return json.loads(lib.read_artifact(LOCAL_OWNER, receipt.source_id, receipt.version_id, "provenance", name))
+
+    def test_original_creator_priority_and_safe_native_command(self):
+        self.assertEqual(media_native.choose_caption({"subtitles":{"en-GB":[]}, "automatic_captions":{"en":[]}}),
+                         ("manual","en-GB"))
+        self.assertEqual(media_native.choose_caption({"subtitles":{"it":[]}, "automatic_captions":{"en-orig":[]}}),
+                         ("auto","en-orig"))
+        self.assertIsNone(media_native.choose_caption({"subtitles":{"de":[]}}))
+        for locator in (URL, "https://youtu.be/"+VIDEO, "https://www.youtube.com/shorts/"+VIDEO,
+                        "https://www.youtube-nocookie.com/embed/"+VIDEO):
+            self.assertEqual(media_native.video_id(locator), VIDEO)
+        for locator in ("https://youtube.com.evil.example/watch?v="+VIDEO, "https://youtube.com:8080/watch?v="+VIDEO,
+                        "https://youtu.be/invalid", "https://user:pass@youtube.com/watch?v="+VIDEO):
+            with self.assertRaises(ValueError):
+                media_native.video_id(locator)
+
+    def test_caption_retrieval_exact_bytes_and_native_identity_cache(self):
+        calls = []
+        def command(argv, **kwargs):
+            calls.append(argv)
+            self.assertEqual(argv[0], "yt-dlp")
+            self.assertIn("--skip-download", argv)
+            self.assertIn("--no-playlist", argv)
+            self.assertIn("--ignore-config", argv)
+            self.assertIn("--no-cookies-from-browser", argv)
+            self.assertEqual(argv[-1], URL)
+            self.assertNotIn("-x", argv)
+            self.assertNotIn("--write-auto-subs", argv)
+            if "--dump-single-json" in argv:
+                return json.dumps({"id": VIDEO, "title":"Fixture lecture", "channel":"Fixture Channel",
+                                   "upload_date":"20240102", "subtitles":{"en-US":[]},
+                                   "automatic_captions":{"en":[]}, "formats":[{"url":"https://example.org/?token=volatile"}]}).encode()
+            self.assertIn("--write-subs", argv)
+            self.assertEqual(argv[argv.index("--sub-langs")+1], "en-US")
+            directory = Path(argv[argv.index("--output")+1]).parent
+            (directory / (VIDEO + ".en-US.vtt")).write_bytes(VTT)
+            return b""
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            with patch("docsrc.acquisition.transcripts.require"), patch("docsrc.acquisition.transcripts.bounded_stdout", side_effect=command):
+                first = acquire(lib, LOCAL_OWNER, self.command("first", locator="https://youtu.be/"+VIDEO))
+                other = acquire(lib, LOCAL_OWNER, self.command("alias", locator=URL, language="en"))
+                self.assertEqual(first.source_id, other.source_id)
+                self.assertEqual(first.version_id, other.version_id)
+                self.assertEqual(other.status, "duplicate")
+                self.assertEqual(len(calls), 2)
+                refreshed = acquire(lib, LOCAL_OWNER, self.command("refresh", locator=URL, reprocess=True))
+                self.assertEqual(refreshed.version_id, first.version_id)
+                self.assertEqual(len(calls), 4)
+            row = lib.list(LOCAL_OWNER)[0]
+            self.assertEqual((row["namespace"], row["external_id"], row["coverage"]), ("youtube_video", VIDEO, "transcript"))
+            self.assertEqual(row["metadata"]["title"], "Fixture lecture")
+            self.assertEqual(row["metadata"]["authors"], ["Fixture Channel"])
+            self.assertEqual(row["metadata"]["published_at"], "2024-01-02")
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.source_id, first.version_id, "caption", "creator.vtt"), VTT)
+            info = self.info(lib, first, "caption-info.json")
+            self.assertEqual(info["language"], "en-US")
+            self.assertEqual(info["declared_language"], "en")
+            self.assertEqual(info["track_kind"], "creator")
+            self.assertNotIn("token", json.dumps(info))
+            note = lib.read_markdown(LOCAL_OWNER, first.source_id).decode()
+            self.assertIn("We will begin today", note)
+            self.assertIn("00:00:01.000", note)
+            self.assertIn(sha256(VTT)+".vtt", note)
+            self.assertNotIn("docsrc-asset:", note)
+
+    def test_automatic_caption_and_no_audio_fallback(self):
+        calls = []
+        def command(argv, **kwargs):
+            calls.append(argv)
+            if "--dump-single-json" in argv:
+                return json.dumps({"id":VIDEO, "subtitles":{"fr":[]}, "automatic_captions":{"en-orig":[]}}).encode()
+            self.assertIn("--write-auto-subs", argv)
+            self.assertNotIn("--write-subs", argv)
+            (Path(argv[argv.index("--output")+1]).parent / (VIDEO+".en-orig.vtt")).write_bytes(VTT)
+            return b""
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            with patch("docsrc.acquisition.transcripts.require"), patch("docsrc.acquisition.transcripts.bounded_stdout", side_effect=command):
+                saved = acquire(lib, LOCAL_OWNER, self.command("auto", locator=URL))
+                self.assertEqual(self.info(lib, saved, "caption-info.json")["track_kind"], "automatic")
+            with patch("docsrc.acquisition.transcripts.require"), patch("docsrc.acquisition.transcripts.bounded_stdout", return_value=json.dumps({"id":VIDEO}).encode()) as native:
+                with self.assertRaisesRegex(media_native.NoCaptionTrack, "audio was not downloaded"):
+                    acquire(lib, LOCAL_OWNER, self.command("missing", locator=URL, language="fr"))
+                native.assert_called_once()
+            with patch("docsrc.acquisition.transcripts.require"), patch("docsrc.acquisition.transcripts.bounded_stdout", return_value=b'{"id":"xxxxxxxxxxx"}') as native:
+                with self.assertRaisesRegex(ValueError, "identity"):
+                    acquire(lib, LOCAL_OWNER, self.command("wrong", locator=URL, reprocess=True))
+                native.assert_called_once()
+            self.assertEqual(len(lib.list(LOCAL_OWNER)), 1)
+
+    def test_supplied_caption_uses_no_network_and_binds_request(self):
+        supplied = Artifact("caption", "creator.vtt", "text/vtt", VTT)
+        automatic = Artifact("caption", "automatic.vtt", "text/vtt", VTT.replace(b"Next point", b"Other point"))
+        with open_installation(self.state) as (i, db), patch("docsrc.acquisition.transcripts.bounded_stdout", side_effect=AssertionError("must not retrieve")):
+            lib = Library(i, db)
+            command = self.command("supplied", locator=URL, language="en", evidence=(supplied, automatic))
+            saved = acquire(lib, LOCAL_OWNER, command)
+            self.assertEqual(acquire(lib, LOCAL_OWNER, command), saved)
+            self.assertEqual(self.info(lib, saved, "caption-info.json")["origin"], "supplied")
+            self.assertEqual(self.info(lib, saved, "caption-info.json")["selected_caption"], "creator.vtt")
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.source_id, saved.version_id, "caption", "automatic.vtt"), automatic.data)
+            changed = replace(command, input=replace(command.input, evidence=(automatic,)))
+            with self.assertRaises(Conflict):
+                acquire(lib, LOCAL_OWNER, changed)
+            with self.assertRaises(ValueError):
+                acquire(lib, LOCAL_OWNER, self.command("wrong-language", locator=URL, language="fr", evidence=(supplied,)))
+            with self.assertRaises(ValueError):
+                acquire(lib, LOCAL_OWNER, self.command("unbound-language", locator=URL, evidence=(supplied,)))
+
+    def test_supplied_caption_cli(self):
+        path = self.root / "supplied.vtt"
+        path.write_bytes(VTT)
+        result = subprocess.run([sys.executable, "-m", "docsrc", "--installation", str(self.state),
+                                 "save", URL, "--caption-file", str(path), "--caption-kind", "creator",
+                                 "--language", "en", "--request-id", "cli-caption"], capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with open_installation(self.state) as (i, db):
+            row = Library(i, db).list(LOCAL_OWNER)[0]
+            self.assertEqual(row["external_id"], VIDEO)
+
+    def test_local_transcription_requires_explicit_profile_and_configured_model(self):
+        asset = Artifact("original", "recording.wav", "audio/wav", wav_bytes())
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            with patch("docsrc.acquisition.transcripts.bounded_stdout", side_effect=AssertionError("must not transcribe")):
+                with self.assertRaisesRegex(CoreError, "explicit --profile"):
+                    acquire(lib, LOCAL_OWNER, self.command("auto", file=asset))
+                with patch.dict(os.environ, {"DOCSRC_WHISPER_MODEL":"mlx-community/whisper-large-v3-turbo"}):
+                    with self.assertRaisesRegex(CoreError, "absolute local directory"):
+                        acquire(lib, LOCAL_OWNER, self.command("remote-model", file=asset, profile="audio"))
+                with self.assertRaisesRegex(CoreError, "not configured"):
+                    acquire(lib, LOCAL_OWNER, self.command("wrong-model", file=asset, profile="audio", transcription_model="not-installed"))
+            self.assertEqual(lib.list(LOCAL_OWNER), [])
+
+    def mock_whisper(self, calls, raw=TRANSCRIPT):
+        def command(argv, **kwargs):
+            if argv[0] != "mlx_whisper":
+                return bounded_stdout(argv, **kwargs)
+            calls.append(argv)
+            self.assertEqual(argv[argv.index("--model")+1], str(self.model))
+            self.assertEqual(kwargs["env"]["HF_HUB_OFFLINE"], "1")
+            self.assertEqual(kwargs["env"]["TRANSFORMERS_OFFLINE"], "1")
+            self.assertEqual(argv[argv.index("--output-format")+1], "json")
+            with wave.open(argv[1], "rb") as audio:
+                self.assertEqual(audio.getnchannels(), 1)
+                self.assertEqual(audio.getframerate(), 16000)
+            output = Path(argv[argv.index("--output-dir")+1]) / "transcript.json"
+            if raw is not None:
+                output.write_bytes(raw)
+            return b""
+        return command
+
+    @unittest.skipUnless(MEDIA_TOOLS, "FFmpeg not installed")
+    def test_real_audio_decode_original_whisper_options_and_replay(self):
+        data = wav_bytes()
+        asset = Artifact("original", "recording.wav", "audio/wav", data)
+        calls = []
+        command = self.command("audio", file=asset, profile="audio")
+        from docsrc.acquisition.native_io import require
+        def required(name, hint):
+            if name != "mlx_whisper":
+                require(name, hint)
+        with open_installation(self.state) as (i, db), patch("docsrc.acquisition.transcripts.require", side_effect=required), patch("docsrc.acquisition.transcripts.bounded_stdout", side_effect=self.mock_whisper(calls)):
+            lib = Library(i, db)
+            first = acquire(lib, LOCAL_OWNER, command)
+            self.assertEqual(calls[0][calls[0].index("--condition-on-previous-text")+1], "False")
+            self.assertNotIn("--language", calls[0])
+            renamed = acquire(lib, LOCAL_OWNER, self.command("renamed", file=replace(asset, name="copy.wav"), profile="audio"))
+            self.assertEqual(renamed.version_id, first.version_id)
+            self.assertEqual(len(calls), 1)
+            explicit = acquire(lib, LOCAL_OWNER, self.command("options", file=asset, profile="audio",
+                                                            language="English", continuous_context=True,
+                                                            transcription_model="fixture-whisper"))
+            self.assertNotEqual(explicit.version_id, first.version_id)
+            self.assertEqual(explicit.source_id, first.source_id)
+            self.assertEqual(calls[1][calls[1].index("--language")+1], "English")
+            self.assertEqual(calls[1][calls[1].index("--condition-on-previous-text")+1], "True")
+            info = self.info(lib, explicit, "transcript-info.json")
+            self.assertEqual(info["detected_language"], "en")
+            self.assertEqual(info["segments"], 1)
+            self.assertAlmostEqual(info["decoded_duration_seconds"], 1)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.source_id, first.version_id, "original", "recording.wav"), data)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.source_id, first.version_id, "transcript", "transcript.json"), TRANSCRIPT)
+            self.assertIn(b"Local fixture speech", lib.read_markdown(LOCAL_OWNER, explicit.source_id))
+            # Model revision is bound to actual weights, not just a user label.
+            (self.model / "model.safetensors").write_bytes(b"changed synthetic weights")
+            changed = acquire(lib, LOCAL_OWNER, self.command("new-model", file=asset, profile="audio"))
+            self.assertNotEqual(changed.version_id, first.version_id)
+            self.assertEqual(len(calls), 3)
+            # Exact completed request replay doesn't require an installed model.
+            with patch.dict(os.environ, {"DOCSRC_WHISPER_MODEL": ""}):
+                replay = acquire(lib, LOCAL_OWNER, command)
+                self.assertEqual(replay.version_id, first.version_id)
+            self.assertEqual(len(lib.list(LOCAL_OWNER)), 1)
+
+    @unittest.skipUnless(MEDIA_TOOLS, "FFmpeg not installed")
+    def test_real_video_audio_track_and_missing_audio(self):
+        audio = self.root / "fixture.wav"
+        audio.write_bytes(wav_bytes())
+        video = self.root / "fixture.mp4"
+        silent = self.root / "silent.mp4"
+        common = ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                  "color=c=black:s=32x32:r=10:d=1"]
+        subprocess.run([*common, "-i", str(audio), "-t", "1", "-c:v", "mpeg4", "-c:a", "aac", "-y", str(video)], check=True, capture_output=True)
+        subprocess.run([*common, "-t", "1", "-c:v", "mpeg4", "-an", "-y", str(silent)], check=True, capture_output=True)
+        calls = []
+        from docsrc.acquisition.native_io import require
+        def required(name, hint):
+            if name != "mlx_whisper":
+                require(name, hint)
+        with open_installation(self.state) as (i, db), patch("docsrc.acquisition.transcripts.require", side_effect=required), patch("docsrc.acquisition.transcripts.bounded_stdout", side_effect=self.mock_whisper(calls)):
+            lib = Library(i, db)
+            data = video.read_bytes()
+            asset = Artifact("original", "fixture.mp4", "video/mp4", data)
+            saved = acquire(lib, LOCAL_OWNER, self.command("video", file=asset, profile="video"))
+            self.assertIn(b"No visual analysis", lib.read_markdown(LOCAL_OWNER, saved.source_id))
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.source_id, saved.version_id, "original", "fixture.mp4"), data)
+            audio_result = acquire(lib, LOCAL_OWNER, self.command("audio-track", file=asset, profile="audio"))
+            self.assertEqual(audio_result.source_id, saved.source_id)
+            self.assertEqual(self.info(lib, audio_result, "transcript-info.json")["source_profile"], "audio")
+            with self.assertRaisesRegex(CoreError, "no audio track"):
+                acquire(lib, LOCAL_OWNER, self.command("silent", file=Artifact("original", "silent.mp4", "video/mp4", silent.read_bytes()), profile="video"))
+            self.assertEqual(len(calls), 2)
+
+    @unittest.skipUnless(MEDIA_TOOLS, "FFmpeg not installed")
+    def test_no_success_for_invalid_media_or_missing_transcript(self):
+        from docsrc.acquisition.native_io import require
+        def required(name, hint):
+            if name != "mlx_whisper":
+                require(name, hint)
+        calls = []
+        with open_installation(self.state) as (i, db), patch("docsrc.acquisition.transcripts.require", side_effect=required), patch("docsrc.acquisition.transcripts.bounded_stdout", side_effect=self.mock_whisper(calls, raw=None)):
+            lib = Library(i, db)
+            invalid = Artifact("original", "playlist.wav", "audio/wav", b"#EXTM3U\nfile:///etc/passwd\n")
+            with self.assertRaises(CoreError):
+                acquire(lib, LOCAL_OWNER, self.command("invalid", file=invalid, profile="audio"))
+            self.assertEqual(calls, [])
+            valid = Artifact("original", "recording.wav", "audio/wav", wav_bytes())
+            with self.assertRaisesRegex(CoreError, "did not produce"):
+                acquire(lib, LOCAL_OWNER, self.command("no-output", file=valid, profile="audio"))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(lib.list(LOCAL_OWNER), [])
+
+    def test_native_scratch_output_budget(self):
+        directory = self.root / "scratch"
+        directory.mkdir()
+        with self.assertRaisesRegex(CoreError, "scratch output exceeds"):
+            bounded_stdout([sys.executable, "-c", "from pathlib import Path; Path('large').write_bytes(b'x'*4096)"],
+                           cwd=directory, watch_directory=directory, file_budget=1024)
+
+
+if __name__ == "__main__":
+    unittest.main()
