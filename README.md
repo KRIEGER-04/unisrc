@@ -35,7 +35,7 @@ The core retains exact previous revisions when the same verified source changes,
 
 ### Local domain collections (U5a first slice)
 
-Create and select collections from the trusted local CLI; omitting the selector continues to use `reference`. Keep the selector before the command:
+Create and select collections from the trusted local CLI. With one collection, no selector is needed; `docsrc --collection biology init` can initialize a named single-collection installation. With multiple collections, the actual current working directory inside a managed collection subtree selects that collection, otherwise specify `--collection` before the command. Explicit selection overrides cwd.
 
 ```sh
 docsrc collections create biology
@@ -48,7 +48,7 @@ docsrc --collection finance review list
 docsrc --collection biology export
 ```
 
-Local CLI library, staging/review, metadata, retention, tags and corpus export operations select exactly one existing collection, including over the private same-user socket. Collection creation is idempotent. Installation-wide commands (auth, connectors, poll, status, operations) retain their current service contract. **Not yet implemented:** collection-scoped HTTP credentials/dashboard/capture and scheduler, bundle transfer, named client destinations or consumer delivery. Do not treat local collection creation as completing U5a.
+Local CLI library, staging/review, metadata, retention, tags, status and corpus export select exactly one collection, including through the same-user socket. Capture credentials are bound to one collection (e.g. `docsrc --collection biology auth create --role capture --label firefox`). Owner credentials are installation-wide; use `/api/v2/collections/biology/library` etc. for scoped owner API requests (unprefixed routes infer only a singleton). Dashboard selection is unnecessary with one collection. Connectors carry their collection, and one scheduler polls all enabled instances. Collection creation is idempotent. **Not yet implemented:** portable bundle transfer, named multi-destination clients or consumer delivery. This development slice requires a fresh schema; no legacy migration.
 
 ### Intended workflow
 
