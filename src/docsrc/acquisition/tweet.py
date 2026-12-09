@@ -22,7 +22,7 @@ MEDIA_TYPES = {
 }
 
 
-def tweet(locator: str, *, record: Artifact | None = None, media_mode: str = "all",
+def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool = True, media_mode: str = "all",
           image_max_bytes: int = MAX_ARTIFACT_BYTES, video_max_bytes: int = MAX_ARTIFACT_BYTES) -> DocumentPacket:
     status_id = live_status_id(locator)
     started = time.monotonic()
@@ -78,15 +78,19 @@ def tweet(locator: str, *, record: Artifact | None = None, media_mode: str = "al
     settings = dict(LIVE_TWEET_SETTINGS, mediaWidth=0, downloadMediaKinds=kinds,
                     imageMaxBytes=image_max_bytes,videoMaxBytes=video_max_bytes)
     if record is not None:
-        # Timeline objects already contain focal text/quotes. Avoid per-status
-        # translation or thread requests, and never claim complete threads.
+        # Do not generate translation requests for already observed records.
+        # With full threads enabled, retrieve context through the original
+        # shared fetcher. The timeline observation is retained independently.
         settings["translateToLanguage"]=""
     fetcher = LiveTweetFetcher(
         settings, transport=transport, archive_media=archive, embed_local=embed_local,
         clock=now.isoformat, warn=lambda _message: None,
         escape_text=markdown_text, remote_embed=remote_embed,
     )
-    data = fetcher.fetch(locator) if record is None else fetcher.from_timeline(locator,json.loads(record.data))
+    if record is None or include_thread:
+        data = fetcher.fetch(locator)
+    else:
+        data = fetcher.from_timeline(locator,json.loads(record.data))
     if live_status_id(data["url"]) != status_id:
         raise ValueError("tweet identity changed during acquisition")
     capture = data["capture"]
