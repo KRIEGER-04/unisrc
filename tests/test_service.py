@@ -56,8 +56,10 @@ class ServiceTest(unittest.TestCase):
         self.process=None
         self.addCleanup(self.stop)
 
-    def start(self,lan=None):
+    def start(self,lan=None,authentication="required"):
         extra=["--lan",lan] if lan is not None else []
+        if authentication is not None:
+            extra.extend(["--auth",authentication])
         self.process=subprocess.Popen([sys.executable,"-m","docsrc","--installation",str(self.state),"serve","--port","0",*extra],
                                       stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         deadline=time.monotonic()+15
@@ -129,6 +131,96 @@ class ServiceTest(unittest.TestCase):
         code,headers,body=self.http("POST",path,value,self.bearer(cred))
         self.assertEqual(code,202,body)
         return json.loads(body)
+
+    def test_default_localhost_trusted_access_and_browser_fences(self):
+        self.start(authentication=None)
+        code,_,raw=self.http("GET","/api/v2/access")
+        self.assertEqual((code,json.loads(raw)),(200,{"authentication":"trusted"}))
+        self.assertEqual(self.http("GET","/api/v2/capabilities")[0],401)
+        native={"X-Docsrc-Client":"1"}
+        code,_,raw=self.http("GET","/api/v2/capabilities",headers=native)
+        self.assertEqual(code,200)
+        caps=json.loads(raw)
+        self.assertTrue(caps["capture_only"])
+        self.assertEqual(caps["principal_id"],"trusted-capture")
+        self.assertEqual(caps["installation_id"],self.installation.id)
+        pinned=native|{"X-Docsrc-Installation":self.installation.id,"X-Docsrc-Principal":"trusted-capture"}
+        value=envelope("Credential-free fixture")
+        self.assertEqual(self.http("POST","/api/v2/captures",value,native|{"Origin":"https://evil.example"})[0],403)
+        self.assertEqual(self.http("POST","/api/v2/captures",value,pinned|{"X-Docsrc-Installation":"wrong"})[0],409)
+        code,_,raw=self.http("POST","/api/v2/captures",value,pinned)
+        self.assertEqual(code,202,raw)
+        self.assertEqual(self.http("GET","/api/v2/captures/"+value["capture_id"],headers=pinned)[0],200)
+        self.assertEqual(self.http("GET","/api/v2/library",headers=pinned)[0],403)
+        self.assertEqual(self.http("POST","/api/v2/session",{},{"Origin":"https://evil.example"})[0],403)
+        self.assertEqual(self.http("POST","/api/v2/session",{})[0],403)
+        code,headers,raw=self.http("POST","/api/v2/session",{},{"Origin":self.origin})
+        self.assertEqual(code,200,raw)
+        self.cookie=headers["Set-Cookie"].split(";",1)[0]
+        self.csrf=json.loads(raw)["csrf"]
+        self.assertEqual(len(self.owner_call("GET","/api/v2/library")["items"]),1)
+        self.assertEqual(self.http("POST","/api/v2/collections",{"id":"bad"},{"Cookie":self.cookie,"Origin":self.origin})[0],403)
+        self.assertEqual(self.owner_call("POST","/api/v2/collections",{"id":"biology"})["id"],"biology")
+        body=envelope("Biology fixture",requested_destination="biology")
+        self.assertEqual(self.http("POST","/api/v2/collections/biology/captures",body,pinned)[0],202)
+        self.assertEqual(self.http("GET","/api/v2/collections/biology/captures/"+body["capture_id"],headers=pinned)[0],200)
+        self.assertEqual(self.http("GET","/api/v2/collections/reference/captures/"+body["capture_id"],headers=pinned)[0],404)
+        self.assertEqual(self.http("GET","/api/v2/capabilities",headers=native|{"Host":"evil.example"})[0],400)
+
+    def test_remote_cli_profiles_and_persistent_outbox(self):
+        self.start(authentication=None)
+        client_state=self.root/"remote-client"
+        def remote(*args,success=True,env=None):
+            result=subprocess.run([sys.executable,"-m","docsrc","--installation",str(client_state),*args],
+                                  capture_output=True,text=True,env=env,timeout=40)
+            self.assertEqual(result.returncode==0,success,result.stderr)
+            return json.loads(result.stdout) if success else result.stderr
+        original=remote("destinations","connect","primary",self.origin)
+        self.assertEqual(original["collection"],"reference")
+        self.assertEqual(original["principal"],"trusted-capture")
+        receipt=remote("--destination","primary","save","--bookmark","https://example.org/paper")
+        key=receipt["capture_id"]
+        self.assertEqual(receipt["destination"],"reference")
+        self.assertEqual(remote("--destination","primary","capture-status",key),receipt)
+        with open(self.notes/"unmanaged-marker","w") as file:
+            file.write("fixture")
+        # Create a second collection using the existing local CLI socket.
+        self.assertEqual(self.cli("collections","create","biology").returncode,0)
+        remote("--collection","biology","destinations","connect","biology",self.origin)
+        remote("--destination","biology","capture-status",key,success=False)
+        second=remote("--destination","biology","stage","--bookmark","https://example.org/staged")
+        self.assertEqual(second["destination"],"biology")
+        self.assertEqual(len(remote("destinations","list")["items"]),2)
+        self.assertFalse((client_state/"registry.sqlite3").exists())
+        self.assertEqual(stat.S_IMODE((client_state/"remote-clients.json").stat().st_mode),0o600)
+        # Stop the service before submitting. The exact bytes and original
+        # identity remain pending across CLI invocations, without a local DB.
+        self.stop()
+        error=remote("--destination","primary","save","--bookmark","https://example.org/uncertain",success=False)
+        self.assertIn("no local fallback",error)
+        pending=remote("destinations","list")["pending"]
+        self.assertEqual(pending["name"],"primary")
+        self.assertEqual(remote("destinations","list")["pending"],pending)
+        remote("destinations","remove","primary",success=False)
+        remote("--destination","biology","retry-remote",success=False)
+        remote("--destination","primary","discard-remote","--confirm",pending["request_id"])
+        self.assertIsNone(remote("destinations","list")["pending"])
+
+    def test_remote_cli_capture_credentials_are_optional_and_not_stored(self):
+        self.start(authentication="required")
+        client_state=self.root/"remote-credentials"
+        def remote(*args,success=True,env=None):
+            result=subprocess.run([sys.executable,"-m","docsrc","--installation",str(client_state),*args],
+                                  capture_output=True,text=True,env=env,timeout=40)
+            self.assertEqual(result.returncode==0,success,result.stderr)
+            return json.loads(result.stdout) if success else result.stderr
+        remote("destinations","connect","auth",self.origin,success=False)
+        env={**os.environ,"DOCSRC_TEST_CAPTURE":self.capture["token"]}
+        profile=remote("destinations","connect","auth",self.origin,"--token-env","DOCSRC_TEST_CAPTURE",env=env)
+        self.assertEqual(profile["principal"],"capture-"+self.capture["credential_id"])
+        remote("--destination","auth","save","--bookmark","https://example.org/authorized",env=env)
+        self.assertNotIn(self.capture["token"],(client_state/"remote-clients.json").read_text())
+        self.assertFalse((client_state/"registry.sqlite3").exists())
 
     def test_real_service_cli_parity_and_writer_fence(self):
         before=self.root/"before.txt"

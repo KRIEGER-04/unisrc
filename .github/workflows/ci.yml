@@ -47,3 +47,5 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: node tests/browser_capture.cjs
       - run: node tests/browser_capture.cjs --lan
+      - run: node tests/browser_capture.cjs --trusted
+      - run: node tests/browser_capture.cjs --lan --trusted

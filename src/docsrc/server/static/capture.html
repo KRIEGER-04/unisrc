@@ -3,7 +3,8 @@
 <title>Docsrc</title><link rel="stylesheet" href="/capture.css">
 <main><h1>Docsrc</h1>
 <p id="lan-warning" hidden>Private LAN HTTP is unencrypted. Only connect on a trusted network; do not expose this service to the internet.</p>
-<form id="connect"><label>Access token <input id="token" type="password" required autocomplete="off"></label> <button>Connect</button></form>
+<p id="trusted-warning" hidden>Authentication disabled: every reachable private-network peer has full access.</p>
+<form id="connect" hidden><label>Access token <input id="token" type="password" required autocomplete="off"></label> <button>Connect</button></form>
 <p role="status" id="status"></p>
 <section id="dashboard" hidden>
 <header class="toolbar"><nav id="dashboard-nav" aria-label="Dashboard sections">

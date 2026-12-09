@@ -119,6 +119,8 @@ field("collection-create").onsubmit=report(async()=>{
 });
 async function connected(session) {
   csrf=session.csrf;
+  field("logout").hidden=session.authentication==="trusted";
+  field("trusted-warning").hidden=session.authentication!=="trusted"||["127.0.0.1","localhost"].includes(location.hostname);
   field("token").value="";field("connect").hidden=true;field("dashboard").hidden=false;
   const available=session.collections||[];
   const requested=new URLSearchParams(location.hash.slice(1)).get("collection");
@@ -452,4 +454,15 @@ function metadataForm(record,base,panel) {
 }
 
 chooseInput();
-call("/api/v2/session").then(connected).catch(()=>{});
+async function startDashboard() {
+  try { await connected(await call("/api/v2/session")); return; } catch {}
+  try {
+    const access=await call("/api/v2/access");
+    if(access.authentication==="trusted") await connected(await call("/api/v2/session",{}));
+    else field("connect").hidden=false;
+  } catch(error) {
+    field("status").textContent=error.message;
+    field("connect").hidden=false;
+  }
+}
+void startDashboard();

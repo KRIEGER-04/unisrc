@@ -50,3 +50,47 @@ test('Recent status: legacy bookmark commit and changed account/server isolation
   await msg('refresh');assert.equal(other.statusRequests.length,0);
   await msg('disconnect',{discard:true,clear:true});
 });
+
+
+test('Named destinations: credential-free trusted capture, separate histories, stale-view and retry fences',async t=>{
+  const first=makeMock({modern:true,trusted:true}),second=makeMock({modern:true});
+  for(const fixture of [first,second]){
+    await new Promise(r=>fixture.server.listen(0,'127.0.0.1',r));
+    t.after(()=>{fixture.server.closeAllConnections();fixture.server.close();});
+  }
+  const options=(fixture,destination='fixture.reference')=>({base:'http://127.0.0.1:'+fixture.server.address().port,development:true,dashboardPath:'/',destination,publicDefault:false});
+  let s=await msg('connect',{profile:'Biology',options:options(first),token:''});
+  const bio=s.activeProfile, bioBinding=s.viewBinding;
+  assert.equal(s.connected,true);assert.equal(s.options.principalId,'trusted-capture');
+  assert.equal(s.capabilities.destinations.length,1);
+  const key=crypto.randomUUID(), capture={draft:draft(key),profileId:bio,viewBinding:bioBinding};
+  s=await msg('submit',capture);
+  assert.equal(s.last.destination,'fixture.reference');
+  assert.equal(first.requests[0].headers.authorization,undefined);
+  assert.equal(first.requests[0].headers['x-docsrc-client'],'1');
+  assert.equal(first.requests[0].headers['x-docsrc-installation'],s.options.installationId);
+  s=await msg('connect',{profile:'Finance',options:options(second),token:TOKEN});
+  const finance=s.activeProfile, financeBinding=s.viewBinding;
+  assert.notEqual(finance,bio);assert.equal(s.profiles.length,2);assert.deepEqual(s.recent,[]);
+  assert.ok(!JSON.stringify(local.data).includes(TOKEN));
+  await assert.rejects(msg('submit',capture),/Destination changed/);
+  s=await msg('submit',{draft:draft(crypto.randomUUID()),profileId:finance,viewBinding:financeBinding});
+  assert.equal(second.requests[0].headers.authorization,'Bearer '+TOKEN);
+  s=await msg('switchProfile',{id:bio});
+  assert.equal(s.last.id,first.records.get(key).receipt.capture_id);
+  // Same server can host a second independently pinned collection.
+  s=await msg('connect',{profile:'Other Biology',options:options(first,'other.reference'),token:''});
+  assert.equal(s.profiles.length,3);assert.deepEqual(s.recent,[]);
+  s=await msg('switchProfile',{id:bio});
+  first.controls.loseNext=true;
+  const pendingKey=crypto.randomUUID();
+  s=await msg('submit',{draft:draft(pendingKey),profileId:bio,viewBinding:s.viewBinding});
+  assert.equal(s.pending.id,pendingKey);
+  await assert.rejects(msg('switchProfile',{id:finance}),/pending capture/);
+  await assert.rejects(msg('connect',{profile:'Biology',options:options(second),token:TOKEN,replace:true}),/Pending capture|pending capture/);
+  const pending=session.data['pending'];pending.nextAt=0;
+  s=await msg('retry');assert.equal(s.pending,undefined);assert.equal(first.requests.length,2);
+  await assert.rejects(msg('connect',{profile:'Biology',options:options(second),token:TOKEN}),/Destination changed/);
+  assert.equal((await msg('switchProfile',{id:finance})).recent.length,1);
+  await msg('disconnect',{discard:true,clear:true});
+});

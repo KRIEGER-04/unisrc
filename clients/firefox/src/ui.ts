@@ -9,12 +9,16 @@ export type RecentReceipt = {
     items: Array<Omit<Receipt['items'][number], 'user_assessment'> & { confidence?: string }>;
 };
 export type ViewState = {
+    profiles?: {id:string;label:string;base:string;destination:string}[];
+    activeProfile?: string;
+    viewBinding?: string;
     options?: Options;
     connected: boolean;
     capabilities?: Capabilities;
     pending?: {
         id: string;
         destination: string;
+        base?: string;
         attempts: number;
         nextAt: number;
         blocked: boolean;

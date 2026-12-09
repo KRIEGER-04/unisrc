@@ -20,14 +20,18 @@ export async function request(options: Options, token: string, path: string, bod
         fail("Invalid configured server origin.");
     await checkPermissions(options.base);
     const base = new URL(options.base);
-    const url = new URL(options.base + path);
-    if (url.origin !== base.origin || url.href !== options.base + path)
+    // Current Docsrc servers expose a collection path. Keep old fixture
+    // protocol routes only for clients without a discovered identity.
+    const boundPath = options.installationId && options.destination && path.startsWith(ROUTES.v2)
+        ? '/api/v2/collections/' + encodeURIComponent(options.destination) + path.slice('/api/v2'.length) : path;
+    const url = new URL(options.base + boundPath);
+    if (url.origin !== base.origin || url.href !== options.base + boundPath)
         fail('API origin or base path mismatch.');
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 20000);
     try {
         let r: Response;
         try {
-            r = await fetch(url.href, { method: body === undefined ? 'GET' : 'POST', headers: { Authorization: 'Bearer ' + token, Accept: 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body, credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer', signal: controller.signal });
+            r = await fetch(url.href, { method: body === undefined ? 'GET' : 'POST', headers: { ...(token ? {Authorization: 'Bearer ' + token} : {'X-Docsrc-Client':'1'}), ...(options.installationId && options.principalId ? {'X-Docsrc-Installation': options.installationId, 'X-Docsrc-Principal': options.principalId} : {}), Accept: 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body, credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer', signal: controller.signal });
         }
         catch {
             throw new ApiError('Network, TLS, redirect or timeout error. Outcome may be unknown.');

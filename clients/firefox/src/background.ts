@@ -2,6 +2,7 @@ import { type Options, type Capabilities, type Receipt, type Target, type Mode, 
 import { discover, send, status, byRequest, ApiError, checkPermissions } from './api.js';
 import { inspectTab, extract, locatorObservation } from './extraction.js';
 import { RECENT_LIMIT, outcome, redactReceipt, type ReceiptEntry } from './receipt-status.js';
+type StoredProfile = { id: string; label: string; options: Options };
 type Auth = {
     contractRevision: 2;
     token: string;
@@ -9,6 +10,7 @@ type Auth = {
     capabilities: Capabilities;
 };
 type Pending = {
+    profileId?: string;
     base: string;
     binding: string;
     destination: string;
@@ -27,12 +29,52 @@ let serial: Promise<unknown> = Promise.resolve();
 function locked<T>(f: () => Promise<T>): Promise<T> { const next = serial.then(f, f); serial = next.catch(() => { }); return next; }
 const init = session.setAccessLevel ? session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }) : Promise.resolve();
 async function get<T>(s: StorageArea, k: string): Promise<T | undefined> { return (await s.get(k))[k] as T | undefined; }
-async function options() { const v = await get<Options>(local, 'options'); return v ? validateOptions(v) : undefined; }
-async function auth() { const a = await get<Auth>(session, 'auth'); return a?.contractRevision === 2 ? a : undefined; }
+async function profiles(): Promise<StoredProfile[]> {
+    return await get<StoredProfile[]>(local,'profiles') ?? [];
+}
+async function activeProfile(): Promise<string> {
+    return await get<string>(local,'activeProfile') ?? 'default';
+}
+function slot(id: string, key: string): string { return id === 'default' ? key : key + ':' + id; }
+async function activeSlot(key: string): Promise<string> { return slot(await activeProfile(),key); }
+async function options() {
+    const id = await activeProfile();
+    const selected = (await profiles()).find(p=>p.id===id);
+    const v = selected?.options ?? (id==='default' ? await get<Options>(local,'options') : undefined);
+    return v ? validateOptions(v) : undefined;
+}
+async function auth() {
+    const a = await get<Auth>(session, await activeSlot('auth'));
+    return a?.contractRevision === 2 ? a : undefined;
+}
+async function clearConnection(id?: string) {
+    const key = id ?? await activeProfile();
+    await session.remove(['auth','last','recent'].map(k=>slot(key,k)));
+}
+async function storeOptions(opts: Options) {
+    const id = await activeProfile();
+    const all = await profiles();
+    const selected = all.find(p=>p.id===id);
+    if(selected) await local.set({profiles:all.map(p=>p.id===id?{...p,options:opts}:p)});
+    else await local.set({options:opts});
+}
+function profileName(value: unknown): string {
+    if(typeof value!=='string'||!/^[A-Za-z0-9][A-Za-z0-9 _-]{0,47}$/.test(value)||value!==value.trim())
+        fail('Enter a destination name (1–48 letters, digits, spaces, underscores or hyphens).');
+    return value;
+}
+async function switchProfile(id: string) {
+    const p=await get<Pending>(session,'pending');
+    if(p && (p.profileId??'default')!==id)
+        fail('Resolve the pending capture before switching destinations.');
+    if(!(await profiles()).some(x=>x.id===id)) fail('Unknown destination profile.');
+    await local.set({activeProfile:id});
+    return state();
+}
 async function sha(s: string) { const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)); return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join(''); }
 async function requireConnection() { const opts = await options(), a = await auth(); if (!opts || !a)
     fail('Connect to the server in Settings.'); await checkPermissions(opts.base); return { opts, a }; }
-function publicPending(p: Pending) { return { destination: p.destination, id: p.id, attempts: p.attempts, nextAt: p.nextAt, blocked: p.blocked, message: p.message }; }
+function publicPending(p: Pending) { return { destination: p.destination, base:p.base, id: p.id, attempts: p.attempts, nextAt: p.nextAt, blocked: p.blocked, message: p.message }; }
 function publicReceipt(entry: ReceiptEntry) {
     const r = entry.receipt;
     return { id: r.id, destination: r.destination, checkedAt: entry.checkedAt, stale: entry.stale === true || !entry.checkedAt,
@@ -40,28 +82,81 @@ function publicReceipt(entry: ReceiptEntry) {
         items: r.items.map(i => ({ id: i.id, client_id: i.client_id, state: i.state, kind: i.kind, reason: i.reason, version_id: i.version_id, handling_intent: i.handling_intent, confidence: i.user_assessment?.confidence, coverage: i.coverage, retrieval_state: i.retrieval_state, delivery_state: i.delivery_state, reference_state: i.reference_state, disposition: i.disposition, retention: i.retention, accepted_scope: i.accepted_scope, native_commit_verified: i.native_commit_verified, retryable: i.retryable, payload_available: i.payload_available })) };
 }
 async function recentFor(opts: Options, a: Auth): Promise<ReceiptEntry[]> {
-    const existing = await get<ReceiptEntry[]>(session, 'recent');
-    const legacy = existing === undefined ? await get<ReceiptEntry>(session, 'last') : undefined;
+    const existing = await get<ReceiptEntry[]>(session, await activeSlot('recent'));
+    const legacy = existing === undefined ? await get<ReceiptEntry>(session, await activeSlot('last')) : undefined;
     return (existing ?? (legacy ? [legacy] : [])).filter(e => e.base === opts.base && e.binding === a.binding && (e.version === 1 || e.receipt.request_key === e.clientKey) && a.capabilities.destinations.some(d => d.id === e.receipt.destination)).slice(0, RECENT_LIMIT);
 }
 async function saveRecent(entries: ReceiptEntry[]) {
-    await session.set({ recent: entries.slice(0, RECENT_LIMIT).map(e => ({ ...e, receipt: redactReceipt(e.receipt) })) });
-    await session.remove('last'); // migrate the previous single-receipt session key
+    await session.set({ [await activeSlot('recent')]: entries.slice(0, RECENT_LIMIT).map(e => ({ ...e, receipt: redactReceipt(e.receipt) })) });
+    await session.remove(await activeSlot('last'));
 }
 async function state() {
     const opts = await options(), a = await auth(), p = await get<Pending>(session, 'pending');
     const recent = opts && a ? (await recentFor(opts, a)).map(publicReceipt) : [];
-    return { options: opts, connected: !!(opts && a), capabilities: a?.capabilities, pending: p ? publicPending(p) : undefined, last: recent[0], recent, dashboard: opts ? dashboardUrl(opts.base, opts.dashboardPath) : undefined };
+    const all=await profiles(), selected=await activeProfile();
+    return { options: opts, connected: !!(opts && a), capabilities: a?.capabilities, pending: p ? publicPending(p) : undefined, last: recent[0], recent,
+        profiles: all.map(({id,label,options})=>({id,label,base:options.base,destination:options.destination})), activeProfile:selected,
+        viewBinding:a?.binding,
+        dashboard: opts ? dashboardUrl(opts.base, opts.dashboardPath) : undefined };
 }
-async function connect(raw: unknown, rawToken: unknown) { const opts = validateOptions(raw), token = validateToken(rawToken), old = await options(), p = await get<Pending>(session, 'pending'); const binding = await sha(opts.base + '\n' + token); if (p && (p.base !== opts.base || p.binding !== binding))
-    fail('Pending capture belongs to another server/credential. Explicitly discard it or reconnect with the original credential.'); const caps = await discover(opts, token); if (!caps.destinations.length)
-    fail('Credential has no reference destinations.'); if (!caps.destinations.some(d => d.id === opts.destination))
-    opts.destination = caps.destinations[0]!.id; const prev = await auth(); if (!prev || prev.binding !== binding)
-    await session.remove(['last', 'recent']); if (caps.version === 2 && !opts.dashboardPath && caps.dashboardPath) opts.dashboardPath = caps.dashboardPath; await local.set({ options: opts }); await session.set({ auth: { contractRevision: 2, token, binding, capabilities: caps } }); if (old && permissionPattern(old.base) !== permissionPattern(opts.base))
-    await browser.permissions.remove({ origins: [permissionPattern(old.base)] }).catch(() => false); return state(); }
+async function connect(raw: unknown, rawToken: unknown, rawName?: unknown, replaceExisting=false) {
+    const opts=validateOptions(raw), token=rawToken==='' ? '' : validateToken(rawToken);
+    // A named profile is a single pinned installation/collection/principal.
+    // Preserve old unnamed fixture routes without treating them as modern pins.
+    const label=rawName===undefined?'Default':profileName(rawName);
+    const all=await profiles();
+    const existing=rawName===undefined?all.find(p=>p.id==='default'):all.find(p=>p.label===label);
+    const id=existing?.id ?? (rawName===undefined?'default':crypto.randomUUID());
+    const pending=await get<Pending>(session,'pending');
+    if(pending && (pending.profileId??'default')!==id)
+        fail('Pending capture belongs to another server/credential. Resolve it first.');
+    if(pending && pending.base!==opts.base)
+        fail('Pending capture belongs to another server/credential.');
+    if(replaceExisting && pending) fail('Resolve the pending capture before replacing a destination.');
+    // Never trust identity supplied by a UI; discover the actual endpoint.
+    delete opts.installationId; delete opts.principalId; delete opts.authentication;
+    if(pending && !existing?.options.installationId && pending.binding!==await sha(opts.base+'\n'+token))
+        fail('Pending capture belongs to another server/credential. Reconnect with the original credential.');
+    const caps=await discover(opts,token);
+    if(!caps.destinations.length) fail('Credential has no reference destinations.');
+    if(!token && (caps.authentication!=='trusted'||!caps.installationId||!caps.principalId))
+        fail('Server does not explicitly support credential-free capture.');
+    if(rawName!==undefined && (!caps.installationId||!caps.principalId||caps.version!==2))
+        fail('Named profiles require a current Docsrc server with stable identity.');
+    if(!opts.destination && caps.destinations.length===1) opts.destination=caps.destinations[0]!.id;
+    if(!caps.destinations.some(d=>d.id===opts.destination))
+        fail('Select an authorized collection: '+caps.destinations.map(d=>d.id).join(', '));
+    if(caps.installationId) {
+        opts.installationId=caps.installationId; opts.principalId=caps.principalId;
+        opts.authentication=token?'required':'trusted';
+    }
+    const previous=existing?.options;
+    if(rawName!==undefined && previous && !replaceExisting &&
+        (previous.base!==opts.base||previous.destination!==opts.destination||
+         previous.installationId!==opts.installationId||previous.principalId!==opts.principalId||
+         previous.authentication!==opts.authentication))
+        fail('Destination changed. Reconcile old captures, then explicitly replace this profile.');
+    const binding=await sha(opts.installationId
+        ? [opts.base,opts.installationId,opts.principalId,opts.destination,opts.authentication].join('\n')
+        : opts.base+'\n'+token);
+    if(pending && (pending.binding!==binding||pending.destination!==opts.destination))
+        fail('Pending capture belongs to another server/credential. Explicitly discard it or reconnect with the original credential.');
+    const prev=await get<Auth>(session,slot(id,'auth'));
+    if(!prev||prev.binding!==binding) await session.remove([slot(id,'last'),slot(id,'recent')]);
+    if(caps.version===2&&!opts.dashboardPath&&caps.dashboardPath) opts.dashboardPath=caps.dashboardPath;
+    if(!existing&&all.length>=32) fail('Destination profile limit reached (32).');
+    const updated={id,label,options:opts};
+    await local.set({profiles:[...all.filter(p=>p.id!==id),updated],activeProfile:id});
+    await session.set({[slot(id,'auth')]:{contractRevision:2,token,binding,
+        capabilities:opts.installationId?{...caps,destinations:caps.destinations.filter(d=>d.id===opts.destination)}:caps}});
+    if(previous && permissionPattern(previous.base)!==permissionPattern(opts.base) &&
+       !all.some(p=>p.id!==id&&permissionPattern(p.options.base)===permissionPattern(previous.base)))
+        await browser.permissions.remove({origins:[permissionPattern(previous.base)]}).catch(()=>false);
+    return state();
+}
 async function attempt(p: Pending) {
     const { opts, a } = await requireConnection();
-    if (p.base !== opts.base || p.binding !== a.binding)
+    if ((p.profileId??'default')!==await activeProfile() || p.base !== opts.base || p.binding !== a.binding)
         fail('Credential/server changed; original capture cannot be replayed.');
     if (p.blocked || p.attempts >= 5)
         fail('Retry blocked; reconcile or explicitly discard the pending capture.');
@@ -97,7 +192,7 @@ async function attempt(p: Pending) {
     catch (error) {
         const e = error instanceof ApiError ? error : new ApiError('Receipt validation failed; outcome unknown. Reconcile before discarding.');
         if (e.status === 401 || e.status === 403 || e.status === 422)
-            await session.remove(['auth', 'last', 'recent']);
+            await clearConnection();
         p.blocked = ![0, 401, 403, 429, 500, 502, 503, 504].includes(e.status) || p.attempts >= 5;
         p.nextAt = Date.now() + Math.max(e.retryAfter, Math.min(60000, 1000 * 2 ** p.attempts) + Math.floor(Math.random() * 1000));
         p.message = e.message + (p.blocked ? ' Automatic replay blocked.' : ' Retry sends identical bytes.');
@@ -120,7 +215,7 @@ async function submit(input: unknown) {
         return state();
     }
     const pending: Pending = {
-        base: opts.base, binding: a.binding, destination: payload.requested_destination,
+        profileId:await activeProfile(), base: opts.base, binding: a.binding, destination: payload.requested_destination,
         id: payload.capture_id, version: payload.schema_version, body, contractRevision: 2,
         attempts: 0, nextAt: 0, blocked: false, message: 'Ready to send.'
     };
@@ -168,20 +263,37 @@ async function dispatch(message: unknown, sender: Sender) {
     const m = obj(message);
     switch (m.type) {
         case 'state': return state();
-        case 'connect': return connect(m.options, m.token);
+        case 'connect': return connect(m.options, m.token, m.profile, m.replace === true);
+        case 'switchProfile': return switchProfile(String(m.id));
+        case 'removeProfile': {
+            const id=String(m.id), all=await profiles(), selected=all.find(p=>p.id===id);
+            if(!selected) fail('Unknown destination profile.');
+            const pending=await get<Pending>(session,'pending');
+            if(pending && (pending.profileId??'default')===id)
+                fail('Resolve pending capture before removing its profile.');
+            const remaining=all.filter(p=>p.id!==id);
+            await clearConnection(id);
+            if(await activeProfile()===id)
+                await local.set({activeProfile:remaining[0]?.id??'default'});
+            await local.set({profiles:remaining});
+            if(id==='default') await local.remove('options');
+            if(!remaining.some(p=>permissionPattern(p.options.base)===permissionPattern(selected.options.base)))
+                await browser.permissions.remove({origins:[permissionPattern(selected.options.base)]}).catch(()=>false);
+            return state();
+        }
         case 'disconnect': {
-            const o = await options();
+            const all = await profiles(), o = await options();
             if (await get<Pending>(session, 'pending') && m.discard !== true)
                 fail('Explicitly discard pending data before disconnecting.');
             await session.clear();
-            if (o)
-                await browser.permissions.remove({ origins: [permissionPattern(o.base)] }).catch(() => false);
+            for(const base of new Set([...all.map(p=>p.options.base),...(o?[o.base]:[])]))
+                await browser.permissions.remove({ origins: [permissionPattern(base)] }).catch(() => false);
             if (m.clear === true)
                 await local.clear();
             return state();
         }
         case 'logout': {
-            await session.remove(['auth', 'last', 'recent']);
+            await clearConnection();
             return state();
         }
         case 'target': {
@@ -212,7 +324,14 @@ async function dispatch(message: unknown, sender: Sender) {
                 fail('Invalid sensitivity.');
             return extract(target as unknown as Target, mode, s, a.capabilities.limits);
         }
-        case 'submit': return submit(m.draft);
+        case 'submit': {
+            const id=await activeProfile(), a=await auth();
+            // Multiple popup/options tabs may coexist. A stale view cannot
+            // submit to a different profile even when collection names match.
+            if(id!=='default' && (m.profileId!==id || !a || m.viewBinding!==a.binding))
+                fail('Destination changed. Reopen the capture before submitting.');
+            return submit(m.draft);
+        }
         case 'retry': {
             const p = await get<Pending>(session, 'pending');
             if (!p)
@@ -240,7 +359,7 @@ async function dispatch(message: unknown, sender: Sender) {
                 return { ...e, receipt: r, checkedAt: Date.now(), stale: false };
             }));
             if (refreshed.some(r => r.status === 'rejected' && r.reason instanceof ApiError && r.reason.status === 401)) {
-                await session.remove(['auth', 'last', 'recent']);
+                await clearConnection();
                 return state();
             }
             await saveRecent(refreshed.map((r, i) => r.status === 'fulfilled' ? r.value : { ...history[i]!, stale: true }));
@@ -251,7 +370,8 @@ async function dispatch(message: unknown, sender: Sender) {
             const dest = safeId(m.destination);
             if (!a.capabilities.destinations.some(x => x.id === dest) || typeof m.publicDefault !== 'boolean')
                 fail('Invalid defaults.');
-            await local.set({ options: { ...opts, destination: dest, publicDefault: m.publicDefault } });
+            if(opts.installationId&&dest!==opts.destination) fail('Create a separate profile for another collection.');
+            await storeOptions({...opts,destination:dest,publicDefault:m.publicDefault});
             return state();
         }
         case 'remember': {
@@ -259,7 +379,8 @@ async function dispatch(message: unknown, sender: Sender) {
             const dest = safeId(m.destination);
             if (!a.capabilities.destinations.some(x => x.id === dest))
                 fail('Unauthorized destination.');
-            await local.set({ options: { ...opts, destination: dest } });
+            if(opts.installationId&&dest!==opts.destination) fail('Create a separate profile for another collection.');
+            await storeOptions({...opts,destination:dest});
             return state();
         }
         default: fail('Unsupported extension message.');
@@ -275,10 +396,9 @@ catch (e) {
 } }); });
 browser.runtime.onInstalled.addListener(() => { void browser.menus.removeAll().then(() => { browser.menus.create({ id: 'capture-page', title: 'Capture page', contexts: ['page'] }); browser.menus.create({ id: 'capture-selection', title: 'Capture selected text', contexts: ['selection'] }); browser.menus.create({ id: 'capture-link', title: 'Capture this link', contexts: ['link'] }); }); });
 browser.menus.onClicked.addListener((i, t) => { void locked(async () => { await init; await contextAction(i, t); }).catch(() => { }); });
-browser.permissions.onRemoved.addListener(() => { void locked(async () => { const o = await options(); if (!o)
-    return; try {
-    await checkPermissions(o.base);
-}
-catch {
-    await session.remove(['auth', 'last', 'recent']);
-} }); });
+browser.permissions.onRemoved.addListener(() => { void locked(async () => {
+    for(const p of await profiles()) {
+        try { await checkPermissions(p.options.base); }
+        catch { await clearConnection(p.id); }
+    }
+}); });

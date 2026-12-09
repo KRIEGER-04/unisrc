@@ -31,10 +31,14 @@ class Application:
     sessions: Sessions
     service_id: str
     nonce: str
+    authentication: str
 
 
-def serve(state: Path,port: int=8765, *, lan: str | None=None) -> None:
+def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: str | None=None) -> None:
     bind=listener_address(lan)
+    authentication=authentication or ("required" if lan is not None else "trusted")
+    if authentication not in {"trusted","required"}:
+        raise ValueError("invalid authentication mode")
     if not 0<=port<=65535:
         raise ValueError("invalid service port")
     with open_installation(state) as (installation,db):
@@ -43,7 +47,8 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None) -> None:
         # occurs merely because an installation exists.
         scheduler=Scheduler(lib)
         credentials=Credentials(db)
-        app=Application(lib,credentials,Sessions(credentials),uuid4().hex,secrets.token_urlsafe(32))
+        app=Application(lib,credentials,Sessions(credentials,trusted=authentication=="trusted"),
+                        uuid4().hex,secrets.token_urlsafe(32),authentication)
         descriptor=installation.state/DESCRIPTOR
         socket_path=installation.state/SOCKET
         for path,is_socket in ((descriptor,False),(socket_path,True)):
@@ -69,7 +74,9 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None) -> None:
             published=True
             if lan is not None:
                 print("WARNING: LAN HTTP is unencrypted; use only a trusted private network. Do not forward this port.",flush=True)
-            print("Docsrc service: "+http.origin,flush=True)
+            if lan is not None and authentication=="trusted":
+                print("WARNING: authentication disabled; every reachable private-network peer is trusted with full library and owner access.",flush=True)
+            print("Docsrc service: "+http.origin+" (authentication: "+authentication+")",flush=True)
             with selectors.DefaultSelector() as selector:
                 selector.register(http,selectors.EVENT_READ)
                 selector.register(local,selectors.EVENT_READ)
