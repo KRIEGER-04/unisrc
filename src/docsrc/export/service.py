@@ -76,6 +76,9 @@ class CheckpointUpdate:
 def prepare_export(library: Library, actor: Actor, options: ExportOptions,
                    collection: str = "reference") -> tuple[ExportResult, CheckpointUpdate | None]:
     actor.require(collection,save=bool(options.checkpoint))
+    if options.checkpoint:
+        from docsrc.core.collections import require_collection_writable
+        require_collection_writable(library.db,collection)
     catalog=Catalog(library)
     if catalog.missing_count(actor,collection):
         raise IntegrityError("catalog has unverified or missing sources; reconcile before exporting")
@@ -128,6 +131,8 @@ def commit_checkpoint(library: Library, actor: Actor, update: CheckpointUpdate,
                       collection: str = "reference") -> None:
     """Explicitly called by a trusted adapter only after successful output."""
     actor.require(collection,save=True)
+    from docsrc.core.collections import require_collection_writable
+    require_collection_writable(library.db,collection)
     with library.db:
         row=library.db.execute("SELECT selector,state FROM export_checkpoints WHERE actor=? AND collection=? AND name=?",
                                (actor.id,collection,update.name)).fetchone()
