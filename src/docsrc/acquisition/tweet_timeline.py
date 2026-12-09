@@ -45,6 +45,22 @@ def canonical_author(url: str) -> str:
     return "https://x.com/"+author_handle(url)
 
 
+def is_author_url(url: str) -> bool:
+    try:
+        author_handle(url)
+    except ValueError:
+        return False
+    return True
+
+
+def timeline_options_requested(args: object) -> bool:
+    """Defaults are supplied by author dispatch, not argparse, so explicitly
+    supplied timeline options cannot be silently ignored on ordinary saves."""
+    return (any(getattr(args,key,None) is not None for key in
+                ("since","until","page_size","max_pages","cursor","media","image_max_mib","video_max_mib"))
+            or any(bool(getattr(args,key,False)) for key in ("focal_only","include_replies")))
+
+
 def cursor_value(value: object) -> str | None:
     if value is None or value=="":
         return None
