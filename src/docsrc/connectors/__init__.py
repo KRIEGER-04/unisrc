@@ -1,0 +1,1 @@
+"""Optional source discovery adapters."""
