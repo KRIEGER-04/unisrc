@@ -1,54 +1,97 @@
+// Real dashboard integration, with disposable local service state and fixture text.
 const { chromium } = require("playwright");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn, spawnSync } = require("node:child_process");
+const assert = require("node:assert/strict");
+
 (async () => {
-  const browser = await chromium.launch({executablePath:process.env.CAPTURE_TEST_CHROMIUM, headless:true});
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"docsrc-ui-"));
+  const state=path.join(root,"state");
+  const prefix=["-m","docsrc","--installation",state];
+  const python=process.env.PYTHON||"python";
+  let service,browser;
+  function cli(...args) {
+    const result=spawnSync(python,[...prefix,...args],{encoding:"utf8",timeout:20000});
+    if(result.status!==0)throw Error("Fixture CLI command failed: "+args[0]);
+    return JSON.parse(result.stdout);
+  }
   try {
-    const page=await browser.newPage();
-    await page.goto(process.env.CAPTURE_URL+"/capture");
-    await page.getByLabel("Access token").fill(process.env.CAPTURE_TOKEN);
-    await page.getByRole("button",{name:"Connect"}).click();
-    await page.locator("#content").fill("A browser-submitted synthetic reference");
-    await page.getByRole("button",{name:"Submit"}).click();
-    await page.getByText(/^Receipt [a-f0-9-]{36}$/).waitFor();
-    await page.getByRole("button",{name:/^Review /}).first().click();
-    await page.getByText("A browser-submitted synthetic reference",{exact:true}).waitFor();
-    await page.getByRole("button",{name:"Approve for reference library"}).click();
-    await page.locator("#results").filter({hasText:"queued"}).waitFor();
+    cli("init","--library",path.join(root,"library"));
+    const owner=cli("auth","create","--role","owner","--label","browser fixture");
+    service=spawn(python,[...prefix,"serve","--port","0"],{stdio:"ignore"});
+    let origin;
+    const deadline=Date.now()+20000;
+    while(Date.now()<deadline) {
+      if(service.exitCode!==null)throw Error("Fixture service exited");
+      try {
+        const descriptor=JSON.parse(fs.readFileSync(path.join(state,"service.json"),"utf8"));
+        if((await fetch(descriptor.http_origin+"/",{signal:AbortSignal.timeout(1000)})).ok) {
+          origin=descriptor.http_origin;break;
+        }
+      }catch{}
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    if(!origin)throw Error("Fixture service not available");
+    browser=await chromium.launch({executablePath:process.env.CAPTURE_TEST_CHROMIUM,headless:true});
+    const page=await browser.newPage({acceptDownloads:true});
+    const errors=[];
+    page.on("pageerror",error=>errors.push(error.message));
+    await page.goto(origin);
+    await page.getByLabel("Access token").fill(owner.token);
+    await page.getByRole("button",{name:"Connect",exact:true}).click();
+    await page.getByRole("button",{name:"Capture",exact:true}).click();
+    await page.locator("#content").fill("A staged browser input");
     await page.locator("#handling").selectOption("stage");
     await page.locator("#confidence").selectOption("low");
-    await page.locator("#content").fill("A staged browser input");
-    await page.getByRole("button",{name:"Submit"}).click();
-    await page.getByRole("button",{name:/^Review staged /}).first().click();
-    await page.getByText("A staged browser input",{exact:true}).waitFor();
-    const reason = "<script>private_marker()</script>\nA second line";
-    const staged = await page.request.post(process.env.CAPTURE_URL+"/api/v2/captures", {
-      headers:{Authorization:"Bearer "+process.env.CAPTURE_TOKEN},
-      data:{schema_version:2,capture_id:"dashboard-review",requested_destination:"health.reference",source_channel:"fixture",
-            sensitivity:"public",context:{user_note:reason},items:[{item_id:"note",text:"Review display fixture",handling_intent:"stage"}]}
-    });
-    if (staged.status() !== 202) throw Error("Could not stage review fixture");
-    const reasonItem = (await staged.json()).items[0].item_id;
-    const action=page.waitForResponse(r=>r.url().endsWith("/actions") && r.status()===200);
+    const reason="<script>private_marker()</script>\nA second line";
+    await page.locator("#capture-note").fill(reason);
+    const submitted=page.waitForResponse(r=>r.url().endsWith("/api/v2/captures")&&r.request().method()==="POST"&&r.status()===202);
+    await page.getByRole("button",{name:"Submit",exact:true}).click();
+    await submitted;
+    await page.locator("#status").filter({hasText:/Receipt .*staged/}).waitFor();
+    await page.getByRole("button",{name:"Staging",exact:true}).click();
+    await page.getByRole("button",{name:/^Review [a-f0-9]{32}$/}).first().click();
+    await page.locator("#review pre").filter({hasText:"A staged browser input"}).waitFor();
+    await page.locator("#review pre").filter({hasText:"private_marker()"}).waitFor();
+    assert.equal(await page.locator("#review pre").last().textContent(),reason);
+    assert.equal(await page.locator("#review script").count(),0);
+    const action=page.waitForResponse(r=>r.url().endsWith("/actions")&&r.status()===200);
     await page.getByRole("button",{name:"Promote",exact:true}).click();
     await action;
-    await page.reload();
-    await page.locator("#results").filter({hasText:"needs_review"}).waitFor();
-    await page.reload();
-    await page.getByRole("button",{name:"Review staged "+reasonItem,exact:true}).click();
-    if (await page.locator("#review pre").last().textContent() !== reason) throw Error("Reason lost plain-text formatting");
-    if (await page.locator("#review script").count()) throw Error("Reason interpreted as markup");
-    await page.getByRole("button",{name:"Connectors",exact:true}).click();
-    await page.getByRole("button",{name:"Add connector"}).click();
-    await page.getByLabel("Instance ID").fill("browser-fixture");
-    await page.getByLabel("Label",{exact:true}).fill("Browser fixture");
-    await page.getByLabel("endpoint",{exact:true}).fill("https://example.org/feed");
-    await page.getByLabel("Initial collection").selectOption("available");
-    await page.getByRole("button",{name:"Save connector"}).click();
-    await page.getByText("Browser fixture · rss",{exact:true}).waitFor();
-    await page.getByRole("button",{name:"pause",exact:true}).click();
-    await page.getByRole("button",{name:"resume",exact:true}).waitFor();
-    await page.getByRole("button",{name:"Save history",exact:true}).click();
-    await page.getByText("No matching saved sources.").waitFor();
-    await page.getByRole("button",{name:"Sign out"}).click();
+    await page.locator("#status").filter({hasText:"Review action completed: promote"}).waitFor();
+    await page.getByRole("button",{name:"Library",exact:true}).click();
+    await page.getByRole("button",{name:"Versions",exact:true}).click();
+    await page.getByRole("button",{name:"Read saved content",exact:true}).click();
+    await page.locator("#library-detail pre").filter({hasText:"A staged browser input"}).waitFor();
+    assert.ok(!(await page.locator("#library-detail pre").textContent()).includes("private_marker"));
+    const downloaded=page.waitForEvent("download");
+    await page.getByRole("link",{name:"Download Markdown",exact:true}).click();
+    const download=await downloaded;
+    assert.ok(fs.readFileSync(await download.path(),"utf8").includes("A staged browser input"));
+    const rows=cli("library","list");
+    assert.equal(rows.length,1);
+    assert.equal(rows[0].metadata.title,"Supplied text");
+    await page.getByRole("button",{name:"Plan permanent deletion",exact:true}).click();
+    await page.getByRole("button",{name:"Confirm exact deletion",exact:true}).waitFor();
+    page.once("dialog",dialog=>dialog.accept());
+    await page.getByRole("button",{name:"Confirm exact deletion",exact:true}).click();
+    await page.locator("#status").filter({hasText:"Managed source deleted."}).waitFor();
+    assert.equal(cli("library","list").length,0);
+    await page.getByRole("button",{name:"Sign out",exact:true}).click();
     await page.getByLabel("Access token").waitFor();
-  } finally { await browser.close(); }
-})().catch(error => {console.error("Capture UI did not complete the review flow", error); process.exitCode=1;});
+    assert.deepEqual(errors,[]);
+    console.log("Real Chromium dashboard capture/review/version/download/delete flow passed");
+  }finally {
+    if(browser)await browser.close();
+    if(service&&service.exitCode===null) {
+      service.kill("SIGTERM");
+      await new Promise(resolve=>{
+        const timer=setTimeout(()=>{service.kill("SIGKILL");resolve();},5000);
+        service.once("exit",()=>{clearTimeout(timer);resolve();});
+      });
+    }
+    fs.rmSync(root,{recursive:true,force:true});
+  }
+})().catch(error=>{console.error("Dashboard integration fixture failed:",error.message);process.exitCode=1;});

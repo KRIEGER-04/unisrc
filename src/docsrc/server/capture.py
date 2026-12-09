@@ -6,10 +6,10 @@ capture row binds wire bytes and keeps human notes outside portable Markdown.
 from __future__ import annotations
 
 import base64
-from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import json
 import re
+import shutil
 from typing import Annotated, Literal
 from uuid import UUID, uuid5, NAMESPACE_URL
 
@@ -134,8 +134,11 @@ def _validate_destination(actor: Actor,collection: str) -> None:
 
 
 def capabilities(actor: Actor, *, capture_only: bool) -> dict:
-    profiles=["explicit_bookmark","browser_snapshot","https_plain_text","https_html","https_pdf",
-              "public_focal_post","public_caption_track"]
+    profiles=["explicit_bookmark","browser_snapshot","https_plain_text","https_html","public_focal_post"]
+    if shutil.which("pdftotext"):
+        profiles.append("https_pdf")
+    if shutil.which("yt-dlp"):
+        profiles.append("public_caption_track")
     destinations=[c for c in sorted(actor.collections) if c=="reference"]
     return {"schema":"CaptureCapabilities/v2","status":"CaptureStatus/v2","protocol_versions":[2],
             "capture_only":capture_only,"destinations":destinations,"destination_profiles":[

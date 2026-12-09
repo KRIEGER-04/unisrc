@@ -157,6 +157,8 @@ async function review(id) {
     append(panel,"h3",output.metadata?.title||output.source_id||"Output");
     if(output.coverage)append(panel,"p","Coverage: "+output.coverage);
     if(output.preview!==undefined)append(panel,"pre",output.preview);
+    for(const asset of output.artifacts||[])link(panel,"Download "+asset.name,"/api/v2/staging/"+id+"/artifact?"+
+      new URLSearchParams({revision:String(item.revision),role:asset.role,name:asset.name,output:String((item.outputs||[]).indexOf(output)+1)}),true);
   }
   if(item.input)append(panel,"pre",JSON.stringify(item.input,null,2));
   for(const note of item.capture_annotations||[]) {

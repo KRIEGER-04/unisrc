@@ -300,6 +300,27 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.http("POST","/api/v2/local",{},{"Cookie":self.cookie,"Origin":self.origin,"X-CSRF-Token":self.csrf})[0],404)
         self.assertEqual(self.http("GET","/../../etc/passwd",headers={"Cookie":self.cookie})[0],404)
 
+    def test_url_stage_and_explicit_bookmark_use_shared_core(self):
+        self.start()
+        url="https://example.org/reference"
+        bookmark=envelope(sensitivity="public")
+        bookmark["items"]=[{"item_id":"1","kind":"web_capture","locator":url,
+                            "capture_intent":"link_only","acquisition_policy":"none",
+                            "handling_intent":"retain"}]
+        saved=self.capture_call(bookmark)
+        self.assertEqual(saved["items"][0]["coverage"],"bookmark")
+        self.assertEqual(saved["items"][0]["retrieval_state"],"not_requested")
+        stage=envelope(sensitivity="public")
+        stage["items"]=[{"item_id":"1","kind":"web_capture","locator":url,
+                         "capture_intent":"link_only","acquisition_policy":"server_if_allowed",
+                         "handling_intent":"stage"}]
+        result=self.capture_call(stage)
+        self.assertEqual(result["items"][0]["reference_state"],"staged")
+        self.assertEqual(result["items"][0]["retrieval_state"],"requested")
+        self.login()
+        self.assertEqual(len(self.owner_call("GET","/api/v2/library")["items"]),1)
+        self.assertEqual(self.owner_call("GET","/api/v2/staging")["items"][0]["retrieval"],"unacquired")
+
     def test_restart_stale_descriptor_and_session_expiry(self):
         self.start()
         saved=self.capture_call(envelope())
@@ -332,6 +353,7 @@ class CaptureCoreTest(unittest.TestCase):
                 with patch("docsrc.acquisition.tweet.live_http",return_value=raw) as transport:
                     saved=acquire(lib,LOCAL_OWNER,IntakeRequest("cli","reference",AdmissionPolicy.AUTO_SAVE,AcquisitionRequest(url)))
                     first=envelope(sensitivity="public")
+                    first["context"]["tags"]=[]  # identical processor/metadata options as CLI
                     first["items"]=[{"item_id":"1","kind":"web_capture","locator":url,
                                      "capture_intent":"link_only","acquisition_policy":"server_if_allowed",
                                      "profile_hint":"tweet","metadata":{"status_id":"42"},
