@@ -4,16 +4,19 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import json
+import re
 from pathlib import Path
 import sqlite3
 import sys
 from uuid import uuid4
 
-from .acquisition.supplied import bookmark, supplied_file
-from .core.commands import CoreError, IntakeRequest, LOCAL_OWNER
+from .acquisition.batch import discover, file_request
+from .acquisition.dispatch import UnsupportedProfile
+from .core.intake import acquire
+from .core.commands import CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER
 from .core.installation import default_state, initialize, open_installation
 from .core.library import Library
-from .core.models import AdmissionPolicy, SourceIdentity
+from .core.models import AcquisitionRequest, AdmissionPolicy, SourceIdentity, fingerprint
 
 
 def parser() -> argparse.ArgumentParser:
@@ -22,9 +25,13 @@ def parser() -> argparse.ArgumentParser:
     commands = p.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init")
     init.add_argument("--library", type=Path)
-    save = commands.add_parser("save", help="save a local UTF-8 text/Markdown file or explicit bookmark")
-    save.add_argument("input")
-    save.add_argument("--bookmark", action="store_true")
+    save = commands.add_parser("save", help="save URLs, local files or selected directories")
+    save.add_argument("inputs", nargs="+")
+    profile = save.add_mutually_exclusive_group()
+    profile.add_argument("--bookmark", action="store_true")
+    profile.add_argument("--profile", default="auto")
+    save.add_argument("--tag", action="append", default=[])
+    save.add_argument("--reprocess", action="store_true")
     save.add_argument("--request-id", default=None)
     commands.add_parser("status", help="inspect registry counts and pending recovery without executing it")
     library = commands.add_parser("library")
@@ -45,6 +52,68 @@ def parser() -> argparse.ArgumentParser:
 
 def emit(value: object) -> None:
     print(json.dumps(value, ensure_ascii=True, indent=2))
+
+
+def save_inputs(library: Library, args: argparse.Namespace) -> int:
+    profile = "bookmark" if args.bookmark else args.profile
+    tags = tuple(dict.fromkeys(args.tag))
+    root_id = args.request_id or uuid4().hex
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}", root_id):
+        raise ValueError("invalid request ID")
+    excluded = (library.installation.state, library.installation.library)
+    batch = len(args.inputs) > 1 or any(
+        not value.lower().startswith(("https://", "http://"))
+        and Path(value).expanduser().is_dir() for value in args.inputs
+    )
+    outcomes = []
+
+    def submit(label: str, request: AcquisitionRequest) -> None:
+        request_id = ("batch-" + fingerprint({"batch": root_id, "input": label})) if batch else root_id
+        result = acquire(library, LOCAL_OWNER, IntakeRequest(
+            request_id, "reference", AdmissionPolicy.AUTO_SAVE, request))
+        outcomes.append({"input": label, **asdict(result)})
+
+    def attempt(label: str, make_request) -> None:
+        try:
+            request = make_request()
+        except UnsupportedProfile as exc:
+            outcomes.append({"input": label, "status": "unsupported", "error": str(exc)})
+            return
+        except (CoreError, OSError, ValueError) as exc:
+            outcomes.append({"input": label, "status": "failed", "error": str(exc)})
+            return
+        try:
+            submit(label, request)
+        except UnsupportedProfile as exc:
+            outcomes.append({"input": label, "status": "unsupported", "error": str(exc)})
+        except (IntegrityError, OSError, sqlite3.Error) as exc:
+            # The durable request may exist: never misreport a questionable write.
+            outcomes.append({"input": label, "status": "uncertain", "error": str(exc)})
+        except (CoreError, ValueError) as exc:
+            outcomes.append({"input": label, "status": "failed", "error": str(exc)})
+
+    try:
+        for value in args.inputs:
+            if value.lower().startswith(("https://", "http://")):
+                attempt(value, lambda: AcquisitionRequest(value, profile, tags=tags, reprocess=args.reprocess))
+                continue
+            for item in discover(Path(value), excluded):
+                if item.error:
+                    outcomes.append({"input": item.label, "status": "failed", "error": item.error})
+                else:
+                    attempt(item.label, lambda: file_request(item.path, profile, tags, args.reprocess))
+    except (CoreError, OSError) as exc:
+        outcomes.append({"status": "failed", "error": str(exc)})
+    if not outcomes:
+        outcomes.append({"status": "failed", "error": "no eligible inputs"})
+    good = {"saved", "duplicate"}
+    if not batch and len(outcomes) == 1 and outcomes[0]["status"] in good:
+        emit({k: v for k, v in outcomes[0].items() if k != "input"})
+    else:
+        counts = {status: sum(o["status"] == status for o in outcomes)
+                  for status in ("saved", "duplicate", "unsupported", "failed", "uncertain")}
+        emit({"batch_id": root_id, "counts": counts, "items": outcomes})
+    return 0 if all(o["status"] in good for o in outcomes) else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -68,19 +137,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             library.recover()
             if args.command == "save":
-                if args.bookmark:
-                    packet = bookmark(args.input)
-                elif args.input.lower().startswith(("https://", "http://")):
-                    raise CoreError("URL retrieval is not integrated; use --bookmark for link-only capture")
-                else:
-                    path = Path(args.input).expanduser()
-                    resolved = path.resolve()
-                    if any(root == resolved or root in resolved.parents for root in (installation.state, installation.library)):
-                        raise CoreError("cannot ingest managed state or library output as a new input")
-                    packet = supplied_file(path)
-                receipt = library.save(LOCAL_OWNER, IntakeRequest(
-                    args.request_id or uuid4().hex, "reference", AdmissionPolicy.AUTO_SAVE, packet))
-                emit(asdict(receipt))
+                return save_inputs(library, args)
             elif args.action == "list":
                 emit(library.list(LOCAL_OWNER))
             elif args.action == "show":

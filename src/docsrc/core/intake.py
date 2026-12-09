@@ -1,0 +1,65 @@
+"""Common acquisition entry point; reservation and caching use the one registry."""
+from __future__ import annotations
+
+from .commands import Actor, Conflict, CoreError, IntakeRequest, Receipt
+from .library import Library
+from .models import AcquisitionRequest, AdmissionPolicy, SourceIdentity, fingerprint
+from subprocess import TimeoutExpired
+from docsrc.acquisition.dispatch import produce, request_fingerprint, validate_request
+
+
+def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt:
+    actor.require(command.collection, save=True)
+    if command.admission != AdmissionPolicy.AUTO_SAVE or not isinstance(command.input, AcquisitionRequest):
+        raise CoreError("acquisition requires an authorized Save request")
+    library.recover()
+    request = command.input
+    profile = validate_request(request)
+    key = request_fingerprint(request, profile)
+    binding = fingerprint({"input": key, "admission": command.admission.value,
+                           "reprocess": request.reprocess})
+    args = (actor.id, command.collection, command.request_id)
+    db = library.db
+    prior = db.execute(
+        "SELECT * FROM acquisition_requests WHERE actor=? AND collection=? AND id=?", args
+    ).fetchone()
+    result = db.execute(
+        "SELECT version_id FROM requests WHERE actor=? AND collection=? AND id=?", args
+    ).fetchone()
+    if prior:
+        if prior["binding"] != binding:
+            raise Conflict("request ID already binds different acquisition input")
+        if result:
+            return library.receipt(actor, command.collection, command.request_id)
+    elif result:
+        raise Conflict("request ID already binds a supplied packet")
+    else:
+        if not db.execute("SELECT 1 FROM collections WHERE id=?", (command.collection,)).fetchone():
+            raise CoreError("unknown collection")
+        with db:
+            db.execute("INSERT INTO acquisition_requests VALUES (?, ?, ?, ?, ?)",
+                       (*args, binding, key if request.file is not None else None))
+    # New URL requests deliberately retrieve again; only exact local inputs are cached.
+    if request.file is not None and not request.reprocess:
+        cached = db.execute(
+            """SELECT r.version_id,o.observed_namespace,o.observed_external_id
+               FROM acquisition_requests a
+               JOIN requests r ON (r.actor,r.collection,r.id)=(a.actor,a.collection,a.id)
+               JOIN observations o ON (o.actor,o.collection,o.request_id)=(a.actor,a.collection,a.id)
+               JOIN versions v ON v.id=r.version_id
+               WHERE a.collection=? AND a.cache_key=? AND r.status IN ('saved','duplicate')
+               ORDER BY v.accepted_at DESC, v.id LIMIT 1""", (command.collection, key),
+        ).fetchone()
+        if cached:
+            return library.reuse_acquisition(actor, command.collection, command.request_id, binding,
+                                             cached["version_id"], SourceIdentity(cached["observed_namespace"],
+                                                                                cached["observed_external_id"]))
+    try:
+        packet = produce(request)
+    except (OSError, TimeoutExpired) as exc:
+        # Reservation exists, but no save command has started. Retrying the
+        # identical request is safe; this is an acquisition failure, not an
+        # uncertain library write.
+        raise CoreError("retrieval or extraction I/O failed before save") from exc
+    return library.save(actor, IntakeRequest(command.request_id, command.collection, command.admission, packet),
+                        acquisition_binding=binding)

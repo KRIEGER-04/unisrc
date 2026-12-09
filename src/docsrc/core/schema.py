@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -65,6 +65,15 @@ CREATE TABLE IF NOT EXISTS requests (
     CHECK ((status = 'pending' AND version_id IS NULL AND operation_id IS NOT NULL)
            OR (status <> 'pending' AND version_id IS NOT NULL))
 );
+CREATE TABLE IF NOT EXISTS acquisition_requests (
+    actor TEXT NOT NULL,
+    collection TEXT NOT NULL REFERENCES collections(id),
+    id TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    cache_key TEXT,
+    PRIMARY KEY (actor, collection, id)
+);
+CREATE INDEX IF NOT EXISTS acquisition_cache ON acquisition_requests(collection,cache_key);
 CREATE TABLE IF NOT EXISTS observations (
     actor TEXT NOT NULL,
     collection TEXT NOT NULL,
