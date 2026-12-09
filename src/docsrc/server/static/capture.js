@@ -151,10 +151,39 @@ async function showPage(page) {
   else if(page==="staging-page")await list();
   else if(page==="library-page")await library();
   else if(page==="connectors-page")await connectors();
+  else if(page==="consumers-page")await consumers();
   else if(page==="settings-page")await settings();
   else if(page==="operations-page")await operations();
 }
 for(const b of document.querySelectorAll("[data-panel]"))b.onclick=report(()=>showPage(b.dataset.panel));
+async function consumers() {
+  const data=await call("/api/v2/consumers");
+  const panel=field("consumer-list");panel.replaceChildren();
+  for(const item of data.items) {
+    const row=append(panel,"section","");
+    append(row,"h3",item.name);
+    append(row,"p",item.state+" · "+item.backfill+" · "+item.profile);
+    append(row,"p","Subscription ID: "+item.id);
+    append(row,"p",item.credential_configured?"Token configured":"No token configured");
+    append(row,"pre",JSON.stringify(item.counts,null,2));
+    const act=async(action)=>{
+      if(action==="revoke"&&!confirm("Permanently revoke this subscription? Pending deliveries are canceled. Consumer-owned copies are not deleted."))return;
+      await call("/api/v2/consumers/"+item.id+"/actions",{revision:item.revision,action});
+      await consumers();
+      field("status").textContent="Consumer "+action+" completed.";
+    };
+    if(item.state!=="revoked") {
+      button(row,item.state==="active"?"Pause":"Resume",()=>act(item.state==="active"?"pause":"resume"));
+      button(row,"Revoke subscription",()=>act("revoke"));
+    }
+  }
+  if(!data.items.length)append(panel,"p","No consumers configured.");
+}
+field("consumer-create").onsubmit=report(async()=>{
+  await call("/api/v2/consumers",{name:field("consumer-name").value,backfill:field("consumer-backfill").value});
+  field("consumer-name").value="";
+  await consumers();
+});
 let connectorKinds=[];
 async function connectors() {
   const data=await call("/api/v2/connectors");
