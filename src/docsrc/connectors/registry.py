@@ -5,8 +5,9 @@ from typing import Any
 from .base import Config, ScheduleDefinition, SourceConnector
 from .pubmed import PubMedConnector
 from .rss import RSSConnector
+from .twitter import TwitterConnector
 
-CONNECTORS: dict[str, SourceConnector[Any]] = {"rss": RSSConnector(), "pubmed": PubMedConnector()}
+CONNECTORS: dict[str, SourceConnector[Any]] = {"rss": RSSConnector(), "pubmed": PubMedConnector(), "twitter": TwitterConnector()}
 
 
 def validate(definition: ScheduleDefinition,
