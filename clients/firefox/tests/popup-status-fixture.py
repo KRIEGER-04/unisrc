@@ -1,0 +1,63 @@
+"""Offline popup UI smoke with mocked extension messaging in Chromium, not Firefox."""
+from pathlib import Path
+import base64
+import re
+from functools import lru_cache
+from playwright.sync_api import sync_playwright, expect
+
+root = Path(__file__).resolve().parents[1] / 'dist'
+capabilities = {
+    'version': 1, 'destinations': [{'id': 'fixture.reference', 'label': 'Fixture',
+    'profiles': ['generic', 'content'], 'intents': ['link_only', 'content_only'],
+    'acquisition': ['none'], 'assessment': False, 'handling': ['retain'],
+    'sensitivity': ['unknown', 'restricted', 'public']}], 'limits': {},
+}
+entry = {'id': '12345678-1234-4123-8123-123456789abc', 'destination': 'fixture.reference',
+         'checkedAt': 1765000000000, 'stale': False,
+         'outcome': {'label': 'Submitted', 'detail': 'Accepted by server; awaiting processing.'},
+         'items': [{'id': 'abcdefab-1234-4123-8123-123456789abc', 'kind': 'url', 'state': 'queued'}]}
+state = {'connected': True, 'capabilities': capabilities, 'recent': [entry], 'last': entry,
+         'options': {'destination': 'fixture.reference', 'publicDefault': False}}
+with sync_playwright() as pw:
+    browser = pw.chromium.launch(executable_path='/usr/bin/chromium', headless=True, args=['--no-sandbox'])
+    page = browser.new_page()
+    messages = []
+    def send(message):
+        messages.append(message['type'])
+        if message['type'] == 'target':
+            return {'ok': True, 'value': {'mode': 'bookmark', 'url': 'https://example.org/article', 'title': 'Fixture'}}
+        if message['type'] == 'refresh':
+            entry.update(outcome={'label': 'Saved', 'detail': 'Bookmark committed; no source retrieval.'})
+            entry['items'][0]['state'] = 'registered'
+        return {'ok': True, 'value': state}
+    page.expose_function('fixtureMessage', send)
+    # Use an in-memory DOM and real compiled ESM. Browser policy blocks even
+    # intercepted HTTPS navigation in this test environment.
+    html = (root/'popup.html').read_text()
+    html = re.sub(r'<script[^>]*src="js/popup.js"[^>]*></script>', '', html)
+    page.route('**/*', lambda route: route.abort())
+    page.set_content(html)
+    page.add_style_tag(content=(root/'style.css').read_text())
+    page.evaluate("""() => {
+        globalThis.browser={runtime:{sendMessage:message=>fixtureMessage(message)}};
+        if (!crypto.randomUUID) Object.defineProperty(crypto, 'randomUUID', {value:()=> '12345678-1234-4123-8123-123456789abc'});
+    }""")
+    @lru_cache(None)
+    def module_url(filename):
+        source = (root/'js'/filename).read_text()
+        source = re.sub(r"from ['\"]\./([^'\"]+)['\"]", lambda m: "from '" + module_url(m[1]) + "'", source)
+        return 'data:text/javascript;base64,' + base64.b64encode(source.encode()).decode()
+    page.evaluate('url => import(url)', module_url('popup.js'))
+    expect(page.locator('.receipt-label')).to_have_text('Saved')
+    expect(page.locator('#capturePanel')).to_be_visible()
+    assert messages == ['state','target','refresh'], messages
+    page.locator('#annotations summary').click()
+    page.locator('#note').fill('Draft survives refresh')
+    entry['stale'] = True
+    page.locator('#refresh').click()
+    expect(page.locator('.receipt-label')).to_have_text('Status unavailable')
+    expect(page.locator('.receipt-detail')).to_contain_text('Last known: Saved')
+    expect(page.locator('#note')).to_have_value('Draft survives refresh')
+    assert messages == ['state','target','refresh','refresh'], messages
+    browser.close()
+print('Offline popup fixture passed: reopening refresh, stale display, preserved draft (mock messaging, Chromium).')
