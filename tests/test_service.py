@@ -1,0 +1,369 @@
+"""Real HTTP and private local routing against disposable installations."""
+from __future__ import annotations
+
+import base64
+from datetime import datetime, timezone
+import http.client
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode, urlsplit
+from uuid import UUID, uuid4
+
+from docsrc.core.commands import IntakeRequest, LOCAL_OWNER, WriterActive
+from docsrc.core.installation import initialize, open_installation, writer_lock
+from docsrc.core.intake import acquire
+from docsrc.core.library import Library
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy
+from docsrc.server.auth import Credentials, Sessions, AuthenticationError
+from docsrc.server.capture import submit
+
+
+PNG=base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII=")
+
+
+def envelope(text="Synthetic browser text", *, handling="retain", cid=None, **options):
+    return {"schema_version":2,"capture_id":cid or str(uuid4()),"source_channel":"firefox",
+            "requested_destination":"reference","sensitivity":"unknown",
+            "context":{"user_note":"Private review note <script>never()</script>","tags":["fixture"]},
+            "items":[{"item_id":"1","kind":"web_capture","text":text,"capture_intent":"content_only",
+                      "acquisition_policy":"none","handling_intent":handling,
+                      "user_assessment":{"confidence":"low","rationale":"Private rationale"}}],**options}
+
+
+class ServiceTest(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        self.state=self.root/"state"
+        self.notes=self.root/"notes"
+        self.installation=initialize(self.state,self.notes)
+        with open_installation(self.state) as (_,db):
+            credentials=Credentials(db)
+            self.owner=credentials.create("owner","fixture owner")
+            self.capture=credentials.create("capture","fixture capture")
+            self.other=credentials.create("capture","another capture")
+        self.process=None
+        self.addCleanup(self.stop)
+
+    def start(self):
+        self.process=subprocess.Popen([sys.executable,"-m","docsrc","--installation",str(self.state),"serve","--port","0"],
+                                      stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        deadline=time.monotonic()+15
+        while time.monotonic()<deadline:
+            if self.process.poll() is not None:
+                _,err=self.process.communicate()
+                self.fail("service exited: "+err.decode("utf-8","replace"))
+            try:
+                self.info=json.loads((self.state/"service.json").read_text())
+                # Ensure this is the listening server, not a stale descriptor.
+                self.port=urlsplit(self.info["http_origin"]).port
+                code,_,_=self.http("GET","/")
+                if code==200:
+                    self.origin=self.info["http_origin"]
+                    return
+            except (OSError,ValueError,KeyError):
+                pass
+            time.sleep(0.05)
+        self.fail("service did not publish a working endpoint")
+
+    def stop(self, *, kill=False):
+        if self.process is not None:
+            if self.process.poll() is None:
+                self.process.kill() if kill else self.process.terminate()
+            try:
+                self.process.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.communicate()
+            self.process=None
+
+    def cli(self,*args,cwd=None):
+        return subprocess.run([sys.executable,"-m","docsrc","--installation",str(self.state),*args],
+                              cwd=cwd,capture_output=True,timeout=20,check=False)
+
+    def http(self,method,path,body=None,headers=None):
+        hdr=dict(headers or {})
+        if isinstance(body,dict):
+            body=json.dumps(body,separators=(",",":")).encode()
+        if body is not None:
+            hdr.setdefault("Content-Type","application/json")
+        conn=http.client.HTTPConnection("127.0.0.1",self.port,timeout=10)
+        try:
+            conn.request(method,path,body=body,headers=hdr)
+            response=conn.getresponse()
+            return response.status,dict(response.getheaders()),response.read()
+        finally:
+            conn.close()
+
+    def bearer(self,cred=None):
+        return {"Authorization":"Bearer "+(cred or self.capture)["token"]}
+
+    def login(self):
+        code,headers,body=self.http("POST","/api/v2/session",{},self.bearer(self.owner)|{"Origin":self.origin})
+        self.assertEqual(code,200,body)
+        self.assertIn("HttpOnly",headers["Set-Cookie"])
+        self.assertIn("SameSite=Strict",headers["Set-Cookie"])
+        self.cookie=headers["Set-Cookie"].split(";",1)[0]
+        self.csrf=json.loads(body)["csrf"]
+        return {"Cookie":self.cookie,"Origin":self.origin,"X-CSRF-Token":self.csrf}
+
+    def owner_call(self,method,path,body=None):
+        code,headers,raw=self.http(method,path,body,{"Cookie":self.cookie,"Origin":self.origin,"X-CSRF-Token":self.csrf})
+        self.assertEqual(code,200,raw)
+        return json.loads(raw) if headers["Content-Type"]=="application/json" else raw
+
+    def capture_call(self,value,path="/api/v2/captures",cred=None):
+        code,headers,body=self.http("POST",path,value,self.bearer(cred))
+        self.assertEqual(code,202,body)
+        return json.loads(body)
+
+    def test_real_service_cli_parity_and_writer_fence(self):
+        before=self.root/"before.txt"
+        before.write_bytes(b"Offline fixture")
+        old=self.cli("save",str(before),"--request-id","offline")
+        self.assertEqual(old.returncode,0,old.stderr)
+        self.start()
+        self.assertEqual(stat.S_IMODE((self.state/"service.json").stat().st_mode),0o600)
+        self.assertEqual(stat.S_IMODE((self.state/"service.sock").stat().st_mode),0o600)
+        with self.assertRaises(WriterActive):
+            with open_installation(self.state):
+                pass
+        after=self.root/"after.txt"
+        after.write_bytes(b"Online fixture")
+        result=self.cli("save","after.txt","--request-id","online",cwd=self.root)
+        self.assertEqual(result.returncode,0,result.stderr)
+        saved=json.loads(result.stdout)
+        self.assertIn(b"Online fixture",self.cli("library","show",saved["source_id"]).stdout)
+        self.assertEqual(len(json.loads(self.cli("library","list").stdout)),2)
+        self.assertIn(b"Offline fixture",self.cli("export").stdout)
+        self.login()
+        rows=self.owner_call("GET","/api/v2/library")["items"]
+        self.assertEqual(len(rows),2)
+        self.assertEqual(self.owner_call("GET","/api/v2/overview")["installation_id"],self.installation.id)
+        # A held lock without a working descriptor is an uncertain outcome,
+        # not permission to fall back to a second local writer.
+        descriptor=self.state/"service.json"
+        data=descriptor.read_bytes()
+        descriptor.unlink()
+        blocked=self.cli("save",str(after),"--request-id","must-not-write")
+        self.assertNotEqual(blocked.returncode,0)
+        self.assertIn(b"no local fallback",blocked.stderr)
+        descriptor.write_bytes(data)
+        descriptor.chmod(0o600)
+        self.assertEqual(len(json.loads(self.cli("library","list").stdout)),2)
+        self.stop()
+        self.assertFalse(descriptor.exists())
+        self.assertEqual(len(json.loads(self.cli("library","list").stdout)),2)
+
+    def test_scope_sessions_csrf_and_token_revocation(self):
+        self.start()
+        code,headers,raw=self.http("GET","/api/v2/overview")
+        self.assertEqual(code,401)
+        self.assertEqual(headers["Cache-Control"],"no-store")
+        self.assertEqual(self.http("GET","/",headers={"Host":"evil.example"})[0],400)
+        self.assertEqual(self.http("POST","/api/v2/session",{},self.bearer()|{"Origin":self.origin})[0],403)
+        self.assertEqual(self.http("POST","/api/v2/session",{},self.bearer(self.owner)|{"Origin":"http://evil.example"})[0],403)
+        code,_,raw=self.http("GET","/api/v2/capabilities",headers=self.bearer())
+        self.assertEqual(code,200)
+        caps=json.loads(raw)
+        self.assertTrue(caps["capture_only"])
+        self.assertEqual(caps["protocol_versions"],[2])
+        for path in ("/api/v2/library","/api/v2/staging","/api/v2/operations","/api/v2/captures"):
+            self.assertEqual(self.http("GET",path,headers=self.bearer())[0],403)
+        self.assertEqual(self.http("POST","/api/v2/staging/"+"a"*32+"/actions",{},self.bearer())[0],403)
+        auth=self.login()
+        self.assertEqual(self.http("POST","/api/v2/library/search",{},{"Cookie":self.cookie,"Origin":self.origin})[0],403)
+        self.assertEqual(self.http("POST","/api/v2/library/search",{},auth|{"Origin":"http://evil.example"})[0],403)
+        self.assertEqual(self.http("POST","/api/v2/library/search",{},auth)[0],200)
+        self.assertEqual(self.http("GET","/api/v2/overview",headers=self.bearer(self.owner))[0],403)
+        listing=json.loads(self.cli("auth","list").stdout)
+        self.assertEqual(len(listing),3)
+        self.assertNotIn("token_digest",json.dumps(listing))
+        self.assertNotIn(self.owner["token"],json.dumps(listing))
+        revoked=self.cli("auth","revoke",self.capture["credential_id"])
+        self.assertEqual(revoked.returncode,0,revoked.stderr)
+        self.assertEqual(self.http("GET","/api/v2/capabilities",headers=self.bearer())[0],401)
+        self.assertEqual(self.cli("auth","revoke",self.owner["credential_id"]).returncode,0)
+        self.assertEqual(self.http("GET","/api/v2/session",headers={"Cookie":self.cookie})[0],401)
+        self.stop()
+        with open_installation(self.state) as (_,db):
+            row=db.execute("SELECT token_digest FROM service_credentials WHERE id=?",(self.owner["credential_id"],)).fetchone()
+            self.assertNotEqual(row["token_digest"],self.owner["token"])
+
+    def test_capture_replay_exact_bytes_download_and_deletion(self):
+        self.start()
+        value=envelope("Literal <script>fixture()</script> browser text")
+        saved=self.capture_call(value)
+        item=saved["items"][0]
+        self.assertEqual(item["processing_state"],"registered")
+        self.assertTrue(item["native_commit_verified"])
+        self.assertEqual(item["assessment"]["confidence"],"low")
+        self.assertEqual(self.capture_call(value),saved)
+        cid=value["capture_id"]
+        self.assertEqual(json.loads(self.http("GET","/api/v2/captures/by-request/"+cid,headers=self.bearer())[2]),saved)
+        self.assertEqual(self.http("GET","/api/v2/captures/"+cid,headers=self.bearer(self.other))[0],404)
+        changed=json.loads(json.dumps(value))
+        changed["items"][0]["text"]="Changed"
+        self.assertEqual(self.http("POST","/api/v2/captures",changed,self.bearer())[0],409)
+        self.login()
+        row=self.owner_call("GET","/api/v2/library")["items"][0]
+        self.assertEqual(str(UUID(row["version_id"])),item["source_version_id"])
+        base="/api/v2/library/"+row["source_id"]+"/versions/"+row["version_id"]
+        preview=self.owner_call("GET",base+"/preview")
+        self.assertIn("browser text",preview["text"])
+        self.assertNotIn("Private review note",preview["text"])
+        self.assertNotIn("<script>",preview["text"])
+        code,headers,raw=self.http("GET",base+"/artifact?"+urlencode({"role":"original","name":"browser.txt"}),
+                                  headers={"Cookie":self.cookie})
+        self.assertEqual(code,200)
+        self.assertEqual(headers["Content-Type"],"application/octet-stream")
+        self.assertIn("attachment",headers["Content-Disposition"])
+        self.assertEqual(raw,value["items"][0]["text"].encode())
+        base="/api/v2/library/"+row["source_id"]
+        plan=self.owner_call("GET",base+"/delete-plan")
+        self.assertTrue(plan["can_delete"],plan["blockers"])
+        self.assertEqual(self.owner_call("POST",base+"/delete",{"digest":plan["digest"]})["status"],"completed")
+        status=json.loads(self.http("GET","/api/v2/captures/"+cid,headers=self.bearer())[2])
+        self.assertEqual(status["items"][0]["retention"],"deleted")
+        self.assertFalse(status["items"][0]["native_commit_verified"])
+        self.assertEqual(self.capture_call(value)["items"][0]["retention"],"deleted")
+        self.stop()
+        with open_installation(self.state) as (_,db):
+            record=db.execute("SELECT note,rationale,confidence FROM capture_requests WHERE capture_id=?",(cid,)).fetchone()
+            self.assertEqual(tuple(record),(None,None,"unassessed"))
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_staged_image_and_snapshot_review_without_retrieval(self):
+        self.start()
+        image={"capture_id":str(uuid4()),"requested_destination":"reference","sensitivity":"unknown",
+               "filename":"fixture.png","media_type":"image/png","content_base64":base64.b64encode(PNG).decode(),
+               "handling_intent":"stage","profile":"image"}
+        result=self.capture_call(image,"/api/v2/images")
+        self.assertEqual(result["items"][0]["reference_state"],"staged")
+        invalid=dict(image,capture_id=str(uuid4()),content_base64=base64.b64encode(b"not an image").decode())
+        self.assertEqual(self.http("POST","/api/v2/images",invalid,self.bearer())[0],422)
+        changed=dict(image,filename="changed.png")
+        self.assertEqual(self.http("POST","/api/v2/images",changed,self.bearer())[0],409)
+        value=envelope(handling="stage")
+        item=value["items"][0]
+        del item["text"]
+        item.update(locator="https://example.org/article",capture_intent="selection",
+                    snapshot={"scope":"selection","format":"text","content":"Exact selected text",
+                              "extractor":"firefox","extractor_version":"1","truncated":False,"warnings":[]})
+        snapshot=self.capture_call(value)
+        self.assertEqual(snapshot["items"][0]["reference_state"],"staged")
+        self.login()
+        staged=self.owner_call("GET","/api/v2/staging")["items"]
+        self.assertEqual(len(staged),2)
+        pic=next(r for r in staged if r.get("input",{}).get("file"))
+        txt=next(r for r in staged if r["candidate_id"]!=pic["candidate_id"])
+        self.assertEqual(self.owner_call("GET","/api/v2/library")["items"],[])
+        base="/api/v2/staging/"+pic["candidate_id"]
+        raw=self.owner_call("GET",base+"/artifact?"+urlencode({"revision":pic["revision"],"role":"original","name":"fixture.png"}))
+        self.assertEqual(raw,PNG)
+        self.assertEqual(self.owner_call("POST",base+"/actions",{"request_id":"discard-image","revision":pic["revision"],"action":"discard"})["status"],"discarded")
+        detail=self.owner_call("GET","/api/v2/staging/"+txt["candidate_id"])
+        self.assertEqual(detail["capture_annotations"][0]["note"],value["context"]["user_note"])
+        self.assertEqual(detail["outputs"][0]["preview"],"Exact selected text\n")
+        promoted=self.owner_call("POST","/api/v2/staging/"+txt["candidate_id"]+"/actions",
+                                 {"request_id":"promote-snapshot","revision":txt["revision"],"action":"promote"})
+        self.assertEqual(promoted["status"],"promoted")
+        status=json.loads(self.http("GET","/api/v2/captures/"+value["capture_id"],headers=self.bearer())[2])
+        self.assertEqual(status["items"][0]["processing_state"],"registered")
+        self.assertEqual(status["items"][0]["coverage"],"excerpt")
+        self.assertEqual(json.loads(self.http("GET","/api/v2/captures/"+image["capture_id"],headers=self.bearer())[2])["items"][0]["retention"],"deleted")
+
+    def test_bounded_contract_and_no_arbitrary_local_access(self):
+        self.start()
+        value=envelope(requested_destination="clinical")
+        self.assertEqual(self.http("POST","/api/v2/captures",value,self.bearer())[0],403)
+        value=envelope()
+        value["items"][0]["file"]={"path":"/etc/passwd"}
+        self.assertEqual(self.http("POST","/api/v2/captures",value,self.bearer())[0],422)
+        value=envelope()
+        value["items"][0].update(locator="http://127.0.0.1/private",capture_intent="url_only",acquisition_policy="server_if_allowed")
+        del value["items"][0]["text"]
+        self.assertEqual(self.http("POST","/api/v2/captures",value,self.bearer())[0],422)
+        # Check size before allocating or reading body.
+        self.assertEqual(self.http("POST","/api/v2/captures",b"",self.bearer()|{"Content-Length":str(3*1024**2)})[0],413)
+        self.assertEqual(self.http("POST","/api/v2/local",{},self.bearer())[0],403)
+        self.login()
+        self.assertEqual(self.http("POST","/api/v2/local",{},{"Cookie":self.cookie,"Origin":self.origin,"X-CSRF-Token":self.csrf})[0],404)
+        self.assertEqual(self.http("GET","/../../etc/passwd",headers={"Cookie":self.cookie})[0],404)
+
+    def test_restart_stale_descriptor_and_session_expiry(self):
+        self.start()
+        saved=self.capture_call(envelope())
+        self.login()
+        old_cookie=self.cookie
+        old_service=self.info["service_id"]
+        self.stop(kill=True)
+        self.assertTrue((self.state/"service.json").exists())
+        # With no held writer lock the stale descriptor is not consulted.
+        self.assertEqual(len(json.loads(self.cli("library","list").stdout)),1)
+        self.start()
+        self.assertNotEqual(self.info["service_id"],old_service)
+        self.assertEqual(self.http("GET","/api/v2/session",headers={"Cookie":old_cookie})[0],401)
+        recovered=json.loads(self.http("GET","/api/v2/captures/"+saved["capture_id"],headers=self.bearer())[2])
+        self.assertEqual(recovered,saved)
+
+
+class CaptureCoreTest(unittest.TestCase):
+    def test_browser_observations_reuse_native_tweet_without_download(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);state=root/"state";notes=root/"notes"
+            initialize(state,notes)
+            url="https://x.com/fixture/status/42"
+            node={"id":"42","url":url,"text":"Native focal text","author":{"screen_name":"fixture"},"lang":"en"}
+            raw=json.dumps({"code":200,"status":node,"thread":[node]}).encode()
+            with open_installation(state) as (i,db):
+                lib=Library(i,db)
+                credentials=Credentials(db)
+                actor=credentials.authenticate(credentials.create("capture","fixture")["token"]).actor
+                with patch("docsrc.acquisition.tweet.live_http",return_value=raw) as transport:
+                    saved=acquire(lib,LOCAL_OWNER,IntakeRequest("cli","reference",AdmissionPolicy.AUTO_SAVE,AcquisitionRequest(url)))
+                    first=envelope(sensitivity="public")
+                    first["items"]=[{"item_id":"1","kind":"web_capture","locator":url,
+                                     "capture_intent":"link_only","acquisition_policy":"server_if_allowed",
+                                     "profile_hint":"tweet","metadata":{"status_id":"42"},
+                                     "observed_at":"2026-01-01T00:00:00Z"}]
+                    a=submit(lib,actor,json.dumps(first).encode())
+                    second=json.loads(json.dumps(first));second["capture_id"]=str(uuid4())
+                    second["items"][0]["observed_at"]="2026-01-02T00:00:00Z"
+                    second["items"][0]["locator"]=url.replace("x.com","twitter.com")
+                    b=submit(lib,actor,json.dumps(second).encode())
+                    transport.assert_called_once()
+                self.assertEqual(a["items"][0]["source_version_id"],str(UUID(saved.version_id)))
+                self.assertEqual(b["items"][0]["source_version_id"],str(UUID(saved.version_id)))
+                self.assertTrue(a["items"][0]["already_saved"])
+                self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
+                self.assertEqual(db.execute("SELECT count(*) FROM observation_artifacts WHERE role='capture_observation'").fetchone()[0],2)
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_sessions_expire_without_persistent_token(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);state=root/"state";notes=root/"notes"
+            initialize(state,notes)
+            with open_installation(state) as (_,db):
+                creds=Credentials(db)
+                principal=creds.authenticate(creds.create("owner","fixture")["token"])
+                sessions=Sessions(creds)
+                with patch("docsrc.server.auth.time.monotonic",return_value=100):
+                    token,session=sessions.start(principal)
+                    self.assertEqual(sessions.authenticate(token)[0],principal)
+                with patch("docsrc.server.auth.time.monotonic",return_value=100+901):
+                    with self.assertRaises(AuthenticationError):
+                        sessions.authenticate(token)
+
+
+if __name__=="__main__":
+    unittest.main()
