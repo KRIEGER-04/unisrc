@@ -2,18 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from pathlib import Path, PurePath
+from pathlib import PurePath
 import re
-import shutil
-import tempfile
 
 from docsrc.core.commands import CoreError
-from docsrc.core.filesystem import MAX_ARTIFACT_BYTES
 from docsrc.core.models import Artifact, Coverage, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
 from .render import markdown_text
-from .pdf_text import render_pdf_pages, split_pdf_pages
 from .vtt import parse_webvtt, webvtt_to_prose
-from .native_io import bounded_stdout
+from .structured import structured_document
 
 
 def readable_text(data: bytes) -> str:
@@ -32,26 +28,12 @@ def _packet(asset: Artifact, body: str, coverage: Coverage, producer: str) -> Do
     )
 
 
-def document(asset: Artifact) -> DocumentPacket:
+def document(asset: Artifact, *, preserve_layout: bool = False, page_markers: bool = False,
+             sections: bool = False) -> DocumentPacket:
     suffix = PurePath(asset.name).suffix.lower()
-    if suffix == ".pdf":
-        if not asset.data.startswith(b"%PDF-"):
-            raise ValueError("invalid PDF signature")
-        tool = shutil.which("pdftotext")
-        if not tool:
-            raise CoreError("PDF extraction requires pdftotext (Poppler)")
-        with tempfile.TemporaryDirectory(prefix="docsrc-pdf-") as directory:
-            path = Path(directory) / "input.pdf"
-            path.write_bytes(asset.data)
-            extracted = bounded_stdout([tool, "-enc", "UTF-8", "-layout", str(path), "-"])
-        pages = split_pdf_pages(extracted.decode("utf-8"))
-        if not pages or not any(p.strip() for p in pages):
-            raise CoreError("PDF has no readable text layer; OCR not performed")
-        body = render_pdf_pages(
-            [markdown_text(page) if page.strip() else "No text layer content extracted."
-             for page in pages], preserve_layout=True, page_markers=True,
-        )
-        return _packet(asset, body + "\n", "partial", "pdf-text-layer")
+    if suffix in {".pdf", ".docx"}:
+        return structured_document(asset, preserve_layout=preserve_layout,
+                                   page_markers=page_markers, sections=sections)
     if suffix not in {".md", ".markdown", ".txt"}:
         raise CoreError("document format not implemented yet")
     if asset.data.startswith((b"%PDF-", b"PK\x03\x04")):

@@ -401,7 +401,16 @@ def epub_package_info(epub: Path) -> dict:
                 if idref and idref in manifest:
                     spine.append(manifest[idref]["target_path"])
 
+        metadata = {}
+        for key in ("title", "creator", "date"):
+            metadata[key] = [
+                re.sub(r"\s+", " ", "".join(el.itertext())).strip()
+                for parent in opf.iter() if xml_local_name(parent.tag) == "metadata"
+                for el in parent if xml_local_name(el.tag) == key
+                and "".join(el.itertext()).strip()
+            ]
         return {
+            "metadata": metadata,
             "opf_path": opf_path,
             "manifest": manifest,
             "spine": spine,
@@ -1479,32 +1488,32 @@ def ebook_to_epub(raw: Path) -> str:
 def parse_epub_with_structure(raw: Path, *, split_chapters: bool = True) -> tuple[str, list[dict], dict | None]:
     toc_entries = []
     structure_plan = None
-        body = pandoc_to_markdown(
-            raw,
-            from_format="epub",
-            ebook_cleanup=True,
-        )
-        if split_chapters:
-            try:
-                toc_entries = epub_toc_entries(raw)
-                structure_plan = derive_epub_structure_plan(
-                    raw,
-                    body,
-                    toc_entries,
-                )
-            except Exception as e:
-                structure_plan = {
-                    "ok": False,
-                    "method": "none",
-                    "reason": (
-                        f"source-structure analysis failed: "
-                        f"{type(e).__name__}: {e}"
-                    ),
-                    "sections": [],
-                    "toc_entries": len(toc_entries),
-                    "source_targets": 0,
-                    "verse_anchors": 0,
-                    "matches": 0,
-                    "confidence": 0.0,
-                }
+    body = pandoc_to_markdown(
+        raw,
+        from_format="epub",
+        ebook_cleanup=True,
+    )
+    if split_chapters:
+        try:
+            toc_entries = epub_toc_entries(raw)
+            structure_plan = derive_epub_structure_plan(
+                raw,
+                body,
+                toc_entries,
+            )
+        except Exception as e:
+            structure_plan = {
+                "ok": False,
+                "method": "none",
+                "reason": (
+                    f"source-structure analysis failed: "
+                    f"{type(e).__name__}: {e}"
+                ),
+                "sections": [],
+                "toc_entries": len(toc_entries),
+                "source_targets": 0,
+                "verse_anchors": 0,
+                "matches": 0,
+                "confidence": 0.0,
+            }
     return body, toc_entries, structure_plan
