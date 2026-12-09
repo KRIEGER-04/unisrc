@@ -108,6 +108,8 @@ def parser() -> argparse.ArgumentParser:
     inspect.add_argument("--transcription-model")
     inspect.add_argument("--continuous-context", action="store_true")
     commands.add_parser("status", help="inspect registry counts and pending recovery without executing it")
+    ops=commands.add_parser("operations",help="inspect durable pending operations")
+    ops.add_argument("--recover",action="store_true",help="recover existing file intents and cleanup, never start retrieval")
     withdraw_command=commands.add_parser("withdraw",help="block normal reads/exports while retaining managed bytes")
     withdraw_command.add_argument("source_id")
     withdraw_command.add_argument("--version",required=True,help="expected current version")
@@ -367,6 +369,10 @@ def execute(library: Library, args: argparse.Namespace) -> int:
     if args.command == "status":
         from .core.status import status
         emit(status(library,LOCAL_OWNER))
+        return 0
+    if args.command == "operations":
+        from .core.status import operations,recover_operations
+        emit((recover_operations if args.recover else operations)(library,LOCAL_OWNER))
         return 0
     library.recover()
     if args.command in {"save","stage"}:

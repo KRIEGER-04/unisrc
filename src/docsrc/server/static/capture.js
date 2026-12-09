@@ -45,11 +45,56 @@ function link(parent,label,url,download=false) {
 
 function pretty(panel,value) { panel.replaceChildren(); append(panel,"pre",JSON.stringify(value,null,2)); }
 async function overview() { pretty(field("overview"),await call("/api/v2/overview")); }
-async function operations() { pretty(field("ops"),await call("/api/v2/operations")); }
-async function settings() {
-  const data=await call("/api/v2/overview");
-  pretty(field("settings"),{installation_id:data.installation_id,library:data.library,staging:data.staging});
+async function operations(data) {
+  data=data||await call("/api/v2/operations");
+  const panel=field("ops");
+  pretty(panel,data);
+  button(panel,"Refresh operations",()=>operations());
+  button(panel,"Recover committed file operations",async()=>{
+    await operations(await call("/api/v2/operations/recover",{}));
+    field("status").textContent="Recovery executed; pending items are shown above.";
+  });
+  button(panel,"Reconcile library index",async()=>{
+    const result=await call("/api/v2/library/reconcile",{});
+    append(panel,"pre",JSON.stringify(result,null,2));
+    field("status").textContent=result.indexed+" indexed · "+result.issues.length+" issues";
+  });
+  for(const item of data.operations.reviews) {
+    if(item.action==="promote"&&item.status==="pending"&&item.state==="promoting") {
+      button(panel,"Resume promotion "+item.candidate_id,async()=>{
+        await reviewAction({...item,revision:item.revision-1},"promote",false,item.request_id);
+        await operations();
+      });
+    }
+  }
 }
+async function settings() {
+  const data=await call("/api/v2/settings");
+  pretty(field("settings"),{installation_id:data.installation_id,library:data.library,origin:data.origin,lan_http:data.lan_http});
+  field("max-items").value=String(data.staging.max_items);
+  field("max-bytes").value=String(data.staging.max_bytes);
+  pretty(field("tag-vocabulary"),data.tag_vocabulary);
+  const panel=field("credentials");panel.replaceChildren();
+  for(const credential of data.credentials) {
+    const row=append(panel,"section","");
+    append(row,"h3",credential.label);
+    append(row,"p",credential.role+" · "+credential.credential_id+(credential.revoked_at?" · Revoked":" · Active"));
+    if(!credential.revoked_at)button(row,"Revoke",async()=>{
+      if(!confirm("Revoke this credential and its sessions?"))return;
+      await call("/api/v2/settings/credentials/"+credential.credential_id+"/revoke",{});
+      await settings();
+    });
+  }
+}
+field("staging-limits").onsubmit=report(async()=>{
+  await call("/api/v2/settings/staging-limits",{max_items:Number(field("max-items").value),max_bytes:Number(field("max-bytes").value)});
+  await settings();field("status").textContent="Staging limits saved.";
+});
+field("tag-form").onsubmit=report(async()=>{
+  const tags=field("tag-input").value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
+  await call("/api/v2/settings/tag-vocabulary",{tags,remove:field("tag-change").value==="remove"});
+  field("tag-input").value="";await settings();field("status").textContent="Tag vocabulary updated.";
+});
 async function connected(session) {
   csrf=session.csrf;
   field("token").value="";field("connect").hidden=true;field("dashboard").hidden=false;
@@ -223,6 +268,13 @@ async function library(offset=0) {
 }
 field("library-filters").onsubmit=report(()=>library());
 field("library-next").onclick=report(()=>library(libraryNext));
+field("show-withdrawn").onclick=report(async()=>{
+  const data=await call("/api/v2/library/withdrawn");const panel=field("library-results");
+  panel.replaceChildren();field("library-detail").replaceChildren();field("library-next").hidden=true;
+  for(const item of data.items){const row=append(panel,"section",item.source_id+" · withdrawn");
+    button(row,"Plan permanent deletion",()=>deletionPlan("/api/v2/library/"+item.source_id,field("library-detail")));}
+  if(!data.items.length)append(panel,"p","No withdrawn sources.");
+});
 async function libraryDetail(record) {
   const base="/api/v2/library/"+record.source_id;
   const data=await call(base+"/versions");
@@ -254,16 +306,43 @@ async function libraryDetail(record) {
     await call(base+"/withdraw",{version_id:record.version_id});await library();
     field("status").textContent="Source withdrawn. Files retained.";
   });
-  button(panel,"Plan permanent deletion",async()=>{
-    const plan=await call(base+"/delete-plan");preview.replaceChildren();
-    append(preview,"h3","Deletion plan");append(preview,"p",plan.versions.length+" versions · "+
-      plan.files.filter(f=>f.action==="delete").length+" exclusive files · "+plan.files.filter(f=>f.action==="preserve").length+" shared files retained");
-    append(preview,"pre",JSON.stringify({blockers:plan.blockers,digest:plan.digest,files:plan.files.map(f=>({path:f.path,action:f.action}))},null,2));
-    if(plan.can_delete)button(preview,"Confirm exact deletion",async()=>{
-      if(!confirm("Permanently remove this source and its exclusively owned files?"))return;
-      await call(base+"/delete",{digest:plan.digest});await library();field("status").textContent="Managed source deleted.";
-    });
+  button(panel,"Plan permanent deletion",()=>deletionPlan(base,preview));
+  button(panel,"Correct metadata",()=>metadataForm(record,base,preview));
+}
+async function deletionPlan(base,preview) {
+  const plan=await call(base+"/delete-plan");preview.replaceChildren();
+  append(preview,"h3","Deletion plan");append(preview,"p",plan.versions.length+" versions · "+
+    plan.files.filter(f=>f.action==="delete").length+" exclusive files · "+plan.files.filter(f=>f.action==="preserve").length+" shared files retained");
+  append(preview,"pre",JSON.stringify({blockers:plan.blockers,digest:plan.digest,files:plan.files.map(f=>({path:f.path,action:f.action}))},null,2));
+  if(plan.can_delete)button(preview,"Confirm exact deletion",async()=>{
+    if(!confirm("Permanently remove this source and its exclusively owned files?"))return;
+    await call(base+"/delete",{digest:plan.digest});await library();field("status").textContent="Managed source deleted.";
   });
 }
+function metadataForm(record,base,panel) {
+  panel.replaceChildren();append(panel,"h3","Correct metadata");
+  const form=append(panel,"form","");
+  function input(label,value,area=false) {
+    const l=append(form,"label",label+" ");
+    const el=append(l,area?"textarea":"input","");
+    el.value=value;return el;
+  }
+  const title=input("Title",record.metadata.title);
+  const authors=input("Authors (one per line)",record.metadata.authors.join("\n"),true);
+  const tags=input("Tags (one per line)",record.metadata.tags.join("\n"),true);
+  const date=input("Published date",record.metadata.published_at||"");
+  append(form,"button","Save metadata");
+  let previous=null;
+  form.onsubmit=report(async()=>{
+    const list=el=>el.value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
+    const body={version_id:record.version_id,title:title.value,authors:list(authors),tags:list(tags),
+      published_at:date.value||null,clear_date:!date.value};
+    const key=JSON.stringify(body);
+    if(!previous||previous.key!==key)previous={key,id:requestId()};
+    await call(base+"/metadata",{...body,request_id:previous.id});
+    await library();field("status").textContent="Metadata saved.";
+  });
+}
+
 chooseInput();
 call("/api/v2/session").then(connected).catch(()=>{});

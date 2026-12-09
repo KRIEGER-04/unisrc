@@ -46,11 +46,22 @@
 <label>Since <input id="library-since" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <label>Until <input id="library-until" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <button>Search</button></form>
+<button id="show-withdrawn">Withdrawn sources</button>
 <div id="library-results" class="rows"></div><button id="library-next" hidden>Next sources</button><div id="library-detail" class="detail"></div>
 </section>
 <section id="connectors-page" class="dashboard-page" hidden><h2>Source connectors</h2>
 <p>Recurring connector configuration and scheduling are not enabled in this service slice.</p>
 </section>
-<section id="settings-page" class="dashboard-page" hidden><h2>Settings</h2><div id="settings"></div><p>Credential issuance and revocation use the trusted local CLI. Tokens are never displayed here.</p></section>
+<section id="settings-page" class="dashboard-page" hidden><h2>Settings</h2><div id="settings"></div>
+<h3>Private staging limits</h3><form id="staging-limits">
+<label>Maximum items <input id="max-items" type="number" min="1" max="10000" required></label>
+<label>Maximum bytes <input id="max-bytes" type="number" min="1" max="2147483648" required></label>
+<button>Save limits</button></form>
+<h3>Approved path tags</h3><div id="tag-vocabulary"></div>
+<form id="tag-form"><label>Tags (one per line) <textarea id="tag-input" rows="3"></textarea></label>
+<label>Change <select id="tag-change"><option value="add">Add</option><option value="remove">Remove</option></select></label>
+<button>Update vocabulary</button></form>
+<h3>Credentials</h3><p>Issue tokens with the trusted local CLI. Tokens are never displayed here.</p><div id="credentials" class="rows"></div>
+</section>
 <section id="operations-page" class="dashboard-page" hidden><h2>Operations</h2><div id="ops"></div></section>
 </section></main><script src="/capture.js" defer></script></html>
