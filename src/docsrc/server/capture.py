@@ -25,7 +25,9 @@ from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, Int
 from docsrc.core.intake import acquire
 from docsrc.core.library import Library
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint, sha256
-from docsrc.core.retention import require_active, require_request
+from docsrc.core.filesystem import verify
+from docsrc.core.prepared import decode_packet,decode_request
+from docsrc.core.staging import Staging
 from .auth import AuthorizationError
 
 MAX_REQUEST=2*1024**2
@@ -321,6 +323,18 @@ def capture_status(library: Library,actor: Actor,capture_id: str) -> dict | None
                               payload_available=True,reason_code=None,
                               retrieval_state="complete" if stage["retrieval"]=="ready" else
                               "failed" if stage["retrieval"] in {"failed","uncertain"} else result["retrieval_state"])
+                if state not in {"promoting","promoted_cleanup"}:
+                    try:
+                        staging=Staging(library)
+                        directory,plan=staging._payload(stage,"prepared_payload" if stage["prepared_payload"] else "input_payload")
+                        if plan["kind"]=="packets":
+                            for item in plan["packets"]:
+                                decode_packet(directory,item)
+                        else:
+                            decode_request(directory,plan["request"])
+                    except (CoreError,OSError,ValueError):
+                        result.update(processing_state="needs_reconciliation",reason_code="integrity_conflict",
+                                      payload_available=False,retention="unavailable")
                 receipt_args=None
         if receipt_args:
             records=db.execute("""SELECT r.id,r.status,v.id AS version_id,v.coverage,s.visibility
@@ -342,7 +356,6 @@ def capture_status(library: Library,actor: Actor,capture_id: str) -> dict | None
                         library._verify_version(r["version_id"])
                         for asset in db.execute("""SELECT path,sha256,size FROM observation_artifacts
                             WHERE actor=? AND collection=? AND request_id=?""",(receipt_args[0],row["collection"],r["id"])):
-                            from docsrc.core.filesystem import verify
                             verify(library._path(asset["path"]),asset["sha256"],asset["size"])
                 except (CoreError,OSError):
                     result.update(reason_code="integrity_conflict")
@@ -385,8 +398,23 @@ def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict
         status=capture_status(library,actor,meta["capture_id"])
         if status["items"][0]["processing_state"] in {"registered","needs_review","dismissed"}:
             return status
-    acquire(library,actor,command)
+    try:
+        acquire(library,actor,command)
+    except (CoreError,ValueError,OSError):
+        # A rejected submission keeps only the wire binding. Exact retry
+        # can restore annotations from the original submitted bytes.
+        with db:
+            db.execute("UPDATE capture_requests SET note=NULL,rationale=NULL WHERE actor=? AND collection=? AND capture_id=?",
+                       (actor.id,command.collection,meta["capture_id"]))
+        raise
     status=capture_status(library,actor,meta["capture_id"])
     if status is None or status["items"][0]["processing_state"]=="needs_reconciliation":
         raise IntegrityError("capture outcome requires reconciliation")
+    with db:
+        if status["items"][0]["retention"]=="deleted":
+            db.execute("UPDATE capture_requests SET note=NULL,rationale=NULL,confidence='unassessed' WHERE actor=? AND collection=? AND capture_id=?",
+                       (actor.id,command.collection,meta["capture_id"]))
+        else:
+            db.execute("UPDATE capture_requests SET note=?,rationale=? WHERE actor=? AND collection=? AND capture_id=?",
+                       (meta["note"],meta["rationale"],actor.id,command.collection,meta["capture_id"]))
     return status

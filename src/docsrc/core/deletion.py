@@ -168,7 +168,8 @@ def _linked_staging(library: Library, collection: str, source_id: str, identitie
                 blockers.append("mixed staged candidate "+row["id"]+" contains unrelated outputs; review/discard explicitly")
                 continue
             candidates.append({"id":row["id"],"revision":row["revision"],"state":row["state"],
-                               "payloads":[[p["id"],fingerprint(json.loads(p["plan"]))] for p in payloads]})
+                               "payloads":[[p["id"],fingerprint(json.loads(p["plan"]))] for p in payloads],
+                               "submissions":[list(r) for r in db.execute("SELECT actor,id,binding FROM stage_requests WHERE candidate_id=? ORDER BY actor,id",(row["id"],))]})
             for payload in payloads:
                 relative="staging/"+payload["id"]
                 manifest=_stage_entries(json.loads(payload["plan"]))

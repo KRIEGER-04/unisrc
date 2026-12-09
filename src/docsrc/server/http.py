@@ -260,10 +260,13 @@ class Handler(BaseHTTPRequestHandler):
         if match and not post:
             self._json(200,{"items":lib.versions(actor,match[1])})
             return
-        match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/markdown",path)
+        match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/(markdown|preview)",path)
         if match and not post:
             data=lib.read_markdown(actor,match[1],version_id=match[2])
-            self._send(200,data,"text/plain; charset=utf-8",{"Content-Disposition":'attachment; filename="document.md"'})
+            if match[3]=="preview":
+                self._json(200,{"text":data[:65536].decode("utf-8","ignore"),"truncated":len(data)>65536})
+            else:
+                self._send(200,data,"text/plain; charset=utf-8",{"Content-Disposition":'attachment; filename="document.md"'})
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/artifacts",path)
         if match and not post:
@@ -303,7 +306,12 @@ class Handler(BaseHTTPRequestHandler):
         match=re.fullmatch(r"/api/v2/staging/("+HEX+r")(?:/(actions))?",path)
         if match:
             if not post and match[2] is None:
-                self._json(200,staging.show(actor,match[1]))
+                result=staging.show(actor,match[1])
+                if result["state"] in {"inbox","filtered"}:
+                    result["capture_annotations"]=[dict(r) for r in lib.db.execute("""SELECT c.confidence,c.note,c.rationale FROM capture_requests c
+                        JOIN stage_requests r ON (r.actor,r.collection,r.id)=(c.actor,c.collection,c.core_id)
+                        WHERE r.candidate_id=? AND r.collection='reference' ORDER BY c.received_at LIMIT 100""",(match[1],))]
+                self._json(200,result)
                 return
             if post and match[2]=="actions":
                 m=self._model(ReviewInput)
