@@ -2,6 +2,15 @@ const field = id => document.getElementById(id);
 let pending, csrf, next;
 let activePage = "overview-page", libraryNext, captureNext;
 const selectedStage = new Map();
+// randomUUID requires a secure context; getRandomValues is also available on
+// explicitly selected private HTTP origins. Keep cryptographic UUIDv4 IDs.
+function requestId() {
+  const bytes=crypto.getRandomValues(new Uint8Array(16));
+  bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
+  const h=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+  return [h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join("-");
+}
+field("lan-warning").hidden=location.protocol!=="http:"||["127.0.0.1","localhost"].includes(location.hostname);
 async function call(path, body, authorization) {
   const headers = {"Content-Type": "application/json"};
   if (authorization) headers.Authorization = "Bearer " + authorization;
@@ -103,7 +112,7 @@ field("capture").onsubmit=report(async()=>{
   }
   const binding=JSON.stringify(body);
   // Preserve the exact same envelope/ID for uncertain retries.
-  if(!pending||pending.binding!==binding||pending.path!==path)pending={binding,path,id:crypto.randomUUID()};
+  if(!pending||pending.binding!==binding||pending.path!==path)pending={binding,path,id:requestId()};
   const reply=await call(path,{...body,capture_id:pending.id});
   pending=null;
   field("status").textContent="Receipt "+reply.capture_id+" · "+reply.items[0].reference_state;
@@ -145,7 +154,7 @@ async function list(offset=0) {
   if(!data.items.length)append(panel,"p","No candidates in this view.");
   next=data.next_offset;field("next").hidden=next===null;
 }
-async function reviewAction(item,action,approval=false,requestId=crypto.randomUUID()) {
+async function reviewAction(item,action,approval=false,requestId=requestId()) {
   return call("/api/v2/staging/"+item.candidate_id+"/actions",
     {request_id:requestId,revision:item.revision,action,allow_hosted_vision:approval});
 }
@@ -171,7 +180,7 @@ async function review(id) {
       action==="filter"?item.state==="inbox":item.state==="inbox"&&(action==="acquire"?["unacquired","failed","uncertain"].includes(item.retrieval):item.retrieval==="ready");
     if(!allowed)continue;
     // Retain action ID in the button closure for uncertain-response replay.
-    const key=crypto.randomUUID();
+    const key=requestId();
     button(panel,action[0].toUpperCase()+action.slice(1),async()=>{
       if(action==="discard"&&!confirm("Permanently discard this private candidate?"))return;
       const hosted=action==="acquire"&&!!item.input?.vision_model;

@@ -1,4 +1,4 @@
-"""Bounded loopback HTTP adapter; no arbitrary filesystem paths or commands."""
+"""Bounded local/explicit private LAN HTTP adapter; no arbitrary filesystem paths or commands."""
 from __future__ import annotations
 
 from dataclasses import asdict
@@ -20,6 +20,7 @@ from docsrc.core.staging import Staging
 from docsrc.core.status import status
 from .auth import AuthenticationError,AuthorizationError,SESSION_SECONDS
 from .capture import MAX_REQUEST,MAX_IMAGE_REQUEST,capabilities,capture_status,submit
+from .address import allowed_peer,authority,listener_address
 
 SESSION_COOKIE="docsrc_session"
 STATIC=Path(__file__).parent/"static"
@@ -68,8 +69,16 @@ class HttpServer(HTTPServer):
 
     def __init__(self,address,app):
         self.app=app
-        super().__init__(address,Handler)
-        self.origin="http://127.0.0.1:"+str(self.server_port)
+        bind,port=address
+        self.bind=listener_address(None if bind=="127.0.0.1" else bind)
+        super().__init__((self.bind,port),Handler)
+        self.origin="http://"+authority(self.bind,self.server_port)
+        self.authorities={authority(self.bind,self.server_port)}
+        if self.bind=="127.0.0.1":
+            self.authorities.add(authority("localhost",self.server_port))
+
+    def verify_request(self,request,client_address):
+        return allowed_peer(self.bind,client_address[0])
 
     def handle_error(self,request,client_address):
         # No credential, locator or payload logging.
@@ -152,7 +161,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.server.app.credentials.authenticate(headers[0][7:])
 
     def _same_origin(self) -> None:
-        if self.headers.get_all("Origin")!=[self.server.origin]:
+        if self.headers.get_all("Origin")!=[self.request_origin]:
             raise AuthorizationError("same-origin browser action required")
 
     def _auth(self,*,owner: bool=False):
@@ -176,8 +185,12 @@ class Handler(BaseHTTPRequestHandler):
         return principal
 
     def _route(self) -> None:
-        if self.headers.get_all("Host")!=[self.server.origin.removeprefix("http://")]:
+        hosts=self.headers.get_all("Host") or []
+        if len(hosts)!=1 or hosts[0] not in self.server.authorities:
             raise HttpError(400,"unexpected Host")
+        # Only the explicitly configured literal authority (or local alias)
+        # is accepted; never trust forwarded Host/Origin headers.
+        self.request_origin="http://"+hosts[0]
         if len(self.path)>8192 or not self.path.startswith("/") or self.path.startswith("//"):
             raise HttpError(400,"invalid request target")
         parsed=urlsplit(self.path)

@@ -48,6 +48,7 @@ def parser() -> argparse.ArgumentParser:
     init.add_argument("--library", type=Path)
     serve = commands.add_parser("serve",help="run the authenticated local service")
     serve.add_argument("--port",type=int,default=8765)
+    serve.add_argument("--lan",metavar="PRIVATE_IPV4",help="explicitly enable unencrypted HTTP on one trusted private LAN IPv4 interface (no wildcard binding)")
     auth = commands.add_parser("auth",help="manage local service credentials")
     auth_actions = auth.add_subparsers(dest="auth_action",required=True)
     issue = auth_actions.add_parser("create")
@@ -424,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "serve":
             from .server.runtime import serve
-            serve(args.installation,args.port)
+            serve(args.installation,args.port,lan=args.lan)
             return 0
         if args.command == "inspect":
             packet = produce(file_request(args.input.expanduser().absolute(), args.profile, (), False,
