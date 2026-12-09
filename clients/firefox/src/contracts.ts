@@ -171,8 +171,8 @@ function localHttpHost(host: string): boolean {
     if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return false;
     const octets=host.split('.').map(Number);
     if (octets.some(v=>v>255)) return false;
-    return octets[0]===10 || (octets[0]===172 && octets[1]>=16 && octets[1]<=31) ||
-        (octets[0]===192 && octets[1]===168);
+    const [first=-1,second=-1]=octets;
+    return first===10 || (first===172 && second>=16 && second<=31) || (first===192 && second===168);
 }
 export function baseUrl(raw: string, development: boolean): string {
     if (typeof raw !== 'string' || !raw || raw !== raw.trim() || !/^https?:\/\//i.test(raw) || /[\s\\?#%]/u.test(raw))
