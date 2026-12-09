@@ -106,6 +106,28 @@ class AcquisitionIntakeTest(unittest.TestCase):
             with patch("docsrc.acquisition.web.fetch", return_value=("text/plain", b"retried")):
                 self.assertEqual(acquire(lib, LOCAL_OWNER, cmd("web", item)).status, "saved")
 
+    def test_original_ingestor_normalization_is_reused(self) -> None:
+        from docsrc.acquisition.pdf_text import reflow_pdf_page
+        from docsrc.acquisition.html_text import extract
+        from docsrc.acquisition.vtt import webvtt_to_prose
+        from docsrc.acquisition.dispatch import produce
+        from docsrc.acquisition.web import PageText
+        data = (b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nWe will begin\n\n"
+                b"00:00:02.000 --> 00:00:04.000\nwill begin today\n\n"
+                b"00:00:08.000 --> 00:00:09.000\nNext point\n")
+        prose = webvtt_to_prose(data.decode())
+        self.assertEqual(prose, "We will begin today\n\nNext point")
+        packet = produce(file(data, "captions.vtt", "text/vtt"))
+        self.assertIn(prose.encode(), packet.markdown)
+        self.assertEqual(packet.assets[0].data, data)
+        self.assertEqual(reflow_pdf_page("The informa-\ntion is complete."), "The information is complete.")
+        table = "Name    Count\nAlpha   10\nBeta    20"
+        self.assertEqual(reflow_pdf_page(table), table)
+        page = b"<html><head><title>Fixture</title></head><body><p>Visible text</p><script>evil()</script></body></html>"
+        self.assertEqual(extract(page), "Visible text")
+        from docsrc.acquisition.html_text import PageText as SharedPageText
+        self.assertIs(PageText, SharedPageText)
+
     def test_subtitles_and_pdf_signature(self) -> None:
         asset = Artifact("original", "captions.vtt", "text/vtt",
                          b"WEBVTT\n\nNOTE metadata\n\n00:00:01.000 --> 00:00:03.000\n<v Speaker>Hello world</v>\n")
