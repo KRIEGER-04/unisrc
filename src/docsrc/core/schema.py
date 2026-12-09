@@ -66,8 +66,12 @@ CREATE TABLE IF NOT EXISTS library_tags (
 );
 CREATE INDEX IF NOT EXISTS library_tag_lookup ON library_tags(tag,source_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS library_keywords USING fts5(
-    source_id UNINDEXED, title, authors, tags, body, tokenize='unicode61 remove_diacritics 0'
+    title, authors, tags, body, tokenize='unicode61 remove_diacritics 0'
 );
+CREATE TRIGGER IF NOT EXISTS catalog_keywords_delete AFTER DELETE ON library_catalog
+BEGIN
+    DELETE FROM library_keywords WHERE rowid=OLD.rowid;
+END;
 CREATE TABLE IF NOT EXISTS path_tag_vocabulary (
     collection TEXT NOT NULL REFERENCES collections(id),
     tag TEXT NOT NULL,

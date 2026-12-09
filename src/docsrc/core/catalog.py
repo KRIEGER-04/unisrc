@@ -8,11 +8,12 @@ from email.utils import parsedate_to_datetime
 import json
 import re
 import sqlite3
+import unicodedata
 from typing import TYPE_CHECKING, Any
 
 from docsrc.export.corpus import SX_KINDS, clean_tweet_body, strip_markdown_frontmatter, sx_date, sx_key, sx_meta_authors, sx_terms
 from .commands import Actor, CoreError, IntegrityError
-from .metadata import normalize_user_tag, build_path_tag_trie, tags_from_relpath
+from .metadata import normalize_user_tag, normalize_path_tag_component, build_path_tag_trie, tags_from_relpath
 from .models import DocumentPacket
 
 if TYPE_CHECKING:
@@ -138,20 +139,22 @@ def make_projection(source_id: str, version_id: str, kind: str, metadata: dict,
 
 
 def clear_projection(db: sqlite3.Connection, source_id: str) -> None:
-    db.execute("DELETE FROM library_keywords WHERE source_id=?", (source_id,))
     db.execute("DELETE FROM library_catalog WHERE source_id=?", (source_id,))
 
 
 def write_projection(db: sqlite3.Connection, p: Projection) -> None:
     """Caller owns the transaction. Replace only a rebuildable projection."""
     clear_projection(db,p.source_id)
-    db.execute("INSERT INTO library_catalog VALUES (?,?,?,?,?,?,?)",
+    cursor=db.execute("INSERT INTO library_catalog VALUES (?,?,?,?,?,?,?)",
                (p.source_id,p.version_id,p.kind,p.date_key,p.date_start,p.date_end,p.date_key[:4] or "unknown"))
     db.executemany("INSERT INTO library_authors VALUES (?,?,?)",
                    ((p.source_id,key,label) for key,label in p.authors))
     db.executemany("INSERT INTO library_tags VALUES (?,?)",((p.source_id,t) for t in p.tags))
-    db.execute("INSERT INTO library_keywords VALUES (?,?,?,?,?)",
-               (p.source_id,p.title," ".join(label for _,label in p.authors)," ".join(p.tags),p.body))
+    def normalized(text: str) -> str:
+        return unicodedata.normalize("NFKC",text).casefold()
+    db.execute("INSERT INTO library_keywords(rowid,title,authors,tags,body) VALUES (?,?,?,?,?)",
+               (cursor.lastrowid,normalized(p.title),normalized(" ".join(label for _,label in p.authors)),
+                normalized(" ".join(p.tags)),normalized(p.body)))
 
 
 class Catalog:
@@ -163,7 +166,8 @@ class Catalog:
         actor.require(collection)
         return self.db.execute("""SELECT count(*) FROM sources s LEFT JOIN library_catalog c
             ON c.source_id=s.id AND c.version_id=s.current_version_id
-            WHERE s.collection=? AND s.current_version_id IS NOT NULL AND c.source_id IS NULL""",
+            LEFT JOIN library_keywords f ON f.rowid=c.rowid
+            WHERE s.collection=? AND s.current_version_id IS NOT NULL AND (c.source_id IS NULL OR f.rowid IS NULL)""",
             (collection,)).fetchone()[0]
 
     def rows(self, actor: Actor, selection: Selection, collection: str = "reference",
@@ -199,10 +203,10 @@ class Catalog:
             terms=tuple(sx_terms(query))
             if not 1<=len(terms)<=32:
                 raise ValueError("query needs 1–32 searchable terms")
-            join=" JOIN library_keywords ON library_keywords.source_id=s.id"
+            join=" JOIN library_keywords ON library_keywords.rowid=c.rowid"
             conditions.append("library_keywords MATCH ?")
             args.append(" OR ".join('"'+t+'"' for t in terms))
-            score="bm25(library_keywords,0,4,2,2,1) AS score"
+            score="bm25(library_keywords,4,2,2,1) AS score"
             order="score,s.id"
         sql="""SELECT s.id AS source_id,s.namespace,s.external_id,v.id AS version_id,
                   v.coverage,v.metadata,v.accepted_at,c.kind,c.date_key,c.year,a.path AS markdown_path,
@@ -277,6 +281,13 @@ class Catalog:
             if remove:
                 self.db.executemany("DELETE FROM path_tag_vocabulary WHERE collection=? AND tag=?",((collection,t) for t in normalized))
             else:
+                combined=set(self.vocabulary(actor,collection)) | set(normalized)
+                keys={}
+                for tag in sorted(combined):
+                    key=tuple(normalize_path_tag_component(p) for p in tag.split("/"))
+                    if not all(key) or (key in keys and keys[key]!=tag):
+                        raise ValueError("path tag vocabulary has invalid or ambiguous normalized components")
+                    keys[key]=tag
                 self.db.executemany("INSERT OR IGNORE INTO path_tag_vocabulary VALUES (?,?)",((collection,t) for t in normalized))
         return self.vocabulary(actor,collection)
 
