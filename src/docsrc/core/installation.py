@@ -132,16 +132,24 @@ def prevent_nested_libraries(library: Path) -> None:
 
 def initialize(state: Path, library: Path | None = None) -> Installation:
     state = normalized_root(state)
+    if library is not None:
+        ensure_separate(state, normalized_root(library))
+    for parent in state.parents:
+        if os.path.lexists(parent / ".docsrc/installation.json"):
+            raise Conflict("state directory cannot be inside a managed library")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with writer_lock(state):
         db = connect(state, create=True)
         try:
-            row = db.execute("SELECT id, library FROM installation WHERE singleton=1").fetchone()
+            row = db.execute("SELECT id, library, bound FROM installation WHERE singleton=1").fetchone()
             if row:
                 chosen = normalized_root(Path(row["library"]))
                 if library is not None and normalized_root(library) != chosen:
                     raise Conflict("installation already has a different library")
                 installation = Installation(row["id"], state, chosen)
+                if row["bound"]:
+                    installation.verify_binding()
+                    return installation
             else:
                 chosen = normalized_root(library or default_library())
                 ensure_separate(state, chosen)
@@ -152,7 +160,7 @@ def initialize(state: Path, library: Path | None = None) -> Installation:
                     raise Conflict("library already belongs to an installation")
                 installation = Installation(uuid4().hex, state, chosen)
                 with db:
-                    db.execute("INSERT INTO installation VALUES (1, ?, ?)",
+                    db.execute("INSERT INTO installation (singleton,id,library) VALUES (1, ?, ?)",
                                (installation.id, str(chosen)))
                     db.execute("INSERT INTO collections VALUES ('reference')")
             ensure_separate(state, installation.library)
@@ -165,6 +173,8 @@ def initialize(state: Path, library: Path | None = None) -> Installation:
                 except FileExistsError:
                     pass
             installation.verify_binding()
+            with db:
+                db.execute("UPDATE installation SET bound=1 WHERE singleton=1")
             return installation
         finally:
             db.close()
@@ -178,8 +188,8 @@ def open_installation(state: Path) -> Iterator[tuple[Installation, sqlite3.Conne
     with writer_lock(state):
         db = connect(state)
         try:
-            row = db.execute("SELECT id, library FROM installation WHERE singleton=1").fetchone()
-            if row is None:
+            row = db.execute("SELECT id, library, bound FROM installation WHERE singleton=1").fetchone()
+            if row is None or not row["bound"]:
                 raise CoreError("installation is not initialized; run docsrc init")
             installation = Installation(row["id"], state, Path(row["library"]))
             installation.verify_binding()

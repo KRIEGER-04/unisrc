@@ -26,6 +26,7 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("input")
     save.add_argument("--bookmark", action="store_true")
     save.add_argument("--request-id", default=None)
+    commands.add_parser("status", help="inspect registry counts and pending recovery without executing it")
     library = commands.add_parser("library")
     actions = library.add_subparsers(dest="action", required=True)
     actions.add_parser("list")
@@ -48,6 +49,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         with open_installation(args.installation) as (installation, db):
             library = Library(installation, db)
+            if args.command == "status":
+                pending = db.execute("SELECT count(*) FROM save_intents").fetchone()[0]
+                emit({"installation_id": installation.id, "library": str(installation.library),
+                      "sources": db.execute("SELECT count(*) FROM sources").fetchone()[0],
+                      "versions": db.execute("SELECT count(*) FROM versions").fetchone()[0],
+                      "pending_saves": pending, "recovery_required": pending > 0})
+                return 0
             library.recover()
             if args.command == "save":
                 if args.bookmark:

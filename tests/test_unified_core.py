@@ -48,6 +48,15 @@ class UnifiedCoreTest(unittest.TestCase):
                 with open_installation(self.state):
                     self.fail("competing writer")
 
+    def test_missing_binding_is_not_recreated_after_init(self) -> None:
+        self.installation.marker.unlink()
+        with self.assertRaises(IntegrityError):
+            initialize(self.state)
+        self.assertFalse(self.installation.marker.exists())
+        with self.assertRaises(IntegrityError):
+            with open_installation(self.state):
+                self.fail("unbound library")
+
     def test_exact_save_duplicate_replay_and_scope(self) -> None:
         with open_installation(self.state) as (i, db):
             library = Library(i, db)
@@ -93,6 +102,9 @@ class UnifiedCoreTest(unittest.TestCase):
                     library.save(LOCAL_OWNER, request("recover"))
             self.assertEqual(db.execute("SELECT count(*) FROM save_intents").fetchone()[0], 1)
             self.assertEqual(library.list(LOCAL_OWNER), [])
+        status = subprocess.run([sys.executable, "-m", "docsrc", "--installation", str(self.state), "status"],
+                                capture_output=True, check=True)
+        self.assertEqual(json.loads(status.stdout)["pending_saves"], 1)
         with open_installation(self.state) as (i, db):
             library = Library(i, db)
             library.recover()
@@ -101,6 +113,31 @@ class UnifiedCoreTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM save_intents").fetchone()[0], 0)
             self.assertEqual(list(i.work.iterdir()), [])
             self.assertEqual(len(library.list(LOCAL_OWNER)), 1)
+
+    def test_recovery_refuses_changed_published_bytes(self) -> None:
+        from docsrc.core import library as implementation
+        real_write = implementation.write_new
+
+        def interrupted(path: Path, data: bytes) -> None:
+            if path.name == "document.md":
+                raise OSError("simulated interruption")
+            real_write(path, data)
+
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            with patch.object(implementation, "write_new", side_effect=interrupted):
+                with self.assertRaises(OSError):
+                    library.save(LOCAL_OWNER, request("broken"))
+            plan = json.loads(db.execute("SELECT plan FROM save_intents").fetchone()[0])
+            original = self.notes / plan["manifest"][0]["path"]
+            original.write_bytes(b"untracked edit")
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            with self.assertRaises(IntegrityError):
+                library.recover()
+            self.assertEqual(original.read_bytes(), b"untracked edit")
+            self.assertEqual(library.list(LOCAL_OWNER), [])
+            self.assertEqual(db.execute("SELECT count(*) FROM save_intents").fetchone()[0], 1)
 
     def test_corruption_and_symlink_refused(self) -> None:
         with open_installation(self.state) as (i, db):

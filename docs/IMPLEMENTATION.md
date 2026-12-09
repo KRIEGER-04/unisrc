@@ -15,6 +15,13 @@ Implement Docsrc as one Python application, starting with an empty installation.
 
 Acquisition functions and their fixture tests, dashboard assets, Firefox client and contract fixtures are implementation inputs. The shared command handlers and final HTTP contract must be wired to the SQLite core before the dashboard or browser client is an integrated service. The browser client's own tests use a fixture server.
 
+### Implemented first U1/U2 slice
+
+- Installable `docsrc` CLI: init, single local UTF-8 Markdown/text save, explicit bookmark, list/show, status.
+- Scoped typed intake and receipt; one private SQLite WAL registry with foreign keys, writer lock, library binding, source/version/artifact records, observations and durable save intents.
+- Exact original/managed Markdown verification, request replay/conflict, duplicate saves, interrupted publication recovery and refusal to overwrite changed or symlinked content.
+- Disposable real-SQLite and CLI tests. Neither U1 nor U2 is closed: remaining acquisition profiles, batches, changed revisions, aliases, shared assets, section ownership, metadata reconciliation, search/export, and recovery/maintenance completeness are outstanding. The legacy tools remain regression inputs; they are not invoked by the new core.
+
 ## Acceptance
 
 All U1–U6 gates in the design are open until implementation and verification. Test incrementally against fresh disposable databases and library directories, real SQLite, synthetic provider fixtures, CLI, HTTP, Chromium and independent consumers. No additional infrastructure is needed for a normal installation.

@@ -4,7 +4,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     id TEXT NOT NULL UNIQUE,
-    library TEXT NOT NULL
+    library TEXT NOT NULL,
+    bound INTEGER NOT NULL DEFAULT 0 CHECK (bound IN (0,1))
 );
 CREATE TABLE IF NOT EXISTS collections (
     id TEXT PRIMARY KEY
