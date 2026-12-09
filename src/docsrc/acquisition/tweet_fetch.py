@@ -196,8 +196,10 @@ class LiveTweetFetcher:
         record = {'url': url, 'requested_url': sized}
         self.media.append(record)
         kinds = self.settings.get("downloadMediaKinds")
-        selected = self.settings['downloadMediaLocally'] and (kinds is None or kind in kinds)
-        limit = self.settings.get("imageMaxBytes" if kind=="image" else "videoMaxBytes") if kinds is not None else None
+        selected = self.settings['downloadMediaLocally'] and (kinds is None or kind in kinds
+            or kind is None and set(kinds)=={"image","video"})
+        limit = (min(self.settings["imageMaxBytes"],self.settings["videoMaxBytes"]) if kind is None
+            else self.settings["imageMaxBytes" if kind=="image" else "videoMaxBytes"]) if kinds is not None else None
         if selected:
             for attempt in dict.fromkeys((sized, url)):
                 try:
