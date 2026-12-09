@@ -374,12 +374,21 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         if args.collection_action == "list":
             emit({"items": list_collections(db)})
         else:
-            emit({"id": create_collection(db,args.collection_id)})
+            emit({"id": create_collection(db,args.collection_id,library=installation.library)})
         return 0
     owner = local_installation_actor(db)
     if args.command in {"connectors","poll"}:
-        # Connector IDs/configuration already carry their own destination.
-        actor = local_collection_actor(db,args.collection) if args.collection is not None else owner
+        # Explicit connector definitions carry their own destination. Other
+        # connector operations default to the collection of the working
+        # directory when known; outside, listing and one-shot polling may
+        # intentionally cover the whole installation.
+        contextual = args.collection
+        if contextual is None:
+            try:
+                contextual = select_collection(owner.collections,library=installation.library,cwd=Path.cwd())
+            except CoreError:
+                pass
+        actor = local_collection_actor(db,contextual) if contextual is not None else owner
         from .connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
         from .connectors.base import ScheduleDefinition
         scheduler=Scheduler(library)
@@ -406,7 +415,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             if args.collection is not None and args.collection != destination:
                 raise CoreError("connector definition conflicts with --collection")
             definition=definition.model_copy(update={"collection":destination})
-            emit(scheduler.configure(actor,definition,expected_revision=args.revision))
+            emit(scheduler.configure(local_collection_actor(db,destination),definition,expected_revision=args.revision))
         elif action=="discard-pending":
             emit(scheduler.discard_pending(actor,args.connector_id,args.revision,args.confirm))
         else:
