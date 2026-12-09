@@ -22,6 +22,7 @@ from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest,
 from .filesystem import checked_dir, fsync_dir, verify, write_new
 from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, fingerprint
 from .prepared import decode_packet, decode_request, encode_packets, encode_request
+from .retention import require_active, require_identity, require_request, require_cache
 from .tweet_reconciliation import choose_source
 
 if TYPE_CHECKING:
@@ -141,8 +142,11 @@ class Staging:
     def _baseline(self, collection: str, packets: tuple[DocumentPacket, ...]) -> list:
         result = []
         for packet in packets:
+            require_identity(self.db,collection,packet.identity)
             source = self.library._source(collection, packet.identity)
             source, _, _ = choose_source(self.library, collection, packet, source)
+            if source is not None:
+                require_active(self.db,source["id"],collection)
             result.append([source["id"], source["current_version_id"]] if source else None)
         return result
 
@@ -202,6 +206,13 @@ class Staging:
         request = command.input
         if isinstance(request, AcquisitionRequest):
             validate_request(request)
+            from docsrc.acquisition.identity_hint import acquisition_identity
+            hint = acquisition_identity(request)
+            if hint is not None:
+                require_identity(self.db,command.collection,hint)
+                existing_source = self.library._source(command.collection,hint)
+                if existing_source is not None:
+                    require_active(self.db,existing_source["id"],command.collection)
             body, blobs = encode_request(request)
             plan = {"kind": "request", "request": body}
             key = fingerprint(plan)
@@ -220,6 +231,7 @@ class Staging:
             retrieval = "ready"
         binding = fingerprint({"input": key, "admission": command.admission.value})
         args = (actor.id, command.collection, command.request_id)
+        require_request(self.db,*args)
         prior = self.db.execute("SELECT * FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone()
         if prior:
             if prior["binding"] != binding:
@@ -359,6 +371,7 @@ class Staging:
         self._review_permission(actor, collection)
         self.recover()
         args = (actor.id,collection,command.request_id)
+        require_request(self.db,*args)
         binding = fingerprint(asdict(command))
         row = self._row(collection,command.candidate_id)
         prior = self.db.execute("SELECT * FROM review_requests WHERE actor=? AND collection=? AND id=?",args).fetchone()
@@ -393,6 +406,7 @@ class Staging:
             if request.vision_model and not (actor.can_use_hosted_vision and command.allow_hosted_vision):
                 raise CoreError("hosted vision requires explicit authorized reviewer approval")
             cache_key = acquisition_cache_key(request,profile)
+            require_cache(self.db,collection,cache_key)
         if action in {"refresh","promote"}:
             packets = self._packets(row)
             baseline = self._baseline(collection,packets)

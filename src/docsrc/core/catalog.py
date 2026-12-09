@@ -167,7 +167,7 @@ class Catalog:
         return self.db.execute("""SELECT count(*) FROM sources s LEFT JOIN library_catalog c
             ON c.source_id=s.id AND c.version_id=s.current_version_id
             LEFT JOIN library_keywords f ON f.rowid=c.rowid
-            WHERE s.collection=? AND s.current_version_id IS NOT NULL AND (c.source_id IS NULL OR f.rowid IS NULL)""",
+            WHERE s.collection=? AND s.visibility='active' AND s.current_version_id IS NOT NULL AND (c.source_id IS NULL OR f.rowid IS NULL)""",
             (collection,)).fetchone()[0]
 
     def rows(self, actor: Actor, selection: Selection, collection: str = "reference",
@@ -175,7 +175,7 @@ class Catalog:
         actor.require(collection)
         if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid library page")
-        conditions=["s.collection=?"]
+        conditions=["s.collection=?","s.visibility='active'"]
         args: list[Any]=[collection]
         if selection.author:
             conditions.append("EXISTS (SELECT 1 FROM library_authors u WHERE u.source_id=s.id AND u.author_key IN ("+
@@ -235,7 +235,7 @@ class Catalog:
         rows=self.db.execute("""SELECT s.id AS source_id,v.id AS version_id,v.kind,v.metadata,
                               t.author_key FROM sources s JOIN versions v ON v.id=s.current_version_id
                               LEFT JOIN tweet_match_index t ON t.source_id=s.id
-                              WHERE s.collection=? ORDER BY s.id""",(collection,)).fetchall()
+                              WHERE s.collection=? AND s.visibility='active' ORDER BY s.id""",(collection,)).fetchall()
         for row in rows:
             try:
                 data=self.library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
@@ -256,7 +256,7 @@ class Catalog:
         rows=self.db.execute("""SELECT u.author_key,min(u.display) AS display,c.year,count(*) AS sources
                                 FROM library_authors u JOIN library_catalog c ON c.source_id=u.source_id
                                 JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
-                                WHERE s.collection=? GROUP BY u.author_key,c.year ORDER BY u.author_key,c.year""",
+                                WHERE s.collection=? AND s.visibility='active' GROUP BY u.author_key,c.year ORDER BY u.author_key,c.year""",
                              (collection,))
         return {"items":[dict(row) for row in rows],"unindexed":self.missing_count(actor,collection)}
 
@@ -264,7 +264,7 @@ class Catalog:
         actor.require(collection)
         rows=self.db.execute("""SELECT t.tag,count(*) AS sources FROM library_tags t JOIN library_catalog c ON c.source_id=t.source_id
                                 JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
-                                WHERE s.collection=? GROUP BY t.tag ORDER BY t.tag""",(collection,))
+                                WHERE s.collection=? AND s.visibility='active' GROUP BY t.tag ORDER BY t.tag""",(collection,))
         return {"items":[dict(row) for row in rows],"unindexed":self.missing_count(actor,collection)}
 
     def vocabulary(self, actor: Actor, collection: str = "reference") -> tuple[str, ...]:

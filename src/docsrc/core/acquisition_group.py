@@ -16,6 +16,7 @@ from .commands import Actor, CoreError, IntegrityError, IntakeRequest, MultiRece
 from .filesystem import checked_dir, fsync_dir, write_new
 from .library import Library
 from .prepared import encode_packets, decode_packet
+from .retention import require_identity, require_request
 from .models import DocumentPacket, SourceIdentity, fingerprint
 
 
@@ -69,6 +70,9 @@ def create_group(library: Library, actor: Actor, command: IntakeRequest, binding
                  cached: list[dict] | None = None) -> MultiReceipt:
     if (packets is None) == (cached is None):
         raise ValueError("exactly one prepared or cached group is required")
+    if packets is not None:
+        for packet in packets:
+            require_identity(library.db,command.collection,packet.identity)
     work_id, plan = _store_packets(library, packets) if packets is not None else (None, cached)
     assert plan
     args = (actor.id, command.collection, command.request_id)
@@ -89,6 +93,7 @@ def create_group(library: Library, actor: Actor, command: IntakeRequest, binding
 def finish_group(library: Library, actor: Actor, command: IntakeRequest) -> MultiReceipt:
     actor.require(command.collection, save=True)
     args = (actor.id, command.collection, command.request_id)
+    require_request(library.db,*args)
     group = group_row(library, actor, command)
     if group is None:
         raise IntegrityError("missing acquisition group")

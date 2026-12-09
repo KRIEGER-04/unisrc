@@ -43,8 +43,8 @@ def correct_metadata(library: Library, actor: Actor, edit: MetadataEdit,
     library.recover()
     source = library.db.execute("SELECT * FROM sources WHERE id=? AND collection=?",
                                 (edit.source_id,collection)).fetchone()
-    if source is None:
-        raise CoreError("unknown source")
+    if source is None or source["visibility"]!="active":
+        raise CoreError("source unavailable or withdrawn")
     prior = library.db.execute("SELECT 1 FROM requests WHERE actor=? AND collection=? AND id=?",
                                (actor.id,collection,edit.request_id)).fetchone()
     if not prior and source["current_version_id"] != edit.expected_version:

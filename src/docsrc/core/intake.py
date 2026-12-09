@@ -4,6 +4,7 @@ from __future__ import annotations
 from .commands import Actor, Conflict, CoreError, IntakeRequest, Receipt, MultiReceipt, StageReceipt
 from .library import Library
 from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, SourceIdentity, fingerprint
+from .retention import require_request, require_cache, require_identity, require_active
 from subprocess import TimeoutExpired
 from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, produce, request_fingerprint, validate_request
 from .acquisition_group import cached_plan, create_group, finish_group, group_row
@@ -30,6 +31,14 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
                            "reprocess": request.reprocess, "relative_path": request.relative_path})
     args = (actor.id, command.collection, command.request_id)
     db = library.db
+    require_request(db,*args)
+    from docsrc.acquisition.identity_hint import acquisition_identity
+    hint = acquisition_identity(request)
+    if hint is not None:
+        require_identity(db,command.collection,hint)
+        existing = library._source(command.collection,hint)
+        if existing is not None:
+            require_active(db,existing["id"],command.collection)
     if db.execute("SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone() or db.execute(
         "SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?", args
     ).fetchone():
@@ -54,6 +63,7 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
     elif result:
         raise Conflict("request ID already binds a supplied packet")
     cache_key = acquisition_cache_key(request, profile)
+    require_cache(db,command.collection,cache_key)
     if prior and prior["cache_key"] != cache_key:
         raise Conflict("configured acquisition processor changed; use a new request ID")
     if prior is None:
