@@ -1,0 +1,333 @@
+"""Bounded loopback HTTP adapter; no arbitrary filesystem paths or commands."""
+from __future__ import annotations
+
+from dataclasses import asdict
+from http.cookies import SimpleCookie,CookieError
+from http.server import BaseHTTPRequestHandler,HTTPServer
+import json
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import time
+from urllib.parse import parse_qs,urlsplit
+
+from pydantic import BaseModel,ConfigDict,Field,ValidationError
+from docsrc.core.catalog import Catalog,Selection
+from docsrc.core.commands import CoreError,Conflict,IntegrityError,ReviewCommand
+from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn
+from docsrc.core.staging import Staging
+from docsrc.core.status import status
+from .auth import AuthenticationError,AuthorizationError,SESSION_SECONDS
+from .capture import MAX_REQUEST,MAX_IMAGE_REQUEST,capabilities,capture_status,submit
+
+SESSION_COOKIE="docsrc_session"
+STATIC=Path(__file__).parent/"static"
+HEX=r"[0-9a-f]{32}"
+CSP="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+
+class HttpError(Exception):
+    def __init__(self,status: int,detail: str):
+        self.status=status
+        self.detail=detail
+
+
+class Strict(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+
+
+class ReviewInput(Strict):
+    request_id: str=Field(max_length=128)
+    revision: int=Field(ge=1)
+    action: str=Field(max_length=16)
+    allow_hosted_vision: bool=False
+
+
+class WithdrawInput(Strict):
+    version_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class DeleteInput(Strict):
+    digest: str=Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class SearchInput(Strict):
+    query: str | None=Field(default=None,max_length=4096)
+    author: list[str]=Field(default_factory=list,max_length=32)
+    tags: list[str]=Field(default_factory=list,max_length=32)
+    kind: list[str]=Field(default_factory=list,max_length=32)
+    since: str | None=None
+    until: str | None=None
+    limit: int=Field(default=25,ge=1,le=100)
+    offset: int=Field(default=0,ge=0,le=1000000)
+
+
+class HttpServer(HTTPServer):
+    request_queue_size=8
+
+    def __init__(self,address,app):
+        self.app=app
+        super().__init__(address,Handler)
+        self.origin="http://127.0.0.1:"+str(self.server_port)
+
+    def handle_error(self,request,client_address):
+        # No credential, locator or payload logging.
+        return
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version="HTTP/1.0"
+    server_version="Docsrc"
+    sys_version=""
+
+    def setup(self):
+        self.request.settimeout(5)
+        super().setup()
+
+    def log_message(self,format,*args):
+        return
+
+    def _send(self,code: int,data: bytes,media: str,headers: dict | None=None) -> None:
+        self.close_connection=True
+        self.send_response(code)
+        self.send_header("Content-Type",media)
+        self.send_header("Content-Length",str(len(data)))
+        self.send_header("Cache-Control","no-store")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("X-Frame-Options","DENY")
+        self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("Content-Security-Policy",CSP)
+        self.send_header("Cross-Origin-Resource-Policy","same-origin")
+        for name,value in (headers or {}).items():
+            self.send_header(name,value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json(self,code: int,value: object,headers: dict | None=None) -> None:
+        self._send(code,json.dumps(value,ensure_ascii=True,separators=(",",":")).encode(),"application/json",headers)
+
+    def _body(self,limit: int=MAX_REQUEST) -> bytes:
+        lengths=self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding") is not None or self.headers.get("Expect") is not None:
+            raise HttpError(400,"unsupported request framing")
+        if self.headers.get_content_type()!="application/json":
+            raise HttpError(415,"JSON body required")
+        if len(lengths)!=1 or not lengths[0].isascii() or not lengths[0].isdecimal() or len(lengths[0])>10:
+            raise HttpError(411,"bounded Content-Length required")
+        size=int(lengths[0])
+        if size>limit:
+            raise HttpError(413,"request exceeds byte budget")
+        if size<1:
+            raise HttpError(400,"empty request body")
+        out=bytearray()
+        deadline=time.monotonic()+15
+        while len(out)<size:
+            if time.monotonic()>deadline:
+                raise HttpError(408,"request body deadline exceeded")
+            part=self.rfile.read1(min(65536,size-len(out)))
+            if not part:
+                raise HttpError(400,"incomplete body")
+            out.extend(part)
+        return bytes(out)
+
+    def _model(self,model):
+        try:
+            return model.model_validate_json(self._body())
+        except ValidationError as exc:
+            raise ValueError("invalid request contract") from exc
+
+    def _cookie(self) -> str:
+        try:
+            cookie=SimpleCookie()
+            cookie.load(self.headers.get("Cookie",""))
+            return cookie[SESSION_COOKIE].value if SESSION_COOKIE in cookie else ""
+        except CookieError:
+            return ""
+
+    def _bearer(self):
+        headers=self.headers.get_all("Authorization") or []
+        if len(headers)!=1 or not headers[0].startswith("Bearer "):
+            raise AuthenticationError("bearer credential required")
+        return self.server.app.credentials.authenticate(headers[0][7:])
+
+    def _same_origin(self) -> None:
+        if self.headers.get_all("Origin")!=[self.server.origin]:
+            raise AuthorizationError("same-origin browser action required")
+
+    def _auth(self,*,owner: bool=False):
+        app=self.server.app
+        cookie=self._cookie()
+        if self.headers.get("Authorization") is not None:
+            if cookie:
+                raise AuthenticationError("select bearer or browser session, not both")
+            principal=self._bearer()
+            if principal.role=="owner":
+                raise AuthorizationError("owner HTTP access requires a browser session")
+        else:
+            principal,session=app.sessions.authenticate(cookie)
+            if self.command=="POST":
+                self._same_origin()
+                csrf=self.headers.get_all("X-CSRF-Token") or []
+                if len(csrf)!=1 or not secrets.compare_digest(csrf[0],session.csrf):
+                    raise AuthorizationError("invalid CSRF token")
+        if owner and principal.role!="owner":
+            raise AuthorizationError("owner access required")
+        return principal
+
+    def _route(self) -> None:
+        if self.headers.get_all("Host")!=[self.server.origin.removeprefix("http://")]:
+            raise HttpError(400,"unexpected Host")
+        if len(self.path)>8192 or not self.path.startswith("/") or self.path.startswith("//"):
+            raise HttpError(400,"invalid request target")
+        parsed=urlsplit(self.path)
+        if parsed.scheme or parsed.netloc or parsed.fragment or "%" in parsed.path:
+            raise HttpError(400,"invalid request target")
+        path=parsed.path
+        post=self.command=="POST"
+        app=self.server.app
+        lib=app.library
+        if not post and path in {"/","/capture.css","/capture.js"}:
+            if parsed.query:
+                raise HttpError(404,"unknown resource")
+            name="capture.html" if path=="/" else path[1:]
+            media={"capture.html":"text/html; charset=utf-8","capture.css":"text/css; charset=utf-8",
+                   "capture.js":"text/javascript; charset=utf-8"}[name]
+            self._send(200,(STATIC/name).read_bytes(),media)
+            return
+        if path=="/api/v2/session":
+            if post:
+                self._same_origin()
+                self._body(1024)
+                principal=self._bearer()
+                token,session=app.sessions.start(principal)
+                # Replace any old session, but never persist a bearer token.
+                app.sessions.logout(self._cookie())
+                self._json(200,{"csrf":session.csrf,"expires_in":SESSION_SECONDS},
+                           {"Set-Cookie":f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"})
+            else:
+                principal,session=app.sessions.authenticate(self._cookie())
+                self._json(200,{"csrf":session.csrf,"expires_in":max(0,int(session.expires-time.monotonic()))})
+            return
+        if path=="/api/v2/session/logout" and post:
+            self._auth(owner=True)
+            self._body(1024)
+            app.sessions.logout(self._cookie())
+            self._json(200,{"status":"signed_out"},{"Set-Cookie":f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"})
+            return
+        principal=self._auth()
+        actor=principal.actor
+        if path=="/api/v2/capabilities" and not post:
+            self._json(200,capabilities(actor,capture_only=principal.role=="capture"))
+            return
+        if path in {"/api/v2/captures","/api/v2/images"} and post:
+            body=self._body(MAX_IMAGE_REQUEST if path.endswith("/images") else MAX_REQUEST)
+            result=submit(lib,actor,body,image=path.endswith("/images"))
+            self._json(202,result)
+            return
+        match=re.fullmatch(r"/api/v2/captures/(?:by-request/)?([0-9a-fA-F-]{36})",path)
+        if match and not post:
+            result=capture_status(lib,actor,match[1])
+            if result is None:
+                raise HttpError(404,"unknown capture")
+            self._json(200,result)
+            return
+        if principal.role!="owner":
+            raise AuthorizationError("owner access required")
+        # Owner endpoints are typed commands, not access to paths or shell.
+        if path=="/api/v2/overview" and not post:
+            self._json(200,{**status(lib,actor),"scheduler":"not_implemented","delivery":"not_configured"})
+            return
+        if path=="/api/v2/operations" and not post:
+            self._json(200,status(lib,actor))
+            return
+        if path=="/api/v2/library" and not post:
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=8)
+            if set(q)-{"limit","offset"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid library query")
+            self._json(200,Catalog(lib).search(actor,limit=int(q.get("limit",["25"])[0]),
+                                               offset=int(q.get("offset",["0"])[0])))
+            return
+        if path=="/api/v2/library/search" and post:
+            m=self._model(SearchInput)
+            self._json(200,Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until),
+                                               query=m.query,limit=m.limit,offset=m.offset))
+            return
+        if path=="/api/v2/library/withdrawn" and not post:
+            self._json(200,{"items":withdrawn(lib,actor)})
+            return
+        match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions",path)
+        if match and not post:
+            self._json(200,{"items":lib.versions(actor,match[1])})
+            return
+        match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/markdown",path)
+        if match and not post:
+            data=lib.read_markdown(actor,match[1],version_id=match[2])
+            self._send(200,data,"text/plain; charset=utf-8",{"Content-Disposition":'attachment; filename="document.md"'})
+            return
+        match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/artifacts",path)
+        if match and not post:
+            lib.read_markdown(actor,match[1],version_id=match[2])
+            self._json(200,{"items":[{k:r[k] for k in ("role","name","media_type","sha256","size")}
+                                     for r in lib._artifacts(match[2])]})
+            return
+        match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/artifact",path)
+        if match and not post:
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
+            if set(q)!={"role","name"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid artifact selector")
+            data=lib.read_artifact(actor,match[1],match[2],q["role"][0],q["name"][0])
+            # Never execute an original HTML, SVG or document in the app origin.
+            self._send(200,data,"application/octet-stream",{"Content-Disposition":'attachment; filename="artifact.bin"'})
+            return
+        match=re.fullmatch(r"/api/v2/library/("+HEX+r")/(withdraw|delete-plan|delete)",path)
+        if match:
+            source,action=match.groups()
+            if action=="delete-plan" and not post:
+                self._json(200,plan_delete(lib,actor,source))
+                return
+            if action=="withdraw" and post:
+                self._json(200,withdraw(lib,actor,source,self._model(WithdrawInput).version_id))
+                return
+            if action=="delete" and post:
+                self._json(200,delete(lib,actor,source,self._model(DeleteInput).digest))
+                return
+        staging=Staging(lib)
+        if path=="/api/v2/staging" and not post:
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=3)
+            if set(q)-{"state","limit","offset"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid staging query")
+            self._json(200,staging.list(actor,state=q.get("state",["inbox"])[0],
+                                       limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0])))
+            return
+        match=re.fullmatch(r"/api/v2/staging/("+HEX+r")(?:/(actions))?",path)
+        if match:
+            if not post and match[2] is None:
+                self._json(200,staging.show(actor,match[1]))
+                return
+            if post and match[2]=="actions":
+                m=self._model(ReviewInput)
+                self._json(200,asdict(staging.review(actor,ReviewCommand(m.request_id,match[1],m.revision,m.action,m.allow_hosted_vision))))
+                return
+        raise HttpError(404,"unknown route")
+
+    def _handle(self) -> None:
+        try:
+            self._route()
+        except HttpError as exc:
+            self._json(exc.status,{"detail":exc.detail})
+        except AuthenticationError:
+            self._json(401,{"detail":"authentication required"})
+        except AuthorizationError:
+            self._json(403,{"detail":"operation not authorized"})
+        except Conflict:
+            self._json(409,{"detail":"request or revision conflict; inspect current state"})
+        except (IntegrityError,sqlite3.Error,OSError):
+            self._json(503,{"detail":"operation unavailable or uncertain; inspect status before retry"})
+        except (ValueError,CoreError):
+            self._json(422,{"detail":"request rejected; check input, scope and current state"})
+        except Exception:
+            self._json(500,{"detail":"service operation failed; inspect status before retry"})
+
+    do_GET=_handle
+    do_POST=_handle

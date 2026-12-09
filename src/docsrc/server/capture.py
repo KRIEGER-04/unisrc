@@ -171,7 +171,7 @@ def _packet(item: Item, locator: str | None, scope: str, tags: tuple[str,...],
                           coverage,Provenance("browser-supplied",observed,"unverified supplied representation"),(provenance,))
 
 
-def _prepare(capture: Capture,actor: Actor) -> tuple[IntakeRequest,dict]:
+def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[IntakeRequest,dict]:
     collection=capture.requested_destination
     _validate_destination(actor,collection)
     capture_id=_uuid(capture.capture_id)
@@ -181,7 +181,7 @@ def _prepare(capture: Capture,actor: Actor) -> tuple[IntakeRequest,dict]:
     assessment=item.user_assessment or Assessment()
     _bounded(context.user_note,2000)
     _bounded(assessment.rationale,2000)
-    observed=_timestamp(item.observed_at)
+    observed=_timestamp(item.observed_at or received_at)
     if any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}",k) or len(v.encode())>512 or "\x00" in v
            for k,v in item.metadata.items()):
         raise ValueError("invalid capture metadata")
@@ -256,6 +256,8 @@ def _prepare(capture: Capture,actor: Actor) -> tuple[IntakeRequest,dict]:
 def _prepare_image(capture: ImageCapture,actor: Actor) -> tuple[IntakeRequest,dict]:
     _validate_destination(actor,capture.requested_destination)
     cid=_uuid(capture.capture_id)
+    if capture.media_type not in {"image/png","image/jpeg"} or not capture.filename.lower().endswith((".png",".jpg",".jpeg")):
+        raise ValueError("single image endpoint accepts JPEG/PNG only")
     if capture.profile!="image" and capture.handling_intent!="stage":
         raise ValueError("semantic image submission requires private staging and explicit reviewer approval")
     if capture.vision_model is not None and capture.profile=="image":
@@ -338,6 +340,10 @@ def capture_status(library: Library,actor: Actor,capture_id: str) -> dict | None
                 try:
                     for r in records:
                         library._verify_version(r["version_id"])
+                        for asset in db.execute("""SELECT path,sha256,size FROM observation_artifacts
+                            WHERE actor=? AND collection=? AND request_id=?""",(receipt_args[0],row["collection"],r["id"])):
+                            from docsrc.core.filesystem import verify
+                            verify(library._path(asset["path"]),asset["sha256"],asset["size"])
                 except (CoreError,OSError):
                     result.update(reason_code="integrity_conflict")
                 else:
@@ -356,12 +362,15 @@ def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict
         model=(ImageCapture if image else Capture).model_validate_json(raw)
     except ValidationError as exc:
         raise ValueError("invalid capture contract") from exc
-    command,meta=_prepare_image(model,actor) if image else _prepare(model,actor)
+    _validate_destination(actor,model.requested_destination)
+    cid=_uuid(model.capture_id)
     db=library.db
-    row=_capture_row(library,actor,meta["capture_id"])
+    row=_capture_row(library,actor,cid)
     binding=sha256(raw)
+    received_at=row["received_at"] if row is not None else _now()
     if row is not None and row["binding"]!=binding:
         raise Conflict("capture ID already binds different serialized bytes")
+    command,meta=_prepare_image(model,actor) if image else _prepare(model,actor,received_at=received_at)
     if row is None:
         args=(actor.id,command.collection,command.request_id)
         if any(db.execute(f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?",args).fetchone()
@@ -371,7 +380,7 @@ def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict
             db.execute("INSERT INTO capture_requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (actor.id,command.collection,meta["capture_id"],command.request_id,binding,
                         meta["client_item_id"],meta["handling"],meta["scope"],int(meta["retrieval"]),
-                        meta["confidence"],meta["note"],meta["rationale"],_now()))
+                        meta["confidence"],meta["note"],meta["rationale"],received_at))
     else:
         status=capture_status(library,actor,meta["capture_id"])
         if status["items"][0]["processing_state"] in {"registered","needs_review","dismissed"}:
