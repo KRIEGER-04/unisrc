@@ -48,7 +48,7 @@ docsrc --collection finance review list
 docsrc --collection biology export
 ```
 
-Local CLI library, staging/review, metadata, retention, tags, status and corpus export select exactly one collection, including through the same-user socket. Capture credentials are bound to one collection (e.g. `docsrc --collection biology auth create --role capture --label firefox`). Owner credentials are installation-wide; use `/api/v2/collections/biology/library` etc. for scoped owner API requests (unprefixed routes infer only a singleton). Dashboard selection is unnecessary with one collection. Connectors carry their collection, and one scheduler polls all enabled instances. Collection creation is idempotent. **Not yet implemented:** portable bundle transfer, named multi-destination clients or consumer delivery. This development slice requires a fresh schema; no legacy migration.
+Local CLI library, staging/review, metadata, retention, tags, status and corpus export select exactly one collection, including through the same-user socket. Capture credentials are bound to one collection (e.g. `docsrc --collection biology auth create --role capture --label firefox`). Owner credentials are installation-wide; use `/api/v2/collections/biology/library` etc. for scoped owner API requests (unprefixed routes infer only a singleton). Dashboard selection is unnecessary with one collection. Connectors carry their collection, and one scheduler polls all enabled instances. Collection creation is idempotent and creates the empty managed subtree. **Not yet implemented:** portable bundle transfer, named multi-destination clients or consumer delivery. This development slice requires a fresh schema; no legacy migration.
 
 ### Intended workflow
 
