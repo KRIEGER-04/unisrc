@@ -22,6 +22,7 @@ from docsrc.acquisition.render import markdown_text
 from docsrc.acquisition.tweet_identity import live_status_id
 from docsrc.acquisition.media_native import video_id
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest
+from docsrc.core.collections import select_collection
 from docsrc.core.intake import acquire
 from docsrc.core.library import Library
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint, sha256
@@ -80,7 +81,7 @@ class Capture(Strict):
     schema_version: Literal[2]
     capture_id: str=Field(max_length=36)
     source_channel: ID
-    requested_destination: ID
+    requested_destination: ID | None = None
     sensitivity: Literal["public","unknown","restricted"]
     submitted_at: str | None=Field(default=None,max_length=80)
     context: Context | None=None
@@ -89,7 +90,7 @@ class Capture(Strict):
 
 class ImageCapture(Strict):
     capture_id: str=Field(max_length=36)
-    requested_destination: ID
+    requested_destination: ID | None = None
     sensitivity: Literal["public","unknown","restricted"]
     filename: str=Field(max_length=180)
     media_type: Literal["image/png","image/jpeg"]
@@ -129,7 +130,7 @@ def _bounded(value: str | None,limit: int) -> str | None:
 
 
 def _validate_destination(actor: Actor,collection: str) -> None:
-    if collection!="reference" or collection not in actor.collections or not (actor.can_save or actor.can_stage):
+    if collection not in actor.collections or not (actor.can_save or actor.can_stage):
         raise AuthorizationError("capture destination is not authorized")
 
 
@@ -139,7 +140,7 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
         profiles.append("https_pdf")
     if shutil.which("yt-dlp"):
         profiles.append("public_caption_track")
-    destinations=[c for c in sorted(actor.collections) if c=="reference"]
+    destinations=sorted(actor.collections)
     return {"schema":"CaptureCapabilities/v2","status":"CaptureStatus/v2","protocol_versions":[2],
             "capture_only":capture_only,"destinations":destinations,"destination_profiles":[
                 {"id":c,"kind":"reference","profiles":profiles,"acquisition_policies":["none","server_if_allowed"],
@@ -283,20 +284,21 @@ def _prepare_image(capture: ImageCapture,actor: Actor) -> tuple[IntakeRequest,di
         "scope":"image","retrieval":False,"confidence":"unassessed","note":None,"rationale":None}
 
 
-def _capture_row(library: Library,actor: Actor,cid: str):
-    return library.db.execute("SELECT * FROM capture_requests WHERE actor=? AND collection='reference' AND capture_id=?",
-                              (actor.id,cid)).fetchone()
+def _capture_row(library: Library,actor: Actor,cid: str,collection: str):
+    return library.db.execute("SELECT * FROM capture_requests WHERE actor=? AND collection=? AND capture_id=?",
+                              (actor.id,collection,cid)).fetchone()
 
 
-def capture_status(library: Library,actor: Actor,capture_id: str) -> dict | None:
-    actor.require("reference")
+def capture_status(library: Library,actor: Actor,capture_id: str,collection: str | None = None) -> dict | None:
+    collection=select_collection(actor.collections,collection)
+    actor.require(collection)
     cid=_uuid(capture_id)
-    row=_capture_row(library,actor,cid)
+    row=_capture_row(library,actor,cid,collection)
     if row is None:
         return None
     db=library.db
     args=(actor.id,row["collection"],row["core_id"])
-    result={"item_id":str(uuid5(NAMESPACE_URL,actor.id+":"+cid)),"client_item_id":row["client_item_id"],
+    result={"item_id":str(uuid5(NAMESPACE_URL,actor.id+":"+collection+":"+cid)),"client_item_id":row["client_item_id"],
             "processing_state":"needs_reconciliation","handling_intent":row["handling"],
             "disposition":"staged" if row["handling"]=="stage" else "retained","reference_state":"unknown",
             "already_saved":False,"publication_state":"unknown","accepted_scope":row["accepted_scope"],
@@ -378,10 +380,14 @@ def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict
         model=(ImageCapture if image else Capture).model_validate_json(raw)
     except ValidationError as exc:
         raise ValueError("invalid capture contract") from exc
-    _validate_destination(actor,model.requested_destination)
+    if model.requested_destination is not None:
+        _validate_destination(actor,model.requested_destination)
+    collection=select_collection(actor.collections,model.requested_destination)
+    _validate_destination(actor,collection)
+    model=model.model_copy(update={"requested_destination":collection})
     cid=_uuid(model.capture_id)
     db=library.db
-    row=_capture_row(library,actor,cid)
+    row=_capture_row(library,actor,cid,collection)
     binding=sha256(raw)
     received_at=row["received_at"] if row is not None else _now()
     if row is not None and row["binding"]!=binding:
@@ -398,7 +404,7 @@ def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict
                         meta["client_item_id"],meta["handling"],meta["scope"],int(meta["retrieval"]),
                         meta["confidence"],meta["note"],meta["rationale"],received_at))
     else:
-        status=capture_status(library,actor,meta["capture_id"])
+        status=capture_status(library,actor,meta["capture_id"],collection)
         if status["items"][0]["processing_state"] in {"registered","needs_review","dismissed"}:
             if status["items"][0]["retention"]=="available":
                 with db:
@@ -414,7 +420,7 @@ def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict
             db.execute("UPDATE capture_requests SET note=NULL,rationale=NULL WHERE actor=? AND collection=? AND capture_id=?",
                        (actor.id,command.collection,meta["capture_id"]))
         raise
-    status=capture_status(library,actor,meta["capture_id"])
+    status=capture_status(library,actor,meta["capture_id"],collection)
     if status is None or status["items"][0]["processing_state"]=="needs_reconciliation":
         raise IntegrityError("capture outcome requires reconciliation")
     with db:
