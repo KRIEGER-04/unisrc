@@ -301,7 +301,7 @@ class Handler(BaseHTTPRequestHandler):
         # Installation-level collection administration is owner-only.
         if path=="/api/v2/collections" and not scoped:
             if post:
-                self._json(200,{"id":create_collection(lib.db,self._model(CollectionInput).id)})
+                self._json(200,{"id":create_collection(lib.db,self._model(CollectionInput).id,library=lib.installation.library)})
             else:
                 self._json(200,{"items":sorted(actor.collections)})
             return
