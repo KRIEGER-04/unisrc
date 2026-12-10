@@ -567,6 +567,9 @@ def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> 
 
 def execute(library: Library, args: argparse.Namespace) -> int:
     installation, db = library.installation,library.db
+    if args.command not in {"migrate-legacy", "status", "doctor"}:
+        from .core.installation import require_migration_ready
+        require_migration_ready(installation)
     if args.command == "collections":
         if args.collection is not None:
             raise CoreError("collections is an installation-wide command")
