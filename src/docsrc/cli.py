@@ -226,6 +226,8 @@ def parser() -> argparse.ArgumentParser:
     search.add_argument("--limit",type=int,default=50)
     search.add_argument("--offset",type=int,default=0)
     actions.add_parser("authors",help="author/year counts")
+    views = actions.add_parser("views", help="enable and rebuild author/year Markdown projections")
+    views.add_argument("--disable", action="store_true", help="remove only verified generated pages and disable automatic refresh")
     actions.add_parser("tags",help="tag counts")
     actions.add_parser("reconcile",help="verify current Markdown and rebuild indexes; no extraction")
     vocabulary = actions.add_parser("tag-vocabulary",help="approved path tag vocabulary")
@@ -633,6 +635,9 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         emit(withdrawn(library,actor,args.collection))
     elif args.action == "authors":
         emit(Catalog(library).authors(actor,args.collection))
+    elif args.action == "views":
+        from .core.author_views import refresh, disable
+        emit(disable(library,args.collection) if args.disable else refresh(library,args.collection,enable=True))
     elif args.action == "tags":
         emit(Catalog(library).tags(actor,args.collection))
     elif args.action == "reconcile":
