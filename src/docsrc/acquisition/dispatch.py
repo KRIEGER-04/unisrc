@@ -6,7 +6,7 @@ from pathlib import PurePath
 from urllib.parse import urlsplit
 
 from docsrc.core.commands import CoreError
-from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES
+from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, check_storage_budget
 from docsrc.core.models import AcquisitionRequest, DocumentPacket, fingerprint
 from .documents import document, subtitles
 from .structured import structured_document
@@ -100,8 +100,7 @@ def resolve_profile(request: AcquisitionRequest) -> str:
 
 def validate_request(request: AcquisitionRequest) -> str:
     artifacts = (*request.evidence, *request.observation_assets, *((request.file,) if request.file else ()))
-    if any(len(a.data) > MAX_ARTIFACT_BYTES for a in artifacts) or sum(len(a.data) for a in artifacts) > MAX_PACKET_BYTES:
-        raise CoreError("acquisition input exceeds byte budget")
+    check_storage_budget([len(a.data) for a in artifacts])
     if any(len({(a.role, a.name) for a in group}) != len(group)
            for group in ((*request.evidence, *((request.file,) if request.file else ())), request.observation_assets)):
         raise ValueError("duplicate acquisition evidence role/name")
