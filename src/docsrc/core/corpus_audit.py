@@ -21,6 +21,7 @@ import tempfile
 
 FORMAT = "DocsrcReferenceSnapshot/v1"
 DIFF_FORMAT = "DocsrcReferenceDiff/v1"
+CLEANUP_FORMAT = "DocsrcLegacyPathCleanup/v1"
 BLOCK = 1024 * 1024
 HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -165,21 +166,93 @@ def summary(value: dict) -> dict:
             "bytes": sum(e.get("bytes", 0) for e in entries)}
 
 
-def compare(before: dict, after: dict, *, allow_additions: bool = False) -> dict:
+def clean_filename(name: str) -> str:
+    """Only clean names containing control characters/line separators."""
+    if not any(ord(c)<32 or 127<=ord(c)<=159 or c in "\u2028\u2029" for c in name):
+        return name
+    value = "".join(" " if ord(c)<32 or 127<=ord(c)<=159 or c in "\u2028\u2029" else c for c in name)
+    return " ".join(value.split())
+
+
+def load_cleanup(path: Path) -> dict:
+    with path.expanduser().open("r", encoding="utf-8") as stream:
+        plan = json.load(stream)
+    if (not isinstance(plan,dict) or plan.get("format")!=CLEANUP_FORMAT
+            or plan.get("digest")!=_digest({k:v for k,v in plan.items() if k!="digest"})
+            or plan.get("can_apply") is not True or plan.get("issues")
+            or not isinstance(plan.get("renames"),list) or not isinstance(plan.get("edits"),list)):
+        raise AuditError("invalid or blocked filename cleanup plan")
+    return plan
+
+
+def cleanup_expected(before: dict, plan: dict) -> dict:
+    """Project only explicitly planned changes; never ignore arbitrary hashes."""
+    _validate(before)
+    if (plan.get("format")!=CLEANUP_FORMAT or plan.get("can_apply") is not True
+            or plan.get("issues") or plan.get("digest")!=_digest({k:v for k,v in plan.items() if k!="digest"})
+            or plan.get("vault")!=before["vault"] or plan.get("before_digest")!=before["digest"]):
+        raise AuditError("cleanup plan does not bind this baseline")
+    entries=dict(before["entries"])
+    seen=set()
+    for edit in plan["edits"]:
+        path=edit["path"]
+        rel=PurePosixPath(path)
+        if rel.is_absolute() or not rel.parts or ".." in rel.parts or rel.as_posix()!=path or "\x00" in path or path in seen:
+            raise AuditError("invalid or duplicate cleanup edit")
+        seen.add(path)
+        old,new=edit["before"],edit["after"]
+        for e in (old,new):
+            if (not isinstance(e,dict) or set(e)!={"kind","mode","bytes","sha256"}
+                    or e["kind"]!="file" or type(e["mode"]) is not int or not 0<=e["mode"]<=0o7777
+                    or type(e["bytes"]) is not int or e["bytes"]<0
+                    or not isinstance(e["sha256"],str) or not HEX.fullmatch(e["sha256"])):
+                raise AuditError("invalid cleanup file manifest")
+        if old["mode"]!=new["mode"] or old==new:
+            raise AuditError("unexpected cleanup edit")
+        if path.startswith("reference/"):
+            key=path[len("reference/"):]
+            if entries.get(key)!=old:
+                raise AuditError("cleanup edit does not match baseline: "+repr(path))
+            entries[key]=new
+    destinations=set()
+    for move in plan["renames"]:
+        old,new=move["from"],move["to"]
+        path=PurePosixPath(old)
+        if (path.is_absolute() or not path.parts or ".." in path.parts or path.as_posix()!=old
+                or not clean_filename(path.name) or clean_filename(path.name)==path.name
+                or new!=path.with_name(clean_filename(path.name)).as_posix()
+                or old==new or old not in entries or entries[old]["kind"]!="file"
+                or new in before["entries"] or new in destinations):
+            raise AuditError("invalid or conflicting approved filename rename: "+repr(old))
+        entries[new]=entries.pop(old)
+        destinations.add(new)
+    content={"format":FORMAT,"vault":before["vault"],"scope":"reference","entries":entries}
+    expected={**content,"digest":_digest(content),"created_at":before["created_at"]}
+    return _validate(expected)
+
+
+def compare(before: dict, after: dict, *, allow_additions: bool = False,
+            cleanup_plan: dict | None = None) -> dict:
     _validate(before)
     _validate(after)
     if before["vault"] != after["vault"]:
         raise AuditError("snapshots must belong to the same vault root")
-    old, new = before["entries"], after["entries"]
+    expected=cleanup_expected(before,cleanup_plan) if cleanup_plan is not None else before
+    old, new = expected["entries"], after["entries"]
     removed = [{"path": p, **old[p]} for p in sorted(old.keys() - new.keys())]
     added = [{"path": p, **new[p]} for p in sorted(new.keys() - old.keys())]
     modified = [{"path": p, "before": old[p], "after": new[p]}
                 for p in sorted(old.keys() & new.keys()) if old[p] != new[p]]
+    incomplete=[move for move in cleanup_plan["renames"] if move["from"] in new] if cleanup_plan else []
     return {"format": DIFF_FORMAT, "vault": before["vault"],
             "before_digest": before["digest"], "after_digest": after["digest"],
+            **({"cleanup_plan_digest":cleanup_plan["digest"],"expected_digest":expected["digest"],
+                "approved_renames":cleanup_plan["renames"],
+                "approved_edits":[{"path":e["path"],"before":e["before"],"after":e["after"]} for e in cleanup_plan["edits"]],
+                "incomplete_renames":incomplete} if cleanup_plan else {}),
             "before": summary(before), "after": summary(after),
             "allow_additions": allow_additions,
-            "ok": not removed and not modified and (allow_additions or not added),
+            "ok": not removed and not modified and not incomplete and (allow_additions or not added),
             "removed": removed, "modified": modified, "added": added,
             "counts": {"removed": len(removed), "modified": len(modified), "added": len(added)}}
 
@@ -282,11 +355,13 @@ def configure(parser: argparse.ArgumentParser) -> None:
     diff.add_argument("before", type=Path)
     diff.add_argument("after", type=Path)
     diff.add_argument("--allow-additions", action="store_true")
+    diff.add_argument("--cleanup-plan", type=Path, help="approved filename cleanup plan; verify exact expected rename/edit hashes")
     diff.add_argument("--output", type=Path, help="new external diff JSON file")
     verify = actions.add_parser("verify", help="snapshot again and compare against an earlier snapshot")
     verify.add_argument("before", type=Path)
     verify.add_argument("--audit-dir", type=Path, help="new external report directory")
     verify.add_argument("--allow-additions", action="store_true")
+    verify.add_argument("--cleanup-plan", type=Path, help="approved filename cleanup plan; verify exact expected rename/edit hashes")
 
 
 def execute(args: argparse.Namespace) -> int:
@@ -299,9 +374,10 @@ def execute(args: argparse.Namespace) -> int:
         return 0
     before = load(args.before)
     vault = Path(before["vault"])
+    cleanup=load_cleanup(args.cleanup_plan) if args.cleanup_plan is not None else None
     if args.audit_action == "compare":
         after = load(args.after)
-        report = compare(before, after, allow_additions=args.allow_additions)
+        report = compare(before, after, allow_additions=args.allow_additions, cleanup_plan=cleanup)
         if args.output:
             write_json(args.output, report, vault)
         print(json.dumps(report, ensure_ascii=True, indent=2))
@@ -310,7 +386,7 @@ def execute(args: argparse.Namespace) -> int:
     print("reference audit: " + str(folder), file=sys.stderr, flush=True)
     after = snapshot(vault)
     after_path = write_json(folder / "after.json", after, vault)
-    report = compare(before, after, allow_additions=args.allow_additions)
+    report = compare(before, after, allow_additions=args.allow_additions, cleanup_plan=cleanup)
     diff_path = write_json(folder / "diff.json", report, vault)
     print(json.dumps({**report, "after_snapshot": str(after_path), "diff": str(diff_path)},
                      ensure_ascii=True, indent=2))
