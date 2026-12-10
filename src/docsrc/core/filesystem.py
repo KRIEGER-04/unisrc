@@ -7,12 +7,43 @@ from pathlib import Path, PurePosixPath
 import stat
 import tempfile
 
-from .commands import IntegrityError
+from .commands import CoreError, IntegrityError
 
 MAX_ARTIFACT_BYTES = 25 * 1024 * 1024
 MAX_PACKET_BYTES = 100 * 1024 * 1024
 # Managed Markdown includes a bounded metadata header in addition to the body.
 MAX_MANAGED_BYTES = MAX_ARTIFACT_BYTES + 1024 * 1024
+
+
+def _configured_limit(variable: str, default: int) -> int | None:
+    """Trusted process configuration: 0/none disables the admission policy."""
+    value = os.environ.get(variable)
+    if value is None:
+        return default
+    if value.strip().lower() in {"0", "none", "unlimited"}:
+        return None
+    if not value.isascii() or not value.isdecimal() or len(value) > 10 or int(value) <= 0:
+        raise CoreError(f"{variable} must be a positive MiB integer or 0 (no policy limit)")
+    return int(value) * 1024**2
+
+
+def artifact_limit() -> int | None:
+    return _configured_limit("DOCSRC_MAX_ARTIFACT_MIB", MAX_ARTIFACT_BYTES)
+
+
+def packet_limit() -> int | None:
+    return _configured_limit("DOCSRC_MAX_PACKET_MIB", MAX_PACKET_BYTES)
+
+
+def exceeds(size: int, limit: int | None) -> bool:
+    return limit is not None and size > limit
+
+
+def check_storage_budget(sizes: list[int], *, extra: int = 0) -> None:
+    if any(exceeds(size, artifact_limit()) for size in sizes):
+        raise CoreError("artifact exceeds configured storage limit (DOCSRC_MAX_ARTIFACT_MIB)")
+    if exceeds(sum(sizes) + extra, packet_limit()):
+        raise CoreError("packet exceeds configured storage limit (DOCSRC_MAX_PACKET_MIB)")
 
 
 def fsync_dir(path: Path) -> None:
@@ -51,16 +82,17 @@ def managed_path(root: Path, relative: str, *, create_parents: bool = False) -> 
     return parent / p.parts[-1]
 
 
-def read_regular(path: Path, limit: int = MAX_MANAGED_BYTES) -> bytes:
+def read_regular(path: Path, limit: int | None = MAX_MANAGED_BYTES) -> bytes:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             before = os.fstat(stream.fileno())
-            if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+            if not stat.S_ISREG(before.st_mode) or exceeds(before.st_size, limit):
                 raise IntegrityError("expected a bounded regular file")
-            data = stream.read(limit + 1)
+            # Read the exact observed length, not an enormous configured limit.
+            data = stream.read(before.st_size + 1)
             after = os.fstat(stream.fileno())
-            if (len(data) > limit or len(data) != before.st_size
+            if (exceeds(len(data), limit) or len(data) != before.st_size
                     or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
                     != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
                 raise IntegrityError("file changed while reading or exceeds limit")
@@ -70,7 +102,10 @@ def read_regular(path: Path, limit: int = MAX_MANAGED_BYTES) -> bytes:
 
 
 def verify(path: Path, digest: str, size: int) -> bytes:
-    data = read_regular(path)
+    if type(size) is not int or size < 0:
+        raise IntegrityError("invalid registered file size")
+    # Existing registered bytes must remain readable after lowering the policy.
+    data = read_regular(path, size)
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
         raise IntegrityError("managed file does not match its manifest")
     return data
