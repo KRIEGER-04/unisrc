@@ -32,6 +32,8 @@ test("URL normalization, valid host, bare-link selection and note protection",()
     assert.throws(()=>f.origin("http://example.com",true));
     assert.throws(()=>f.origin("http://192.168.1.10:8765",false));
     assert.equal(f.origin("http://192.168.1.10:8765",true),"http://192.168.1.10:8765");
+    assert.equal(f.protectedNote({getValue:()=>"Legacy note"}, {path:"reference/tweets/posts/Old.md"}),true);
+    assert.equal(f.protectedNote({getValue:()=>"Personal note"}, {path:"Personal Folder/Note.md"}),false);
     assert.match(f.requestId(),/^[0-9a-f-]{36}$/);
 });
 test("inline formatting preserves body and exact note link",()=>{
