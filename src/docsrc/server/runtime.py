@@ -7,12 +7,14 @@ import os
 from pathlib import Path
 import secrets
 import selectors
+import shutil
 import signal
 import sqlite3
 import time
 from uuid import uuid4
 
 from docsrc.core.commands import CoreError
+from docsrc.acquisition.model_download import model_download_consent
 from docsrc.core.collections import local_installation_actor
 from docsrc.connectors.scheduler import Scheduler
 from docsrc.core.filesystem import fsync_dir,write_new
@@ -34,14 +36,21 @@ class Application:
     authentication: str
 
 
-def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: str | None=None) -> None:
+def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: str | None=None,
+          auto_download_models: bool = True) -> None:
     bind=listener_address(lan)
     authentication=authentication or ("required" if lan is not None else "trusted")
     if authentication not in {"trusted","required"}:
         raise ValueError("invalid authentication mode")
     if not 0<=port<=65535:
         raise ValueError("invalid service port")
-    with open_installation(state) as (installation,db):
+    # Service-side provisioning is authorized by the service operator, only
+    # when an explicit transcription acquisition actually needs the model.
+    # Avoid downloading weights on an unsupported/unconfigured backend.
+    def approve_model() -> bool:
+        return auto_download_models and shutil.which("mlx_whisper") is not None
+
+    with model_download_consent(approve_model), open_installation(state) as (installation,db):
         lib=Library(installation,db)
         # Only explicitly enabled connectors are due. No new provider work
         # occurs merely because an installation exists.
