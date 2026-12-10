@@ -54,6 +54,8 @@ def parser() -> argparse.ArgumentParser:
     model_actions = model.add_subparsers(dest="model_action", required=True)
     prepare_model = model_actions.add_parser("prepare", help="download pinned Whisper weights to the private user cache")
     prepare_model.add_argument("--yes", action="store_true", help="authorize the approximately 1.61 GB model download without prompting")
+    from .core.corpus_audit import configure as configure_corpus_audit
+    configure_corpus_audit(commands.add_parser("corpus-audit", help="read-only full reference tree snapshots and integrity comparison"))
     migration = commands.add_parser("migrate-legacy",help="offline non-destructive migration of legacy ingest-source vault")
     migration.add_argument("--vault",type=Path,required=True)
     migration.add_argument("--db",type=Path,help="explicit legacy SQLite snapshot; default VAULT/reference/.ingest/index.sqlite")
@@ -62,6 +64,8 @@ def parser() -> argparse.ArgumentParser:
     mode.add_argument("--plan",action="store_true",help="read-only dry-run inventory and digest")
     mode.add_argument("--apply",action="store_true",help="import through normal durable Save with --confirm")
     migration.add_argument("--confirm",metavar="PLAN_DIGEST")
+    migration.add_argument("--audit-dir",type=Path,help="new external directory for automatic apply snapshots and diff (default: private temp directory)")
+    migration.add_argument("--baseline",type=Path,help="earlier complete reference snapshot; require an exact match before applying")
     migration.add_argument("--allow-partial",action="store_true",help="explicitly skip unresolved legacy records")
     migration.add_argument("--stage-failed",action="store_true",help="stage valid unmatched failed inputs without retrieving or extracting")
     migration.add_argument("--vision-model",help="explicit model chain for staged screenshot/clipping retries")
@@ -654,9 +658,18 @@ def execute(library: Library, args: argparse.Namespace) -> int:
     actor = local_collection_actor(db,args.collection)
     if args.command=="migrate-legacy":
         from .core.legacy_migration import migrate
-        report=migrate(library,actor,args.collection,vault=args.vault,db_path=args.db,roots=args.raw_root,
-                       apply=args.apply,confirm=args.confirm,allow_partial=args.allow_partial,
-                       stage_failed=args.stage_failed,vision_model=args.vision_model)
+        if not args.apply and (args.audit_dir is not None or args.baseline is not None):
+            raise ValueError("--audit-dir and --baseline require --apply; use corpus-audit snapshot for a standalone baseline")
+        options=dict(vault=args.vault,db_path=args.db,roots=args.raw_root,
+                     apply=args.apply,confirm=args.confirm,allow_partial=args.allow_partial,
+                     stage_failed=args.stage_failed,vision_model=args.vision_model)
+        if args.apply:
+            from .core.corpus_audit import migration_guard
+            with migration_guard(args.vault,directory=args.audit_dir,baseline=args.baseline) as audit:
+                report=migrate(library,actor,args.collection,**options)
+            report["reference_audit"]=audit
+        else:
+            report=migrate(library,actor,args.collection,**options)
         emit(report)
         return int(not report["can_apply"])
     if args.command=="tweet-embed":
@@ -811,6 +824,11 @@ def main(argv: list[str] | None = None) -> int:
         completion.autocomplete(command_parser)
     args = command_parser.parse_args(argv)
     try:
+        if args.command == "corpus-audit":
+            if args.destination is not None or args.collection is not None:
+                raise ValueError("corpus-audit is independent of installation, collection and destination")
+            from .core.corpus_audit import execute as execute_audit
+            return execute_audit(args)
         listed_urls = None
         if args.command in {"add", "stage"}:
             if args.from_file:
