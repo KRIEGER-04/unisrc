@@ -231,6 +231,8 @@ class Catalog:
     def rebuild(self, actor: Actor, collection: str = "reference") -> dict:
         actor.require(collection,save=True)
         self.library.recover()
+        from .author_views import invalidate, refresh_enabled
+        invalidate(self.library,collection)
         result={"indexed":0,"issues":[]}
         rows=self.db.execute("""SELECT s.id AS source_id,v.id AS version_id,v.kind,v.metadata,
                               t.author_key FROM sources s JOIN versions v ON v.id=s.current_version_id
@@ -249,6 +251,7 @@ class Catalog:
             with self.db:
                 write_projection(self.db,projection)
             result["indexed"]+=1
+        refresh_enabled(self.library,collection)
         return result
 
     def authors(self, actor: Actor, collection: str = "reference") -> dict:
