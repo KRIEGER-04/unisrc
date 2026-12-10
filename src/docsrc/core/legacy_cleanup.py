@@ -14,7 +14,6 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import io
 import json
-import mimetypes
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -213,7 +212,9 @@ def _replace_links(markdown, replacements):
             continue
         def sub(match):
             raw=match[2] if match[1] else match[5] or match[6]
-            if raw not in replacements:
+            if raw not in replacements or (match[4] and match[7]!=")"):
+                # Native digest links currently support plain destinations;
+                # don't rewrite a titled link into a dangling logical URI.
                 return match[0]
             used.add(raw)
             dest="docsrc-asset:"+replacements[raw]["sha256"]
