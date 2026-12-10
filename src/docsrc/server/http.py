@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import asdict,replace
 from http.cookies import SimpleCookie,CookieError
 from http.server import BaseHTTPRequestHandler,HTTPServer
+from socketserver import ThreadingMixIn
+from threading import BoundedSemaphore
 import json
 from pathlib import Path
 import re
@@ -14,6 +16,8 @@ from urllib.parse import parse_qs,urlsplit
 
 from pydantic import BaseModel,ConfigDict,Field,ValidationError
 from docsrc.core.catalog import Catalog,Selection
+from docsrc.core.installation import open_read_snapshot
+from docsrc.core.library import Library
 from docsrc.core.commands import Actor,CoreError,Conflict,IntegrityError,ReviewCommand
 from docsrc.core.collections import create_collection,select_collection
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn
@@ -23,7 +27,7 @@ from docsrc.core import delivery
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
 from docsrc.connectors.base import ScheduleDefinition
-from .auth import AuthenticationError,AuthorizationError,SESSION_SECONDS
+from .auth import AuthenticationError,AuthorizationError,Credentials,SESSION_SECONDS
 from .capture import MAX_REQUEST,MAX_IMAGE_REQUEST,capabilities,capture_status,submit
 from .address import allowed_peer,authority,listener_address
 
@@ -133,11 +137,38 @@ class SearchInput(Strict):
     offset: int=Field(default=0,ge=0,le=1000000)
 
 
-class HttpServer(HTTPServer):
-    request_queue_size=8
+# Exact metadata/verified-search allowlist. All other operations (including
+# content downloads, recovery, session creation, and mutations) execute on the
+# single writer thread. In particular, GET is not a blanket read permission.
+_METADATA_GET={"/api/v2/access","/api/v2/session","/api/v2/capabilities",
+               "/api/v2/collections","/api/v2/overview","/api/v2/operations",
+               "/api/v2/settings","/api/v2/connectors","/api/v2/consumers",
+               "/api/v2/library","/api/v2/library/withdrawn"}
 
-    def __init__(self,address,app):
+def snapshot_route(method,path):
+    parsed=urlsplit(path)
+    if parsed.scheme or parsed.netloc or parsed.fragment or "%" in parsed.path:
+        return False
+    route=parsed.path
+    if method=="GET" and route in {"/","/capture.css","/capture.js"}:
+        return True
+    scoped=re.fullmatch(r"/api/v2/collections/[a-z0-9][a-z0-9_-]{0,63}(/.*)",route)
+    if scoped:
+        route="/api/v2"+scoped[1]
+    if method=="GET":
+        return route in _METADATA_GET or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions",route))
+    return method=="POST" and route=="/api/v2/library/search"
+
+
+class HttpServer(ThreadingMixIn, HTTPServer):
+    request_queue_size=16
+    daemon_threads=False
+    block_on_close=True
+
+    def __init__(self,address,app,*,dispatch=None):
         self.app=app
+        self.dispatch=dispatch
+        self._slots=BoundedSemaphore(32)
         bind,port=address
         self.bind=listener_address(None if bind=="127.0.0.1" else bind)
         super().__init__((self.bind,port),Handler)
@@ -145,6 +176,25 @@ class HttpServer(HTTPServer):
         self.authorities={authority(self.bind,self.server_port)}
         if self.bind=="127.0.0.1":
             self.authorities.add(authority("localhost",self.server_port))
+
+    def process_request(self,request,client_address):
+        if self.dispatch is None:
+            return HTTPServer.process_request(self,request,client_address)
+        if not self._slots.acquire(blocking=False):
+            # Bound thread count even for stalled clients. No write is queued.
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request,client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self,request,client_address):
+        try:
+            super().process_request_thread(request,client_address)
+        finally:
+            self._slots.release()
 
     def verify_request(self,request,client_address):
         return allowed_peer(self.bind,client_address[0])
@@ -158,6 +208,10 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version="HTTP/1.0"
     server_version="Docsrc"
     sys_version=""
+
+    @property
+    def app(self):
+        return getattr(self,"_snapshot_app",self.server.app)
 
     def setup(self):
         self.request.settimeout(5)
@@ -227,7 +281,7 @@ class Handler(BaseHTTPRequestHandler):
         headers=self.headers.get_all("Authorization") or []
         if len(headers)!=1 or not headers[0].startswith("Bearer "):
             raise AuthenticationError("bearer credential required")
-        return self.server.app.credentials.authenticate(headers[0][7:])
+        return self.app.credentials.authenticate(headers[0][7:])
 
     def _same_origin(self) -> None:
         if self.headers.get_all("Origin")!=[self.request_origin]:
@@ -241,7 +295,7 @@ class Handler(BaseHTTPRequestHandler):
         origins even if a header somehow reaches us. Host and peer checks
         apply independently. This is not authentication of a network peer.
         """
-        app=self.server.app
+        app=self.app
         if app.authentication!="trusted":
             raise AuthenticationError("credential required")
         if self.headers.get_all("X-Docsrc-Client")!=["1"]:
@@ -252,7 +306,7 @@ class Handler(BaseHTTPRequestHandler):
         return app.credentials.trusted_capture()
 
     def _auth(self,*,owner: bool=False):
-        app=self.server.app
+        app=self.app
         cookie=self._cookie()
         if self.headers.get("Authorization") is not None:
             if cookie:
@@ -261,7 +315,7 @@ class Handler(BaseHTTPRequestHandler):
             if principal.role=="owner":
                 raise AuthorizationError("owner HTTP access requires a browser session")
         elif cookie:
-            principal,session=app.sessions.authenticate(cookie)
+            principal,session=app.sessions.authenticate(cookie,credentials=app.credentials)
             if self.command=="POST":
                 self._same_origin()
                 csrf=self.headers.get_all("X-CSRF-Token") or []
@@ -274,7 +328,7 @@ class Handler(BaseHTTPRequestHandler):
         return principal
 
     def _delivery_route(self, subscription: str, action: str, post: bool) -> None:
-        app=self.server.app
+        app=self.app
         lib=app.library
         # Separate consumer authority: capture/owner tokens cannot be used as
         # consumer grants. No browser cookies, cross-origin web requests or
@@ -336,7 +390,7 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(400,"invalid request target")
         path=parsed.path
         post=self.command=="POST"
-        app=self.server.app
+        app=self.app
         lib=app.library
         if not post and path in {"/","/capture.css","/capture.js"}:
             if parsed.query:
@@ -365,7 +419,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,{"csrf":session.csrf,"expires_in":SESSION_SECONDS,"collections":sorted(principal.actor.collections),"installation_id":lib.installation.id,"authentication":app.authentication},
                            {"Set-Cookie":f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"})
             else:
-                principal,session=app.sessions.authenticate(self._cookie())
+                principal,session=app.sessions.authenticate(self._cookie(),credentials=app.credentials)
                 self._json(200,{"csrf":session.csrf,"expires_in":max(0,int(session.expires-time.monotonic())),"collections":sorted(principal.actor.collections),"installation_id":lib.installation.id,"authentication":app.authentication})
             return
         if path=="/api/v2/session/logout" and post:
@@ -614,7 +668,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self) -> None:
         try:
-            self._route()
+            dispatch=self.server.dispatch
+            if dispatch is None:
+                self._route()
+            elif snapshot_route(self.command,self.path):
+                from docsrc.core.installation import require_migration_ready
+                writer=self.server.app
+                with open_read_snapshot(writer.library.installation.state) as (installation,db):
+                    if installation.id!=writer.library.installation.id:
+                        raise Conflict("installation changed")
+                    require_migration_ready(installation)
+                    self._snapshot_app=replace(writer,library=Library(installation,db),
+                                               credentials=Credentials(db))
+                    try:
+                        self._route()
+                    finally:
+                        del self._snapshot_app
+            else:
+                dispatch.call(self._route)
         except HttpError as exc:
             self._json(exc.status,{"detail":exc.detail})
         except AuthenticationError:
