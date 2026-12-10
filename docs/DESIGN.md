@@ -54,33 +54,33 @@ The executable and Python package are both named docsrc. Use one CLI for acquisi
 Illustrative commands:
 
 ~~~sh
-docsrc init
+doc init
 # Optionally choose a library directory:
-docsrc init --library /path/to/notes
-docsrc save URL
-docsrc save /path/to/document.pdf
-docsrc save /path/to/books --profile book
-docsrc save /path/to/screenshots --profile tweet-screenshot
-docsrc save URL --remote prod
-docsrc stage URL
-docsrc review
+doc init --library /path/to/notes
+doc add URL
+doc add /path/to/document.pdf
+doc add /path/to/books --profile book
+doc add /path/to/screenshots --profile tweet-screenshot
+doc --destination prod add URL
+doc stage URL
+doc review list
 docsrc promote ITEM_ID
-docsrc library list --connector paper-watch --query mitochondria
-docsrc delete DOCUMENT_ID --plan
-docsrc delete DOCUMENT_ID --confirm PLAN_DIGEST
-docsrc export ...
-docsrc connectors list
-docsrc connectors configure ...
-docsrc poll --once [CONNECTOR_ID]
+doc search mitochondria
+doc delete DOCUMENT_ID --plan
+doc delete DOCUMENT_ID --confirm PLAN_DIGEST
+doc get ...
+doc connectors list
+doc connectors configure ...
+doc poll --once [CONNECTOR_ID]
 docsrc deliver --once
-docsrc serve
-docsrc status
-docsrc doctor
-docsrc backup BACKUP
-docsrc restore BACKUP --installation NEW_ROOT
+doc serve
+doc status
+doc doctor
+doc backup BACKUP
+doc restore BACKUP --installation NEW_ROOT
 ~~~
 
-Exact CLI grammar is illustrative; the lifecycle and command parity are requirements. Save and Stage accept URLs, files and explicitly selected directories with automatic URL/format detection and an explicit semantic profile override. The [acquisition specification](ACQUISITION.md) defines supported book, document, screenshot, clipping, subtitle, audio/video and image workflows. MVP includes local file/directory batches, remote URL requests and individual HTTP image uploads; generalized remote CLI file and directory uploads are post-MVP.
+The executable is `doc`; the repository and Python package remain `docsrc`. `add` acquires documents, `get` emits existing Markdown/corpus text, and `search` returns indexed metadata matches. No legacy CLI aliases. Scoped administrative exports retain their explicit names (`transfer export`, `connectors export`). The lifecycle and command parity are requirements. The `doc add` and `doc stage` commands accept URLs, files and explicitly selected directories with automatic URL/format detection and an explicit semantic profile override. The [acquisition specification](ACQUISITION.md) defines supported book, document, screenshot, clipping, subtitle, audio/video and image workflows. MVP includes local file/directory batches, remote URL requests and individual HTTP image uploads; generalized remote CLI file and directory uploads are post-MVP.
 
 | Mode | How it executes | Continuous activity |
 |---|---|---|
@@ -229,7 +229,7 @@ Plan and report deletion of personal files visible in Obsidian if those files ar
 
 ## 8. Dashboard is a first-class server function
 
-Starting docsrc serve makes the authenticated web dashboard available alongside the API. Use simple HTML, CSS and JavaScript, without a mandatory frontend framework. Visible navigation, dedicated pages/full-size tabs, clear primary actions, compact tables and no false progress animation. Scope every view and mutation to the authenticated actor/collection. Direct CLI equivalents remain available; no UI-only state machine.
+Starting doc serve makes the authenticated web dashboard available alongside the API. Use simple HTML, CSS and JavaScript, without a mandatory frontend framework. Visible navigation, dedicated pages/full-size tabs, clear primary actions, compact tables and no false progress animation. Scope every view and mutation to the authenticated actor/collection. Direct CLI equivalents remain available; no UI-only state machine.
 
 | Page | MVP |
 |---|---|
@@ -245,7 +245,7 @@ Serve preview safely as text or sanitized Markdown; never execute embedded HTML/
 
 ## 9. Lightweight installation, supervision and backup
 
-Default target macOS laptop and Linux server, same package/runtime and installation format. Install a pinned Python application (uv/pip-compatible), SQLite from the standard library, and optional provider/extraction binaries only for enabled features. No external database server, container runtime, separate worker service or perpetual polling on an offline CLI installation. Test native installation first; container packaging is optional. Run docsrc serve under a standard user/system service manager if continuous operation is desired. Default loopback HTTP. The intended deployment is localhost or a trusted private LAN. Explicit LAN HTTP may bind one selected RFC1918 IPv4 interface, with authentication required by default, exact Host/origin checks and a warning that traffic is unencrypted. Operator-approved `--auth trusted` disables credential requirements on the selected private LAN; it grants every reachable private-network peer owner access and must display a warning. Loopback defaults to trusted, optionally `--auth required`. No public listeners. Tokenless capture uses the explicit non-simple `X-Docsrc-Client: 1` header and accepts only native clients or Firefox extension origins, not ordinary foreign websites. Do not enable CORS. Keep CSRF-protected owner sessions. Capability discovery returns installation and capture principal identity; new clients send `X-Docsrc-Installation` and `X-Docsrc-Principal` on actual scoped requests and the server rejects mismatch. Authentication failure must never fall back to tokenless mode. Never bind wildcard/public interfaces or forward the port to the internet. No domain, HTTPS certificate or reverse proxy is required; internet-facing deployment is out of scope. No public database listener. Keep secrets outside Git, token values out of logs/responses and owner-only storage; no automatic provider/model fallback. Preflight checks supported SQLite features, permissions/paths, free space, optional tools, schema, version and endpoint health.
+Default target macOS laptop and Linux server, same package/runtime and installation format. Install a pinned Python application (uv/pip-compatible), SQLite from the standard library, and optional provider/extraction binaries only for enabled features. No external database server, container runtime, separate worker service or perpetual polling on an offline CLI installation. Test native installation first; container packaging is optional. Run doc serve under a standard user/system service manager if continuous operation is desired. Default loopback HTTP. The intended deployment is localhost or a trusted private LAN. Explicit LAN HTTP may bind one selected RFC1918 IPv4 interface, with authentication required by default, exact Host/origin checks and a warning that traffic is unencrypted. Operator-approved `--auth trusted` disables credential requirements on the selected private LAN; it grants every reachable private-network peer owner access and must display a warning. Loopback defaults to trusted, optionally `--auth required`. No public listeners. Tokenless capture uses the explicit non-simple `X-Docsrc-Client: 1` header and accepts only native clients or Firefox extension origins, not ordinary foreign websites. Do not enable CORS. Keep CSRF-protected owner sessions. Capability discovery returns installation and capture principal identity; new clients send `X-Docsrc-Installation` and `X-Docsrc-Principal` on actual scoped requests and the server rejects mismatch. Authentication failure must never fall back to tokenless mode. Never bind wildcard/public interfaces or forward the port to the internet. No domain, HTTPS certificate or reverse proxy is required; internet-facing deployment is out of scope. No public database listener. Keep secrets outside Git, token values out of logs/responses and owner-only storage; no automatic provider/model fallback. Preflight checks supported SQLite features, permissions/paths, free space, optional tools, schema, version and endpoint health.
 
 Coordinated backup: quiesce writes, fence/settle active operations, use SQLite's consistent backup API or a clean closed DB snapshot, and capture the managed library, retained immutable bytes, necessary staging, receipts, configuration (nonsecret) and deletion/recovery state at one logical checkpoint. Verify manifest, sizes, hashes and registry/file references. Exclude secrets, transient sessions, logs/caches and external unowned files. Use private/encrypted backup storage. Restore only into a fresh target, preserve identity/version/ACK/cursor state, relocate paths, reprovision credentials, disable automatic external effects until reviewed, reconcile later withdrawals. Verify on a disposable relocated installation with no original host available. Never copy only an active WAL-mode main DB file and assume a consistent backup; no shared SQLite over network/sync storage.
 

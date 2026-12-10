@@ -50,7 +50,7 @@ class CollectionCliTest(unittest.TestCase):
         self.assertEqual(self.data("library", "list"), [])
         paper = self.root / "paper.md"
         paper.write_text("# Fixture\n", encoding="utf-8")
-        self.cli("save", str(paper))
+        self.cli("add", str(paper))
         self.assertEqual(len(self.data("library", "list")), 1)
         self.assertEqual(self.data("status")["sources"], 1)
 
@@ -64,8 +64,8 @@ class CollectionCliTest(unittest.TestCase):
         # The same input and request ID can exist in both collections without
         # sharing canonical source or artifact identity.
         for collection in ("biology", "finance"):
-            self.cli("save", str(paper), "--request-id", "same-request", collection=collection)
-        self.cli("save", str(report), collection="finance")
+            self.cli("add", str(paper), "--request-id", "same-request", collection=collection)
+        self.cli("add", str(report), collection="finance")
         bio = self.data("library", "list", collection="biology")
         fin = self.data("library", "list", collection="finance")
         self.assertEqual(len(bio), 1)
@@ -80,15 +80,15 @@ class CollectionCliTest(unittest.TestCase):
         misleading = self.root / "biology"
         misleading.mkdir()
         self.cli("library", "list", cwd=misleading, ok=False)
-        self.assertEqual(self.data("library", "search", "cashflow", collection="biology")["items"], [])
-        self.assertEqual(len(self.data("library", "search", "cashflow", collection="finance")["items"]), 1)
+        self.assertEqual(self.data("search", "cashflow", collection="biology")["items"], [])
+        self.assertEqual(len(self.data("search", "cashflow", collection="finance")["items"]), 1)
         self.cli("library", "show", bio[0]["source_id"], collection="finance", ok=False)
         self.cli("delete", bio[0]["source_id"], "--plan", collection="finance", ok=False)
         self.cli("stage", str(report), collection="finance")
         self.assertEqual(self.data("review", "list", collection="biology")["items"], [])
         self.assertEqual(len(self.data("review", "list", collection="finance")["items"]), 1)
-        self.assertNotIn("cashflow", self.cli("export", collection="biology").stdout)
-        self.assertIn("cashflow", self.cli("export", collection="finance").stdout)
+        self.assertNotIn("cashflow", self.cli("get", collection="biology").stdout)
+        self.assertIn("cashflow", self.cli("get", collection="finance").stdout)
         self.cli("library", "tag-vocabulary", "--add", "biology/test", collection="biology")
         self.assertEqual(self.data("library", "tag-vocabulary", collection="finance"), {"tags": []})
         self.assertTrue(self.data("delete", bio[0]["source_id"], "--plan", collection="biology")["can_delete"])

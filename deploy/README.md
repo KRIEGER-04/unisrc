@@ -6,29 +6,29 @@ This guide specifies the intended installation experience; implementation and ac
 
 Install the Python package with its locked dependencies. SQLite is included with Python. Optional extraction tools are installed only for selected capabilities. No separate database, container runtime or persistent process is needed.
 
-`docsrc init` creates a private state directory in the platform-appropriate application state location, a SQLite registry and a Markdown library at `~/Documents/Docsrc` by default. The user may select another root using `--library`, including their Obsidian vault. Explicit installation paths support multiple independent libraries. Use one default collection (`reference`); create additional domain collections as needed in the same SQLite registry. No connectors or consumers enabled initially.
+`doc init` creates a private state directory in the platform-appropriate application state location, a SQLite registry and a Markdown library at `~/Documents/Docsrc` by default. The user may select another root using `--library`, including their Obsidian vault. Explicit installation paths support multiple independent libraries. Use one default collection (`reference`); create additional domain collections as needed in the same SQLite registry. No connectors or consumers enabled initially.
 
 ## Use locally
 
 ```sh
-docsrc init
-docsrc save URL
-docsrc save /path/to/document.pdf
-docsrc save /path/to/books --profile book
-docsrc save /path/to/screenshots --profile tweet-screenshot
-docsrc stage URL
-docsrc review
-docsrc library list
-docsrc export ...
+doc init
+doc add URL
+doc add /path/to/document.pdf
+doc add /path/to/books --profile book
+doc add /path/to/screenshots --profile tweet-screenshot
+doc stage URL
+doc review list
+doc library list
+doc get ...
 ```
 
 The CLI opens the shared core directly when no service is running and exits after its operation. No idle scheduler or HTTP listener is necessary.
 
 ## Use as a service
 
-`docsrc serve` starts the HTTP API and dashboard, defaulting to loopback and port 8765. The dashboard configures connectors, intervals, per-item admission, review, saved history, consumer subscriptions and operational state. Continuous polling and delivery occur only for explicitly enabled instances/subscriptions.
+`doc serve` starts the HTTP API and dashboard, defaulting to loopback and port 8765. The dashboard configures connectors, intervals, per-item admission, review, saved history, consumer subscriptions and operational state. Continuous polling and delivery occur only for explicitly enabled instances/subscriptions.
 
-Local CLI commands route to the active service for the same installation. For trusted LAN access, explicitly select the server's private IPv4 interface, for example `docsrc serve --lan 192.168.1.50 --port 8765`, and connect to that HTTP address with a scoped credential. Loopback remains the default. LAN HTTP is unencrypted; use only a trusted network, with no public port forwarding. There is no mandatory domain or certificate setup. Named remote CLI profiles are not yet implemented. For screenshots, the HTTP capture API or dashboard accepts one JPEG/PNG or other supported image per request and processes it on the server. Local directory processing remains a CLI capability. Generalized remote CLI file/directory uploads are post-MVP. See the [acquisition specification](../docs/ACQUISITION.md). A standard operating-system service manager is optional for continuous operation. Use one writer authority and local filesystem storage; do not share the active SQLite database through a network mount or sync directory.
+Local CLI commands route to the active service for the same installation. For trusted LAN access, explicitly select the server's private IPv4 interface, for example `doc serve --lan 192.168.1.50 --port 8765`, and connect to that HTTP address with a scoped credential. Loopback remains the default. LAN HTTP is unencrypted; use only a trusted network, with no public port forwarding. There is no mandatory domain or certificate setup. Named remote CLI profiles support bounded URL/image capture. For screenshots, the HTTP capture API or dashboard accepts one JPEG/PNG or other supported image per request and processes it on the server. Local directory processing remains a CLI capability. Generalized remote CLI file/directory uploads are post-MVP. See the [acquisition specification](../docs/ACQUISITION.md). A standard operating-system service manager is optional for continuous operation. Use one writer authority and local filesystem storage; do not share the active SQLite database through a network mount or sync directory.
 
 ## Collection placement and transfer
 
@@ -41,14 +41,14 @@ Move a single collection to a fresh installation while keeping all other collect
 ```sh
 # Source host (choose the actual installation and collection)
 umask 077
-docsrc --collection biology transfer plan
-docsrc --collection biology transfer export /private/biology-bundle --confirm SNAPSHOT_DIGEST
+doc --collection biology transfer plan
+doc --collection biology transfer export /private/biology-bundle --confirm SNAPSHOT_DIGEST
 # Copy the private bundle to the destination host using a trusted channel.
-docsrc transfer import /private/biology-bundle /private/biology-instance > handoff.json
+doc transfer import /private/biology-bundle /private/biology-instance > handoff.json
 # Return handoff.json to the source and commit there:
-docsrc --collection biology transfer commit handoff.json > approval.json
+doc --collection biology transfer commit handoff.json > approval.json
 # Return approval.json securely to the destination:
-docsrc --installation /private/biology-instance/state transfer activate approval.json
+doc --installation /private/biology-instance/state transfer activate approval.json
 ```
 
 Replace SNAPSHOT_DIGEST with the digest from the successful plan. Import creates `state/` and `library/` beneath a new target directory and rebuilds the search index. It stays read-only until activation; the source remains read-only after commit. The new installation has a single collection, so routine commands do not require a collection flag. Choose an explicit installation path if it is not the default. Reissue owner/capture credentials and explicitly resume connectors as desired. Historical capture principals can be reissued on the activated target with `auth create --role capture --label LABEL --rebind-principal capture-OLD_CREDENTIAL_ID` if they have a retained receipt in that collection. New tokens only; old credentials do not travel. Reconcile uncertain client requests before moving and explicitly change their destination; automated client migration is not yet implemented.
@@ -57,17 +57,17 @@ A failed export leaves the source frozen. Use `status` to find the transfer ID; 
 
 ## Maintenance
 
-`docsrc status` and `docsrc doctor` check library/registry health, permissions, SQLite capabilities, free storage and optional extraction dependencies. Quiesce the installation for a verified coordinated backup using `docsrc backup BACKUP`; restore into a fresh target with `docsrc restore BACKUP --installation NEW_ROOT`. Reprovision secrets separately and keep external collection and delivery paused until reviewed. See the [design](../docs/DESIGN.md) for recovery and deletion guarantees.
+`doc status` and `doc doctor` check library/registry health, permissions, SQLite capabilities, free storage and optional extraction dependencies. Quiesce the installation for a verified coordinated backup using `doc backup BACKUP`; restore into a fresh target with `doc restore BACKUP --installation NEW_ROOT`. Reprovision secrets separately and keep external collection and delivery paused until reviewed. See the [design](../docs/DESIGN.md) for recovery and deletion guarantees.
 
 These CLI examples describe the target behavior, not commands guaranteed to work before the corresponding implementation gates pass.
 
 ### Trusted access and remote capture destinations (U5c)
 
-- `docsrc serve` starts localhost without credentials. `docsrc serve --auth required` enables tokens even on localhost.
-- `docsrc serve --lan 192.168.1.50` requires credentials by default; add `--auth trusted` to explicitly permit credential-free access on the trusted private LAN. Anyone able to reach that listener then has full owner access through its dashboard. HTTP is unencrypted; never expose the port publicly.
+- `doc serve` starts localhost without credentials. `doc serve --auth required` enables tokens even on localhost.
+- `doc serve --lan 192.168.1.50` requires credentials by default; add `--auth trusted` to explicitly permit credential-free access on the trusted private LAN. Anyone able to reach that listener then has full owner access through its dashboard. HTTP is unencrypted; never expose the port publicly.
 - In Firefox Settings create a named profile, set the exact local/LAN server, grant the host and opt in to HTTP. Leave collection blank if only one is authorized. Leave token blank for trusted access; otherwise enter a collection capture token. Switch profiles in the popup. Reconcile pending requests before changing their destination.
-- Remote CLI capture profiles live privately on the client; no local registry is required. Configure with `docsrc destinations connect local http://127.0.0.1:8765` (singleton auto-selected) or `docsrc --collection biology destinations connect biology http://192.168.1.50:8765 --allow-lan`. For token mode, supply `--token-env DOCSRC_BIOLOGY_TOKEN` and set that environment variable privately. The token itself is not saved. Use `docsrc --destination biology save --bookmark https://example.org/paper`, `stage URL`, or `save --profile image FILE.png` (one JPEG/PNG). Use `capture-status UUID`, `retry-remote`, or `discard-remote --confirm UUID` with the same `--destination`. `destinations list` shows pending request IDs, not payloads. To change the host after migration, reconcile pending work and explicitly use `destinations connect NAME ORIGIN --replace` with the required collection/auth options. No local fallback, arbitrary remote files or owner commands via capture profiles.
+- Remote CLI capture profiles live privately on the client; no local registry is required. Configure with `doc destinations connect local http://127.0.0.1:8765` (singleton auto-selected) or `doc --collection biology destinations connect biology http://192.168.1.50:8765 --allow-lan`. For token mode, supply `--token-env DOCSRC_BIOLOGY_TOKEN` and set that environment variable privately. The token itself is not saved. Use `doc --destination biology add --bookmark https://example.org/paper`, `stage URL`, or `add --profile image FILE.png` (one JPEG/PNG). Use `capture-status UUID`, `retry-remote`, or `discard-remote --confirm UUID` with the same `--destination`. `destinations list` shows pending request IDs, not payloads. To change the host after migration, reconcile pending work and explicitly use `destinations connect NAME ORIGIN --replace` with the required collection/auth options. No local fallback, arbitrary remote files or owner commands via capture profiles.
 
 ### Consumer subscriptions (U5d)
 
-Create an independent consumer for the authorized collection: `docsrc --collection biology consumers create etiograph --backfill current` (or `from_now`). It starts paused. Use `consumers list` and `consumers resume SUBSCRIPTION_ID --revision 1`, or the Consumers dashboard page. On required-auth listeners issue an independent token with `consumers token SUBSCRIPTION_ID`; trusted localhost/LAN needs none. Use the [delivery API contract](../docs/DELIVERY.md) for consumer pulls, artifact verification, ACKs and withdrawal/delete notices. Each accepted version commits its delivery event with Save, and consumer availability never blocks saving. Pause subscriptions before collection transfer; event identities and ACKs travel, credentials do not. Consumer-owned copies are not remotely erased. Etiograph receiver qualification is the next integration gate.
+Create an independent consumer for the authorized collection: `doc --collection biology consumers create etiograph --backfill current` (or `from_now`). It starts paused. Use `consumers list` and `consumers resume SUBSCRIPTION_ID --revision 1`, or the Consumers dashboard page. On required-auth listeners issue an independent token with `consumers token SUBSCRIPTION_ID`; trusted localhost/LAN needs none. Use the [delivery API contract](../docs/DELIVERY.md) for consumer pulls, artifact verification, ACKs and withdrawal/delete notices. Each accepted version commits its delivery event with Save, and consumer availability never blocks saving. Pause subscriptions before collection transfer; event identities and ACKs travel, credentials do not. Consumer-owned copies are not remotely erased. Etiograph's direct research receiver passed its integration gate.

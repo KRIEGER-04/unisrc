@@ -215,9 +215,9 @@ class CatalogExportTest(unittest.TestCase):
         source.write_bytes(b"Vocabulary fixture")
         result=self.cli("library","tag-vocabulary","--add","history/ww1")
         self.assertEqual(result.returncode,0,result.stderr)
-        result=self.cli("save",str(folder),"--tags-from-path","--tag","#Research")
+        result=self.cli("add",str(folder),"--tags-from-path","--tag","#Research")
         self.assertEqual(result.returncode,0,result.stderr)
-        found=self.cli("library","search","Vocabulary","--tag","history")
+        found=self.cli("search","Vocabulary","--tag","history")
         self.assertEqual(found.returncode,0,found.stderr)
         item=json.loads(found.stdout)["items"][0]
         self.assertEqual(item["metadata"]["tags"],["research","history/ww1"])
@@ -226,7 +226,7 @@ class CatalogExportTest(unittest.TestCase):
             self.assertEqual(row["relative_path"],"History/WW1/Unapproved Folder/paper.txt")
             note=Library(i,db).read_markdown(LOCAL_OWNER,item["source_id"])
             self.assertNotIn(b"Unapproved Folder",note)
-        exported=self.cli("export","--tag","history","--timeline")
+        exported=self.cli("get","--tag","history","--timeline")
         self.assertEqual(exported.returncode,0,exported.stderr)
         self.assertIn(b"Vocabulary fixture",exported.stdout)
 

@@ -42,7 +42,7 @@ def selection(args: argparse.Namespace) -> Selection:
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="docsrc")
+    p = argparse.ArgumentParser(prog="doc")
     p.add_argument("--installation", type=Path, default=default_state(), help="private state directory")
     p.add_argument("--destination", help="named remote capture destination; never falls back to the local registry")
     p.add_argument("--collection", help="domain collection; otherwise infer from the library working directory or sole collection")
@@ -127,7 +127,7 @@ def parser() -> argparse.ArgumentParser:
     poll=commands.add_parser("poll",help="run the same recurring connector poll path once")
     poll.add_argument("--once",action="store_true",required=True)
     poll.add_argument("connector_id",nargs="?")
-    save = commands.add_parser("save", aliases=["stage"], help="save or privately stage URLs, local files or selected directories")
+    save = commands.add_parser("add", aliases=["stage"], help="acquire and add documents, or privately stage inputs")
     save.add_argument("inputs", nargs="+")
     profile = save.add_mutually_exclusive_group()
     profile.add_argument("--bookmark", action="store_true")
@@ -203,7 +203,7 @@ def parser() -> argparse.ArgumentParser:
     actions = library.add_subparsers(dest="action", required=True)
     actions.add_parser("list")
     actions.add_parser("withdrawn",help="list withdrawn IDs without normal content access")
-    search = actions.add_parser("search",help="search the rebuildable keyword/metadata index")
+    search = commands.add_parser("search",help="search the rebuildable keyword/metadata index")
     filters(search)
     search.add_argument("query",nargs="?")
     search.add_argument("--limit",type=int,default=50)
@@ -229,7 +229,7 @@ def parser() -> argparse.ArgumentParser:
     dates = edit.add_mutually_exclusive_group()
     dates.add_argument("--published-at")
     dates.add_argument("--clear-date",action="store_true")
-    export = commands.add_parser("export",help="export scoped canonical Markdown or ranked excerpts")
+    export = commands.add_parser("get",help="retrieve scoped canonical Markdown or ranked excerpts")
     filters(export)
     export.add_argument("--timeline",action="store_true")
     export.add_argument("--query")
@@ -582,11 +582,11 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         emit((recover_operations if args.recover else operations)(library,actor,args.collection))
         return 0
     library.recover()
-    if args.command in {"save","stage"}:
+    if args.command in {"add","stage"}:
         return save_inputs(library, args, actor)
     elif args.command == "review":
         return review_command(library,args,actor)
-    elif args.command == "export":
+    elif args.command == "get":
         result,update=prepare_export(library,actor,ExportOptions(
             selection(args),args.timeline,args.query,args.tokens,args.raw,args.no_citations,args.new_since,args.checkpoint),args.collection)
         sys.stdout.write(result.markdown)
@@ -594,12 +594,12 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         if update is not None:
             commit_checkpoint(library,actor,update,args.collection)
         print(json.dumps({k:v for k,v in asdict(result).items() if k!="markdown"}),file=sys.stderr)
+    elif args.command == "search":
+        emit(Catalog(library).search(actor,selection(args),args.collection,query=args.query,limit=args.limit,offset=args.offset))
     elif args.action == "list":
         emit(library.list(actor,args.collection))
     elif args.action == "withdrawn":
         emit(withdrawn(library,actor,args.collection))
-    elif args.action == "search":
-        emit(Catalog(library).search(actor,selection(args),args.collection,query=args.query,limit=args.limit,offset=args.offset))
     elif args.action == "authors":
         emit(Catalog(library).authors(actor,args.collection))
     elif args.action == "tags":
@@ -680,7 +680,7 @@ def main(argv: list[str] | None = None) -> int:
             from .server.local import route_cli
             return route_cli(args.installation,argv)
     except (CoreError, ValueError, OSError, sqlite3.Error) as exc:
-        print(f"docsrc: {exc}", file=sys.stderr)
+        print(f"doc: {exc}", file=sys.stderr)
         return 1
 
 

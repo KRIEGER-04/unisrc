@@ -133,7 +133,7 @@ class TimelineTest(unittest.TestCase):
             return json.dumps({"code":200,"status":focal_node,"thread":[earlier,focal_node]}).encode()
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
-            args=["save","https://x.com/fixture","--since",BEGIN.isoformat(),"--until",NOW.isoformat(),
+            args=["add","https://x.com/fixture","--since",BEGIN.isoformat(),"--until",NOW.isoformat(),
                   "--media","none","--max-pages","1"]
             with patch("docsrc.acquisition.tweet_timeline.live_http",side_effect=timeline),patch("docsrc.acquisition.tweet.live_http",side_effect=thread) as get:
                 stdout=io.StringIO()
@@ -229,12 +229,12 @@ class TimelineTest(unittest.TestCase):
             lib=Library(i,db)
             with patch("docsrc.acquisition.tweet_timeline.live_http",return_value=page(node(42))) as discovery:
                 for args in (
-                    ["save","https://x.com/fixture/status/42","--max-pages","2"],
-                    ["save","https://example.org/article","--media","none"],
-                    ["save","https://x.com/fixture","https://x.com/fixture/status/42"],
-                    ["save","https://x.com/fixture","--profile","tweet-author","--sections"],
-                    ["save","https://x.com/fixture","--page-size","0"],
-                    ["save","https://x.com/fixture","--bookmark","--since","2026-01-01"],
+                    ["add","https://x.com/fixture/status/42","--max-pages","2"],
+                    ["add","https://example.org/article","--media","none"],
+                    ["add","https://x.com/fixture","https://x.com/fixture/status/42"],
+                    ["add","https://x.com/fixture","--profile","tweet-author","--sections"],
+                    ["add","https://x.com/fixture","--page-size","0"],
+                    ["add","https://x.com/fixture","--bookmark","--since","2026-01-01"],
                 ):
                     with self.subTest(args=args),self.assertRaises(ValueError):
                         execute(lib,parser().parse_args(args))
@@ -242,7 +242,7 @@ class TimelineTest(unittest.TestCase):
                 stdout=io.StringIO()
                 with redirect_stdout(stdout):
                     self.assertEqual(execute(lib,parser().parse_args(
-                        ["save","https://x.com/fixture","--bookmark"])),0)
+                        ["add","https://x.com/fixture","--bookmark"])),0)
                 self.assertEqual(json.loads(stdout.getvalue())["status"],"saved")
                 discovery.assert_not_called()
                 stdout=io.StringIO()
@@ -258,11 +258,11 @@ class TimelineTest(unittest.TestCase):
     def test_remote_author_options_are_not_silently_ignored(self):
         from docsrc.remote_client import _submit_body
         for argv in (
-            ["save","https://x.com/fixture"],
-            ["save","https://x.com/fixture/status/42","--max-pages","2"],
+            ["add","https://x.com/fixture"],
+            ["add","https://x.com/fixture/status/42","--max-pages","2"],
         ):
             with self.assertRaises(CoreError):
                 _submit_body(parser().parse_args(argv),{"collection":"reference"})
         _,_,body=_submit_body(parser().parse_args(
-            ["save","https://x.com/fixture","--bookmark"]),{"collection":"reference"})
+            ["add","https://x.com/fixture","--bookmark"]),{"collection":"reference"})
         self.assertEqual(json.loads(body)["items"][0]["capture_intent"],"bookmark")

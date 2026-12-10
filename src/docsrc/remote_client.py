@@ -226,7 +226,7 @@ def _submit_body(args: argparse.Namespace, profile: dict) -> tuple[str, str, byt
     handling = "stage" if args.command == "stage" else "retain"
     value = args.inputs[0]
     if args.profile=="auto" and not args.bookmark and is_author_url(value):
-        raise CoreError("remote author timeline acquisition is not supported; run docsrc save on the server")
+        raise CoreError("remote author timeline acquisition is not supported; run doc add on the server")
     if args.profile == "image":
         if args.tag:
             raise CoreError("image capture does not support tags in the current contract")
@@ -312,7 +312,7 @@ def execute_remote(args: argparse.Namespace) -> dict:
                 data["pending"] = None
                 persist()
                 return receipt
-        elif args.command in ("save", "stage"):
+        elif args.command in ("add", "stage"):
             if pending:
                 raise Conflict("resolve pending remote capture with retry-remote or discard-remote first")
             key, path, body = _submit_body(args, profile)
@@ -320,7 +320,7 @@ def execute_remote(args: argparse.Namespace) -> dict:
                                "path": path, "body": body.decode("utf-8")}
             persist()
         else:
-            raise CoreError("remote destination supports save/stage, capture-status and explicit retry/discard only")
+            raise CoreError("remote destination supports add/stage, capture-status and explicit retry/discard only")
         if path not in ("/captures", "/images"):
             raise CoreError("invalid pending route")
         result = _receipt(profile, key, _request(profile, path, body))

@@ -297,7 +297,7 @@ class RetentionTest(unittest.TestCase):
     def test_cli_confirm_delete_suppress_and_resave_local_input(self):
         original=self.root/"input.txt"
         original.write_bytes(b"CLI source bytes")
-        first=self.cli("save",str(original),"--request-id","cli-old")
+        first=self.cli("add",str(original),"--request-id","cli-old")
         self.assertEqual(first.returncode,0,first.stderr)
         receipt=json.loads(first.stdout)
         plan=self.cli("delete",receipt["source_id"],"--plan")
@@ -306,14 +306,14 @@ class RetentionTest(unittest.TestCase):
         deleted=self.cli("delete",receipt["source_id"],"--confirm",digest)
         self.assertEqual(deleted.returncode,0,deleted.stderr)
         self.assertEqual(json.loads(deleted.stdout)["status"],"completed")
-        self.assertNotEqual(self.cli("save",str(original),"--request-id","auto").returncode,0)
-        fresh=self.cli("save",str(original),"--resave-deleted",receipt["source_id"],"--request-id","cli-new")
+        self.assertNotEqual(self.cli("add",str(original),"--request-id","auto").returncode,0)
+        fresh=self.cli("add",str(original),"--resave-deleted",receipt["source_id"],"--request-id","cli-new")
         self.assertEqual(fresh.returncode,0,fresh.stderr)
         new=json.loads(fresh.stdout)
         self.assertNotEqual(new["source_id"],receipt["source_id"])
         self.assertEqual(original.read_bytes(),b"CLI source bytes")
-        self.assertEqual(self.cli("save",str(original),"--resave-deleted",receipt["source_id"],"--request-id","cli-new").returncode,0)
-        self.assertNotEqual(self.cli("save",str(original),"--request-id","cli-old").returncode,0)
+        self.assertEqual(self.cli("add",str(original),"--resave-deleted",receipt["source_id"],"--request-id","cli-new").returncode,0)
+        self.assertNotEqual(self.cli("add",str(original),"--request-id","cli-old").returncode,0)
 
 
 if __name__=="__main__":

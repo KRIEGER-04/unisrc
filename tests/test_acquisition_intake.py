@@ -197,20 +197,20 @@ class AcquisitionIntakeTest(unittest.TestCase):
         def cli(*args):
             return subprocess.run([sys.executable, "-m", "docsrc", "--installation", str(self.state), *args],
                                   capture_output=True, check=False)
-        result = cli("save", str(folder), "--request-id", "batch-1", "--tag", "research")
+        result = cli("add", str(folder), "--request-id", "batch-1", "--tag", "research")
         self.assertEqual(result.returncode, 1, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["counts"]["saved"], 2)
         self.assertEqual(report["counts"]["unsupported"], 1)
         self.assertEqual([Path(x["input"]).name for x in report["items"]], ["a.txt", "c.unknown", "b.md"])
-        replay = json.loads(cli("save", str(folder), "--request-id", "batch-1", "--tag", "research").stdout)
+        replay = json.loads(cli("add", str(folder), "--request-id", "batch-1", "--tag", "research").stdout)
         self.assertEqual([x.get("version_id") for x in replay["items"]], [x.get("version_id") for x in report["items"]])
-        again = json.loads(cli("save", str(folder), "--tag", "research").stdout)
+        again = json.loads(cli("add", str(folder), "--tag", "research").stdout)
         self.assertEqual(again["counts"]["duplicate"], 2)
         records = json.loads(cli("library", "list").stdout)
         self.assertEqual(len(records), 2)
         self.assertTrue(all(r["metadata"]["tags"] == ["research"] for r in records))
-        self.assertNotEqual(cli("save", str(self.notes)).returncode, 0)
+        self.assertNotEqual(cli("add", str(self.notes)).returncode, 0)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -e .
-      - run: docsrc --help
+      - run: doc --help
       - run: sudo apt-get update && sudo apt-get install -y poppler-utils pandoc mupdf-tools tesseract-ocr ffmpeg
       - run: python -m unittest discover -s tests -v
   firefox:

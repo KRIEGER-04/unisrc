@@ -237,7 +237,7 @@ class ProviderTest(unittest.TestCase):
     def test_cli_supplied_record(self):
         path=self.root/"record.xml"
         path.write_bytes(XML)
-        result=subprocess.run([sys.executable,"-m","docsrc","--installation",str(self.state),"save","pmid:7","--record-file",str(path),"--request-id","cli"],capture_output=True)
+        result=subprocess.run([sys.executable,"-m","docsrc","--installation",str(self.state),"add","pmid:7","--record-file",str(path),"--request-id","cli"],capture_output=True)
         self.assertEqual(result.returncode,0,result.stderr)
         with open_installation(self.state) as (i,db):
             self.assertEqual(Library(i,db).list(LOCAL_OWNER)[0]["external_id"],"7")
