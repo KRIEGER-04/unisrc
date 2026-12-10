@@ -284,6 +284,7 @@ def parser() -> argparse.ArgumentParser:
     export.add_argument("--no-citations",action="store_true")
     export.add_argument("--new-since")
     export.add_argument("--checkpoint")
+    export.add_argument("--output",type=Path,help="new external Markdown file with rebased managed asset links")
     show = actions.add_parser("show", help="write verified Markdown to stdout")
     show.add_argument("source_id")
     show.add_argument("--version", help="exact historical or current version ID")
@@ -687,10 +688,23 @@ def execute(library: Library, args: argparse.Namespace) -> int:
     elif args.command == "review":
         return review_command(library,args,actor)
     elif args.command == "get":
+        output=None
+        if args.output is not None:
+            output=args.output.expanduser().absolute()
+            if output.resolve()!=output or not output.parent.is_dir():
+                raise CoreError("export needs a new nonsymlink file in an existing directory")
+            if any(output==p or p in output.parents for p in (library.installation.state,library.installation.library)):
+                raise CoreError("export output must be outside managed state and library")
+            if os.path.lexists(output):
+                raise CoreError("export output already exists")
         result,update=prepare_export(library,actor,ExportOptions(
-            selection(args),args.timeline,args.query,args.tokens,args.raw,args.no_citations,args.new_since,args.checkpoint),args.collection)
-        sys.stdout.write(result.markdown)
-        sys.stdout.flush()
+            selection(args),args.timeline,args.query,args.tokens,args.raw,args.no_citations,args.new_since,args.checkpoint,output),args.collection)
+        if output is None:
+            sys.stdout.write(result.markdown)
+            sys.stdout.flush()
+        else:
+            from .core.filesystem import write_new
+            write_new(output,result.markdown.encode("utf-8"))
         if update is not None:
             commit_checkpoint(library,actor,update,args.collection)
         print(json.dumps({k:v for k,v in asdict(result).items() if k!="markdown"}),file=sys.stderr)
