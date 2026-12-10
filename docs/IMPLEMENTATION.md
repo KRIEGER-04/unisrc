@@ -96,3 +96,7 @@ The release milestones above now have an implementation: `clients/obsidian/docsr
 ### User-wide GitHub distribution and version identification
 
 Prefer `uv tool install` from an explicit GitHub branch, tag or commit; no checkout needed. `doc --version` / `-V` uses installed distribution metadata and PEP 610 Git provenance, not a working-directory Git query. `uv tool upgrade docsrc` retains the selected source; use explicit reinstall to change it. A dedicated CI matrix installs from GitHub on macOS and Linux without checkout, tests exact commit identity and source switching from the old CLI, and verifies persisted state across upgrades. Stop the running service before changing its executable. The workflow is independent of legacy vault migration.
+
+### Git-friendly registry checkpoints
+
+`doc backup` is an offline installation-wide SQLite checkpoint, including committed WAL contents, without relocating the live registry into a synchronized vault. It binds a credential-stripped, standalone database to an exact inventory of all collection trees and managed assets and verifies the published pair. `doc backup verify` is independent of the live installation. `backup restore` requires a matching corpus, exact digest and fresh external state directory, restores generated-view ownership, pauses external work, and requires private staged payloads from a separate backup. See [checkpoint workflow](LEGACY-MIGRATION.md#periodic-registry-checkpoints-git). This is not automatic Git backup, full host backup, or live replication.
