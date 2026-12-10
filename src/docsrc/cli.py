@@ -97,6 +97,7 @@ def parser() -> argparse.ArgumentParser:
     serve = commands.add_parser("serve",help="run the authenticated local service")
     serve.add_argument("--port",type=int,default=8765)
     serve.add_argument("--lan",metavar="PRIVATE_IPV4",help="explicitly enable unencrypted HTTP on one trusted private LAN IPv4 interface (no wildcard binding)")
+    serve.add_argument("--no-auto-download-models",action="store_true",help="disable on-demand backend provisioning of default Whisper weights")
     serve.add_argument("--auth",choices=("trusted","required"),
                        help="default: trusted (no credentials) on localhost, required on LAN; trusted LAN grants owner access to reachable peers")
     auth = commands.add_parser("auth",help="manage local service credentials")
@@ -756,7 +757,8 @@ def main(argv: list[str] | None = None) -> int:
             raise CoreError("this command does not accept --collection")
         if args.command == "serve":
             from .server.runtime import serve
-            serve(args.installation,args.port,lan=args.lan,authentication=args.auth)
+            serve(args.installation,args.port,lan=args.lan,authentication=args.auth,
+                  auto_download_models=not args.no_auto_download_models)
             return 0
         if args.command == "inspect":
             with model_download_consent(lambda: _approve_model_download(args.download_model)):
@@ -787,8 +789,6 @@ def main(argv: list[str] | None = None) -> int:
                 with model_download_consent(lambda: _approve_model_download(getattr(args, "download_model", False))):
                     return execute(Library(installation,db),args)
         except WriterActive:
-            if getattr(args, "download_model", False):
-                raise CoreError("service active; run doc model prepare --yes on this host, then retry without --download-model")
             if args.command=="transfer":
                 raise CoreError("stop this installation's service before collection transfer")
             from .server.local import route_cli
