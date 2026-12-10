@@ -6,7 +6,7 @@ requires-python = ">=3.12"
 dependencies = ["pydantic==2.14.4"]
 
 [project.scripts]
-docsrc = "docsrc.cli:main"
+doc = "docsrc.cli:main"
 
 [build-system]
 requires = ["hatchling"]

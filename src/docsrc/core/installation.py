@@ -73,7 +73,7 @@ def connect(state: Path, *, create: bool = False) -> sqlite3.Connection:
         if not stat.S_ISREG(path.lstat().st_mode):
             raise IntegrityError("registry is not a regular file")
     except FileNotFoundError as exc:
-        raise CoreError("installation is not initialized; run docsrc init") from exc
+        raise CoreError("installation is not initialized; run doc init") from exc
     db = sqlite3.connect(path, timeout=5)
     db.row_factory = sqlite3.Row
     try:
@@ -199,13 +199,13 @@ def initialize(state: Path, library: Path | None = None, *, collection: str | No
 def open_installation(state: Path) -> Iterator[tuple[Installation, sqlite3.Connection]]:
     state = normalized_root(state)
     if not state.is_dir():
-        raise CoreError("installation is not initialized; run docsrc init")
+        raise CoreError("installation is not initialized; run doc init")
     with writer_lock(state):
         db = connect(state)
         try:
             row = db.execute("SELECT id, library, bound FROM installation WHERE singleton=1").fetchone()
             if row is None or not row["bound"]:
-                raise CoreError("installation is not initialized; run docsrc init")
+                raise CoreError("installation is not initialized; run doc init")
             installation = Installation(row["id"], state, Path(row["library"]))
             installation.verify_binding()
             yield installation, db

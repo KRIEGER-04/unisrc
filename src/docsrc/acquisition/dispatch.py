@@ -107,7 +107,7 @@ def validate_request(request: AcquisitionRequest) -> str:
         raise ValueError("duplicate acquisition evidence role/name")
     profile = resolve_profile(request)
     if profile=="tweet-author":
-        raise UnsupportedProfile("author timelines are discovery batches; use docsrc save with an author profile URL on the server")
+        raise UnsupportedProfile("author timelines are discovery batches; use doc add with an author profile URL on the server")
     if profile not in IMPLEMENTED:
         raise UnsupportedProfile(f"{profile} acquisition is not implemented yet")
     records=[a for a in request.evidence if a.role=="tweet_record"]

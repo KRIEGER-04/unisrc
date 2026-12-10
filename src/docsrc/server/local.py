@@ -22,7 +22,7 @@ DESCRIPTOR = "service.json"
 SOCKET = "service.sock"
 MAX_COMMAND = 128*1024
 MAX_REPLY = 192*1024**2
-LOCAL_COMMANDS = {"consumers","collections","save","stage","library","review","export","status","withdraw","delete","auth","operations","connectors","poll"}
+LOCAL_COMMANDS = {"consumers","collections","add","stage","library","review","get","search","status","withdraw","delete","auth","operations","connectors","poll"}
 
 
 def _read_exact(sock: socket.socket, n: int) -> bytes:
@@ -122,10 +122,10 @@ class LocalHandler(socketserver.BaseRequestHandler):
             except SystemExit:
                 status=2
             except (CoreError,ValueError,OSError) as exc:
-                print(f"docsrc: {exc}",file=sys.stderr)
+                print(f"doc: {exc}",file=sys.stderr)
                 status=1
             except Exception:
-                print("docsrc: service command failed; inspect operation state before retry",file=sys.stderr)
+                print("doc: service command failed; inspect operation state before retry",file=sys.stderr)
                 status=1
         stdout.flush()
         stderr.flush()
