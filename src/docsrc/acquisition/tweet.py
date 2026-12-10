@@ -23,7 +23,8 @@ MEDIA_TYPES = {
 
 
 def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool = True, media_mode: str = "all",
-          image_max_bytes: int = MAX_ARTIFACT_BYTES, video_max_bytes: int = MAX_ARTIFACT_BYTES) -> DocumentPacket:
+          image_max_bytes: int = MAX_ARTIFACT_BYTES, video_max_bytes: int = MAX_ARTIFACT_BYTES,
+          preview: bool = False) -> DocumentPacket:
     status_id = live_status_id(locator)
     started = time.monotonic()
     remaining = MAX_PACKET_BYTES - 8 * 1024 * 1024
@@ -69,12 +70,17 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
                 raise ValueError("invalid media link")
         except ValueError:
             return "[Media unavailable: invalid URL]"
+        if preview and url.startswith("https://pbs.twimg.com/"):
+            return f"![Embedded media](<{url}>)"
         return f"[Media not archived](<{url}>)"
 
     now = datetime.now(timezone.utc)
     kinds={"none":(),"images":("image",),"videos":("video",),"all":("image","video")}[media_mode]
-    settings = dict(LIVE_TWEET_SETTINGS, downloadMediaKinds=kinds,
+    settings = dict(LIVE_TWEET_SETTINGS, downloadMediaKinds=() if preview else kinds,
                     imageMaxBytes=image_max_bytes,videoMaxBytes=video_max_bytes)
+    if preview:
+        settings["mediaMode"] = media_mode
+        settings["downloadMediaLocally"] = False
     if record is not None:
         # Do not generate translation requests for already observed records.
         # With full threads enabled, retrieve context through the original
