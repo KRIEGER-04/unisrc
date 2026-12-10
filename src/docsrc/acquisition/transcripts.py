@@ -183,13 +183,19 @@ def _model_digest(files: tuple[tuple[Path, tuple[int, ...]], ...]) -> str:
 
 def local_model(requested: str | None = None) -> LocalModel:
     location = os.environ.get("DOCSRC_WHISPER_MODEL")
-    if not location:
-        raise CoreError("configure DOCSRC_WHISPER_MODEL with a locally installed MLX Whisper model directory")
-    path = Path(location).expanduser()
+    if location:
+        path = Path(location).expanduser()
+        default_name = path.name
+    else:
+        from .model_download import DEFAULT_MODEL, ensure_default_model
+        if requested is not None and requested != DEFAULT_MODEL:
+            raise CoreError("requested transcription model is not configured")
+        path = ensure_default_model()
+        default_name = DEFAULT_MODEL
     if not path.is_absolute() or not path.is_dir():
-        raise CoreError("Whisper model must be an existing absolute local directory; model downloads are disabled")
+        raise CoreError("Whisper model must be an existing absolute local directory; use doc model prepare for the default")
     path = path.resolve()
-    name = os.environ.get("DOCSRC_WHISPER_MODEL_ID") or path.name
+    name = (os.environ.get("DOCSRC_WHISPER_MODEL_ID") if location else None) or default_name
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name):
         raise CoreError("configure a valid DOCSRC_WHISPER_MODEL_ID")
     if requested is not None and requested != name:
