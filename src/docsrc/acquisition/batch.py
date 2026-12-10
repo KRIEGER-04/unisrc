@@ -9,7 +9,7 @@ import stat
 from typing import BinaryIO, Iterator
 
 from docsrc.core.commands import CoreError
-from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, read_regular
+from docsrc.core.filesystem import artifact_limit, exceeds, read_regular
 from docsrc.core.models import AcquisitionRequest, Artifact
 from .dispatch import FILE_MEDIA, FILE_PROFILES, UnsupportedProfile
 from .network import clean_url
@@ -117,9 +117,10 @@ def file_request(path: Path, profile: str, tags: tuple[str, ...], reprocess: boo
         raise UnsupportedProfile("unsupported file format")
     if path.resolve() != path or not stat.S_ISREG(path.lstat().st_mode):
         raise CoreError("expected a regular local file")
-    if path.stat().st_size > MAX_ARTIFACT_BYTES:
-        raise CoreError(f"local input exceeds the {MAX_ARTIFACT_BYTES // 1024**2} MiB artifact limit; original left untouched")
-    data = read_regular(path, MAX_ARTIFACT_BYTES)
+    limit = artifact_limit()
+    if exceeds(path.stat().st_size, limit):
+        raise CoreError(f"local input exceeds the {limit // 1024**2} MiB artifact limit; original left untouched (DOCSRC_MAX_ARTIFACT_MIB)")
+    data = read_regular(path, limit)
     asset = Artifact("original", path.name, FILE_MEDIA.get(suffix, "application/octet-stream"), data)
     return AcquisitionRequest(profile=profile, file=asset, tags=tags, reprocess=reprocess,
                               preserve_layout=preserve_layout, page_markers=page_markers, sections=sections,
