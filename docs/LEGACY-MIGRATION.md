@@ -138,4 +138,42 @@ doc --installation "$STATE" --collection reference library list
 doc --installation "$STATE" --collection reference library views
 ```
 
-Require `migration_complete: true`, `reference_audit.ok: true`, matching active-source/catalog/receipt counts, and no managed artifacts under `.ingest`. The private installation contains `legacy-reference-index.sqlite` (a verified copy) and `legacy-adoption-reference.json` (the full retained-file classification). Do not move the legacy tree yet if any links or retained files need it. `doctor` may report retained unregistered legacy state and views as untracked; review these separately from missing or corrupt managed artifacts. Compare result receipts and original inventory, inspect representative tweets (including aliases and screenshots), documents, books, transcripts and attachments, and resolve any reported missing links/records. Configure the renamed Obsidian plugin against this installation and test paste, Save, Stage, duplicate/retry and server/mobile use. Do not retire the old data or plugin installation until the operator explicitly approves. This is separate from Docsrc's same-schema collection transfer and is not a backup/restore implementation.
+Require `migration_complete: true`, `reference_audit.ok: true`, matching active-source/catalog/receipt counts, and no managed artifacts under `.ingest`. The private installation contains `legacy-reference-index.sqlite` (a verified copy) and `legacy-adoption-reference.json` (the full retained-file classification). Do not move the legacy tree yet if any links or retained files need it. `doctor` may report retained unregistered legacy state and views as untracked; review these separately from missing or corrupt managed artifacts. Compare result receipts and original inventory, inspect representative tweets (including aliases and screenshots), documents, books, transcripts and attachments, and resolve any reported missing links/records. Configure the renamed Obsidian plugin against this installation and test paste, Save, Stage, duplicate/retry and server/mobile use. Do not retire the old data or plugin installation until the operator explicitly approves. This is separate from Docsrc's same-schema collection transfer. Use the verified checkpoint workflow below for periodic registry recovery.
+
+## Periodic registry checkpoints (Git)
+
+Keep the **live** state directory outside the vault and all synchronization folders. After verified adoption, use the offline checkpoint command from the same installation. Stop the Docsrc service, Obsidian, ingestion jobs and sync writers before taking the checkpoint, and keep them stopped until the matching Git commit is made.
+
+```sh
+doc backup
+doc backup verify --vault "$VAULT"
+```
+
+This writes two stable, lowercase paths for the complete installation, including every collection:
+
+- `.docsrc/checkpoints/registry.sqlite3`: a standalone SQLite backup including committed WAL transactions, with stored service/consumer credential tables emptied and deleted pages compacted. The live DB is never replaced or modified.
+- `.docsrc/checkpoints/manifest.json`: the exact database hash, installation identity, complete collection/asset path and content inventory, generated-view ownership and required private staging hashes.
+
+Each publication prepares both files before replacing the previous pair, and publishes the manifest last. A crash between replacements may leave a mismatched pair; verification refuses it. Keep the previous valid Git commit and move an inconsistent pair aside before recreating it. Do not open the checkpoint DB read-write.
+
+Verify before staging the checkpoint pair for Git, together with the corresponding corpus changes, `.docsrc/assets/`, and `.docsrc/installation.json`. The manifest includes Git-ignored files in the collection/asset trees. Git alone is not a backup of ignored files: separately back them up or explicitly track them. Personal notes outside collections, external raw inputs, host preferences, the private legacy DB archive, and uncommitted private work are outside the checkpoint scope. The checkpoint contains private corpus metadata/content and may contain user-supplied URLs; use a private repository. It is not a secret-scrubbing tool.
+
+```sh
+git -C "$VAULT" add -f -- .docsrc/checkpoints/registry.sqlite3 .docsrc/checkpoints/manifest.json
+# Stage and review the matching corpus, asset and marker changes, then commit.
+```
+
+The portable manifest checks paths, types, bytes and symbolic link targets, not directory permissions or empty directories (which Git does not preserve). Checkpoint verification is independent of a running or initialized installation. It checks the checked-out files, not the Git index or remote repository. Use a verified checkout plus separately backed-up ignored files for recovery.
+
+### Recovery into a fresh private state directory
+
+Only recover from your own trusted checkpoint. Stop and retire the previous writer: this is disaster recovery, not cloning an installation or transferring ownership. Restore the matching corpus checkout first. The restore command verifies the database and every inventoried corpus file before publishing a new private state directory. It refuses an existing destination.
+
+```sh
+doc backup verify --vault "$VAULT" > "$AUDIT/checkpoint-verify.json"
+doc --installation "$HOME/Library/Application Support/docsrc-restored" backup restore \
+  --vault "$VAULT" --confirm "$(jq -r .digest "$AUDIT/checkpoint-verify.json")"
+```
+
+Check `restore_ready` before restoring. If private staging payloads exist, the checkpoint records their hashes but never copies their bytes into the vault. Back up the private state's `staging/` separately; pass `--private-state /path/to/private-backup` to verification and restore. The backed-up payloads must match the recorded hashes. The checkpoint includes database metadata about private candidates. Restore preserves the installation ID and all accepted source/version IDs, restores generated-view ownership, pauses connectors and active consumer subscriptions, and requires credentials to be reissued. Reconfigure host-specific preferences and preserve old migration evidence separately. It does not restore a full operating-system installation or edit existing corpus files.
+
