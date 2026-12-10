@@ -203,6 +203,9 @@ def parser() -> argparse.ArgumentParser:
     inspect.add_argument("--download-model", action="store_true")
     inspect.add_argument("--continuous-context", action="store_true")
     commands.add_parser("status", help="inspect registry counts and pending recovery without executing it")
+    audit = commands.add_parser("doctor", help="read-only dependency, registry and managed-file audit")
+    audit.add_argument("--deep", action="store_true", help="hash all retained originals, observations and historical versions")
+    audit.add_argument("--all", action="store_true", help="report up to 10000 findings instead of the first 100")
     ops=commands.add_parser("operations",help="inspect durable pending operations")
     ops.add_argument("--recover",action="store_true",help="recover existing file intents and cleanup, never start retrieval")
     withdraw_command=commands.add_parser("withdraw",help="block normal reads/exports while retaining managed bytes")
@@ -600,6 +603,11 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         from .core.status import status
         emit(status(library,actor,args.collection))
         return 0
+    if args.command == "doctor":
+        from .core.doctor import doctor
+        result = doctor(library, actor, args.collection, deep=args.deep, all_findings=args.all)
+        emit(result)
+        return int(not result["ok"])
     if args.command == "operations":
         from .core.status import operations,recover_operations
         emit((recover_operations if args.recover else operations)(library,actor,args.collection))
