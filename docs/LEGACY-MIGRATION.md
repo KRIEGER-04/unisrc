@@ -202,3 +202,19 @@ doc backup verify --vault "$VAULT"
 Stop Obsidian, the service and sync writers for plan/apply. Cleanup archives only unchanged, inventoried, unregistered legacy raw/asset files for which a conservative Markdown reference scan finds no references (including personal notes). Copies verify before originals are removed; linked or changed candidates remain in place. Archive files and the receipt outside the vault require a separate backup. There is no automatic deletion or re-ingestion.
 
 The plan identifies recoverable book links using already verified relocated original digests and unique raster image members in owned EPUB files. Confirmed repairs use ordinary Docsrc versioning: source identity and current canonical path stay unchanged, original note bytes survive in history, and recovered images are registered assets. No new network fetch or external book mutation is required. Existing unresolved legacy links that cannot safely be recovered are explicitly listed in the confirmed plan and then bound to current note path, hash and exact target. Doctor reports those separately from new failures. The verified checkpoint preserves the current acknowledgements. All historical artifacts still receive deep integrity checks. No repair can be inferred for an ambiguous EPUB member or unavailable original; such links remain unresolved.
+
+### Cloud-sync conflict copies
+
+Docsrc verifies its own generated author pages against their private manifest. An iCloud-style numeric conflict copy such as index 2.md or 2026 2.md is not an independent source. Exact byte-identical copies are counted under ignored_untracked_counts; divergent copies with the same generated author/year header are reported separately as generated_view_sync_conflict. Unknown or edited non-generated files still require review.
+
+With Obsidian and sync writers stopped, archive recognized copies outside the vault:
+
+```sh
+doc library views --archive-conflicts "$HOME/.local/share/docsrc-legacy/view-conflicts"
+doc library views
+doc doctor --deep
+doc backup
+doc backup verify --vault "$VAULT"
+```
+
+Archival preserves exact copies (including divergent versions) under digest-qualified paths, verifies bytes before removing a vault copy, and never archives a registered artifact or unrelated note. The refresh now leaves unchanged pages untouched and only regenerates changed pages; existing iCloud conflicts or conflicts subsequently created by sync are not silently deleted. This is a read-only doctor classification, not a corpus/checkpoint exclusion.
