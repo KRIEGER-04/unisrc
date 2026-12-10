@@ -7,11 +7,11 @@ const path=require("node:path");
 const {webcrypto}=require("node:crypto");
 const source=fs.readFileSync(path.join(__dirname,"docsrc-twitter-embed","main.js"),"utf8");
 const obsidian={Plugin:class{},PluginSettingTab:class{},Modal:class{},Notice:class{},MarkdownView:class{},
-    FileSystemAdapter:class{},TFile:class{},Platform:{isDesktopApp:true}};
+    FileSystemAdapter:class{},TFile:class{},MarkdownRenderChild:class{},Platform:{isDesktopApp:true}};
 const context=vm.createContext({require:id=>id==="obsidian"?obsidian:require(id),module:{exports:{}},console,
     URL,crypto:webcrypto,navigator:{clipboard:{}},process});
 vm.runInContext(source,context,{filename:"main.js"});
-const f=vm.runInContext("({canonical,origin,spans,replaceSpans,formatEmbed,protectedNote,requestId})",context);
+const f=vm.runInContext("({canonical,origin,spans,replaceSpans,formatEmbed,protectedNote,requestId,hiddenMediaTarget,mediaResource,renderHiddenMedia})",context);
 const Plugin=context.module.exports;
 const serial=x=>JSON.parse(JSON.stringify(x));
 const id="1".repeat(32);
@@ -39,9 +39,61 @@ test("URL normalization, valid host, bare-link selection and note protection",()
 test("inline formatting preserves body and exact note link",()=>{
     const value={status_id:"123",metadata:{authors:["Alice"],source_url:url,published_at:"2024-01-01"},
         markdown:"Full thread\n\n[View source](https://x.com/i/status/123)",vault_path:"Docsrc/reference/tweet_status/abc/document.md"};
-    const text=f.formatEmbed(value,{pasteFormat:"callout",includeTweetDate:true,metadataAtTop:false,separatorPosition:"none"});
+    const text=f.formatEmbed(value,{pasteFormat:"callout",includeTweetDate:false,metadataAtTop:false,separatorPosition:"none"});
     assert.match(text,/> \[!quote\] Alice/);assert.match(text,/Full thread/);assert.match(text,/2024-01-01/);
     assert.match(text,/\[\[Docsrc\/reference\/tweet_status\/abc\/document.md\|Archived tweet\]\]/);
+    assert.match(text,/\[Source\]\(https:\/\/x.com\/i\/status\/123\)/);
+    const unknown=f.formatEmbed({...value,metadata:{source_url:url}},
+        {pasteFormat:"plain",metadataAtTop:true,includeTweetDate:false});
+    assert.match(unknown,/Unknown author — Date unknown/);
+});
+test("hidden media paths resolve relative to each note, only within the content-addressed store",()=>{
+    const digest="a".repeat(64),asset=".docsrc/assets/reference/"+digest+".jpg";
+    for(const [target,note] of [["./"+asset,"Note.md"],["../"+asset,"Folder/Note.md"],
+        ["../../../"+asset,"reference/tweet_status/abc/document.md"],
+        [asset,"Folder/Note.md"]]){
+        assert.deepEqual(serial(f.hiddenMediaTarget(target,note)),{path:asset,kind:"img"});
+    }
+    assert.deepEqual(serial(f.hiddenMediaTarget("../../Docsrc/"+asset,"Folder/Sub/Note.md")),
+        {path:"Docsrc/"+asset,kind:"img"});
+    for(const path of ["../"+asset,"/vault/"+asset,"https://example.org/"+asset,
+        "./.docsrc/checkpoints/registry.sqlite3","./.docsrc/assets/reference/private.json",
+        "./.docsrc/assets/reference/"+digest+".svg",
+        "./.docsrc/assets/reference/%2e%2e/"+digest+".jpg",
+        "./.docsrc/assets/reference/"+digest+".jpg#x","./.obsidian/"+asset]){
+        assert.equal(f.hiddenMediaTarget(path,"Note.md"),null,path);
+    }
+});
+test("adapter renders existing hidden media without writing; missing and unsafe files remain missing",async()=>{
+    const os=require("node:os");
+    const root=fs.mkdtempSync(path.join(os.tmpdir(),"docsrc-media-"));
+    try{
+        const digest="a".repeat(64),asset=".docsrc/assets/reference/"+digest+".jpg";
+        const full=path.join(root,asset);
+        fs.mkdirSync(path.dirname(full),{recursive:true});
+        fs.writeFileSync(full,"fixture");
+        const adapter=new obsidian.FileSystemAdapter();
+        adapter.getBasePath=()=>root;
+        adapter.getResourcePath=p=>"app://local/"+p;
+        const target=f.hiddenMediaTarget("./"+asset,"Note.md");
+        assert.equal(await f.mediaResource(adapter,target),"app://local/"+asset);
+        let child=null;
+        const el={isConnected:true,getAttribute:k=>k==="src"?"./"+asset:null,
+            querySelector:()=>child,replaceChildren:c=>{child=c;},
+            ownerDocument:{createElement:kind=>({kind,style:{},attrs:{},
+                setAttribute(k,v){this.attrs[k]=v;},getAttribute(k){return this.attrs[k];}})}};
+        await f.renderHiddenMedia(el,"Note.md",adapter,new WeakMap());
+        assert.equal(child.kind,"img");
+        assert.equal(child.attrs.src,"app://local/"+asset);
+        assert.equal(fs.readFileSync(full,"utf8"),"fixture");
+        fs.unlinkSync(full);child=null;
+        await f.renderHiddenMedia(el,"Note.md",adapter,new WeakMap());
+        assert.equal(child,null);
+        const outside=path.join(root,"other");
+        fs.writeFileSync(outside,"private");
+        fs.symlinkSync(outside,full);
+        assert.equal(await f.mediaResource(adapter,target),null);
+    }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
 test("local capture persists before submission and retries exact request",async()=>{
     const p=new Plugin();
