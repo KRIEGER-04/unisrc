@@ -2,6 +2,29 @@
 
 **One-way copy; never a move.** The migration targets the old schema supplied by the operator and the source script's actual `reference/.ingest/index.sqlite` and vault layout. It does not invoke the old extractor or the network, write to the legacy DB, remove old files, or directly insert legacy rows into the new registry. Canonical source notes are registered through normal durable Save. Derived author/tag/search indexes are rebuilt by the core.
 
+## Full-corpus preservation audit
+
+The audit tool is independent of the registry and does not need `doc init`. It inventories **every** path under the existing vault's root-level `reference/` (including Git-ignored files, hidden directories, empty directories and the old SQLite database/sidecars). It hashes file contents using streaming SHA-256, records relative paths with exact case, object type and permission bits, and records symlink targets without following them. It ignores timestamp-only changes; the before/after check is not an atomic filesystem snapshot, so stop all vault writers and sync processes. External symlink target contents, external raw roots and paths outside `reference/` are not covered. Keep the Git checkpoint and a separate backup including ignored/untracked data; an inventory is not a backup.
+
+```sh
+umask 077
+VAULT="/absolute/path/to/existing-vault"
+AUDIT="$(mktemp -d "${TMPDIR:-/tmp}/docsrc-audit.XXXXXX")"
+doc corpus-audit snapshot --vault "$VAULT" --output "$AUDIT/before.json"
+
+# Inspect and commit the current reference tree in Git if desired.
+# Make the intended changes, then take the second snapshot:
+doc corpus-audit snapshot --vault "$VAULT" --output "$AUDIT/after.json"
+doc corpus-audit compare "$AUDIT/before.json" "$AUDIT/after.json" \
+  --output "$AUDIT/diff.json"
+```
+
+Comparison reports exact additions, removals (including renamed paths) and modifications (including type, permission, link-target and same-size content changes). A clean comparison returns exit code 0; a discrepancy or incomplete audit returns nonzero. Pass `--allow-additions` only when you intentionally permit new paths: it still fails on any removed or modified baseline entry and reports all additions. Alternatively, `doc corpus-audit verify "$AUDIT/before.json"` creates an after snapshot and diff in a new private temporary directory. Omit `--output` on snapshot to create a private temporary directory automatically. The reports must live outside the vault, are never overwritten, and can be retained outside temporary storage for later verification. Temporary directories are not durable backups.
+
+The same standard-library script can be run directly from the checkout with `python3 src/docsrc/core/corpus_audit.py snapshot ...` (or `compare` / `verify`), even before updating the installed CLI.
+
+Every CLI `migrate-legacy --apply` automatically takes a fresh complete before/after inventory, attempts the post-check even if migration fails, and refuses to report successful migration if the original reference tree changed or the scan was incomplete. It prints the external audit directory on stderr and records paths in the successful migration result. Use `--baseline "$AUDIT/before.json"` to fence apply against your earlier manually captured state and `--audit-dir "$AUDIT/apply"` to choose a **new** external report directory rather than the automatic temporary one. Strict comparison is intentional for the current non-destructive copy importer. The requested vault-root in-place upgrade remains a separate migration change: do not interpret this audit feature as support for modifying existing canonical paths.
+
 ## Before migration
 
 1. Back up the old vault and any external raw roots, and stop the old ingestor, its Obsidian plugin, and other writers/sync activity while planning and importing. The tool copies the SQLite database into private temporary storage and only opens that copy. It refuses a nonempty WAL or rollback journal rather than silently missing transactions. Provide a consistent checkpointed copy with `--db PATH` if necessary.
@@ -31,7 +54,8 @@ Review `can_apply`, `issues`, `target_conflicts`, `unmapped`, and all warnings. 
 ```sh
 DIGEST="$(python3 -c 'import json; print(json.load(open("migration-plan.json"))["digest"])')"
 doc --installation "$STATE" --collection reference migrate-legacy \
-  --vault "$VAULT" --apply --confirm "$DIGEST" > migration-result.json
+  --vault "$VAULT" --apply --confirm "$DIGEST" \
+  --baseline "$AUDIT/before.json" --audit-dir "$AUDIT/apply" > migration-result.json
 ```
 
 Use exactly the same root and optional policy flags as the plan. The plan is recomputed; the confirmed digest binds the source snapshot, destination, expected file hashes and packet fingerprints. Every packet is rebuilt and checked before Save, with verified version receipt. The same plan and request IDs resume a partially completed import; changed bytes require a new plan and explicit reconciliation rather than replacing an earlier imported version. A run can commit earlier valid items before a later error; it is resumable, not a single giant SQLite transaction.
