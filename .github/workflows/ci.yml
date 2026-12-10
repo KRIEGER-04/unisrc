@@ -74,6 +74,25 @@ jobs:
         with:
           name: docsrc-firefox-unsigned
           path: ${{ runner.temp }}/docsrc-firefox.zip
+  obsidian:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check clients/obsidian/docsrc-twitter-embed/main.js
+      - run: node --test clients/obsidian/test-plugin.cjs
+      - name: Package manually installable Obsidian plugin
+        run: |
+          cd clients/obsidian
+          zip -q -r "$RUNNER_TEMP/docsrc-twitter-embed.zip" docsrc-twitter-embed -x '*/data.json'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docsrc-twitter-embed
+          path: ${{ runner.temp }}/docsrc-twitter-embed.zip
   browser:
     runs-on: ubuntu-24.04
     steps:
