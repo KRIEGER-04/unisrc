@@ -216,7 +216,7 @@ def _submit_body(args: argparse.Namespace, profile: dict) -> tuple[str, str, byt
     unsupported = ("tags_from_path", "reprocess", "resave_deleted", "preserve_layout",
                    "page_markers", "sections", "vision_model", "language", "transcription_model",
                    "continuous_context", "caption_file", "caption_kind", "record_file",
-                   "transcript_file", "episode", "podcast_transcript", "youtube_audio_fallback", "download_model")
+                   "transcript_file", "episode", "podcast_transcript", "youtube_audio_fallback", "download_model", "keep_failed")
     from .acquisition.tweet_timeline import is_author_url, timeline_options_requested
     if any(getattr(args, option, None) for option in unsupported) or timeline_options_requested(args):
         raise CoreError("unsupported remote acquisition option; use the local CLI on the server")
