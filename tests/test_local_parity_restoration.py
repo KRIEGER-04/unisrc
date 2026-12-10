@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 import json
+import base64
 import os
 import posixpath
 import tempfile
@@ -99,7 +100,7 @@ class LocalParityRestorationTest(unittest.TestCase):
                 self.assertIsNone(suggest_author(lib,LOCAL_OWNER,"reference",h.source_id,h.version_id)["suggestion"])
 
     def test_screenshot_audit_and_staged_reprocess(self):
-        image=Artifact("original","shot.png","image/png",b"synthetic retained image")
+        image=Artifact("original","shot.png","image/png",base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l2sAAAAASUVORK5CYII="))
         evidence=Artifact("screenshot_extraction","result.json","application/json",json.dumps({
             "image_sha256":image.digest,"post":{"author_key":"alice","author":"Alice",
             "timestamp":"2024-05-01","timestamp_raw":"May 1"}}).encode())
