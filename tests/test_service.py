@@ -330,6 +330,89 @@ class ServiceTest(unittest.TestCase):
         self.assertNotIn(self.capture["token"],(client_state/"remote-clients.json").read_text())
         self.assertFalse((client_state/"registry.sqlite3").exists())
 
+    def test_remote_research_is_collection_scoped_and_read_only(self):
+        from docsrc.core.collections import create_collection,local_collection_actor
+        from docsrc.core.models import Artifact,DocumentMetadata,DocumentPacket,Provenance,SourceIdentity
+        from docsrc.core.semantic import Taxonomy,Topic
+        from docsrc.core.semantic_registry import SemanticRegistry
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            create_collection(db,"private",library=i.library)
+            def saved(collection,key,body):
+                packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=("HF",)),
+                    body.encode(),(Artifact("original",key+".txt","text/plain",body.encode()),),
+                    "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
+                return lib.save(local_collection_actor(db,collection),IntakeRequest(key,collection,AdmissionPolicy.AUTO_SAVE,packet))
+            first=saved("reference","funding","Banks struggle to roll offshore liabilities.")
+            saved("private","secret","Private collection dollar liquidity material.")
+            reader=Credentials(db).create("reader","research fixture",collection="reference")
+            other_reader=Credentials(db).create("reader","other principal",collection="reference")
+            reg=SemanticRegistry(db)
+            topic=Topic("a"*32,"liquidity","Dollar liquidity","Funding markets")
+            revision=reg.replace_taxonomy(LOCAL_OWNER,"reference",0,Taxonomy((topic,)))
+            job=reg.claim(LOCAL_OWNER,"reference",revision,(first.version_id,),"mock")
+            reg.complete(LOCAL_OWNER,"reference",job.id,{"documents":[
+                {"version_id":first.version_id,"topic_ids":[topic.id],"summary":"Funding constraints."}]})
+        self.start()
+        client=self.root/"reader-client"
+        env={**os.environ,"DOCSRC_RESEARCH_TEST":reader["token"]}
+        def remote(*args,success=True,environment=env):
+            result=subprocess.run([sys.executable,"-m","docsrc","--installation",str(client),*args],
+                capture_output=True,text=True,env=environment,timeout=40)
+            self.assertEqual(result.returncode==0,success,result.stderr)
+            return result
+        profile=json.loads(remote("destinations","connect","research",self.origin,"--read-only",
+                                  "--token-env","DOCSRC_RESEARCH_TEST").stdout)
+        self.assertEqual(profile["principal"],"reader-"+reader["credential_id"])
+        self.assertEqual(profile["collection"],"reference")
+        self.assertNotIn(reader["token"],(client/"remote-clients.json").read_text())
+        self.assertFalse((client/"registry.sqlite3").exists())
+        search=json.loads(remote("--destination","research","search","dollar liquidity","--author","HF").stdout)
+        self.assertEqual([r["source_id"] for r in search["items"]],[first.source_id])
+        local=self.cli("search","dollar liquidity","--author","HF")
+        self.assertEqual(local.returncode,0,local.stderr)
+        self.assertEqual(search,json.loads(local.stdout))
+        export=remote("--destination","research","get","--author","HF","--topic","liquidity","--tokens","5000")
+        local=self.cli("get","--author","HF","--topic","liquidity","--tokens","5000")
+        self.assertEqual(local.returncode,0,local.stderr)
+        self.assertEqual(export.stdout,local.stdout.decode())
+        self.assertIn("Banks struggle",export.stdout)
+        self.assertIn(first.version_id,export.stdout)
+        self.assertNotIn("Private collection",export.stdout)
+        self.assertEqual(json.loads(export.stderr)["sources"],1)
+        remote("--destination","research","add","--bookmark","https://example.org/a",success=False)
+        remote("--destination","research","get","--checkpoint","bad",success=False)
+        remote("--destination","research","get","--output",str(client/"bad.md"),success=False)
+        remote("--collection","private","--destination","research","search","secret",success=False)
+        remote("--destination","research","search","funding",success=False,
+               environment={**env,"DOCSRC_RESEARCH_TEST":other_reader["token"]})
+        token=self.bearer(reader)
+        pin=token|{"X-Docsrc-Installation":self.installation.id,"X-Docsrc-Principal":profile["principal"]}
+        base="/api/v2/collections/reference/research/"
+        self.assertEqual(self.http("POST",base+"search",{"query":"liquidity"},pin)[0],200)
+        self.assertEqual(self.http("POST",base+"export",{"tokens":5000},pin)[0],200)
+        self.assertEqual(self.http("POST",base+"export",{"checkpoint":"bad"},pin)[0],422)
+        self.assertEqual(self.http("POST",base+"export",{"output_path":"/tmp/bad"},pin)[0],422)
+        self.assertEqual(self.http("POST",base+"search",{},token)[0],403)
+        self.assertEqual(self.http("POST",base+"search",{},pin|{"X-Docsrc-Installation":"wrong"})[0],409)
+        self.assertEqual(self.http("POST","/api/v2/collections/private/research/search",{},pin)[0],403)
+        self.assertEqual(self.http("GET","/api/v2/research/capabilities",headers=self.bearer())[0],403)
+        self.assertEqual(self.http("POST",base+"export",{},self.bearer())[0],403)
+        for path in ("/api/v2/capabilities","/api/v2/library","/api/v2/staging","/api/v2/operations","/api/v2/consumers"):
+            self.assertEqual(self.http("GET",path,headers=token)[0],403)
+        self.assertEqual(self.http("POST","/api/v2/captures",envelope("not allowed"),token)[0],403)
+        self.assertEqual(self.http("POST","/api/v2/session",{},token|{"Origin":self.origin})[0],403)
+        self.login()
+        owner=self.owner_call("POST",base+"export",{"topics":["liquidity"],"tokens":5000})
+        self.assertIn("Banks struggle",owner["result"]["markdown"])
+        self.assertEqual(self.cli("auth","revoke",reader["credential_id"]).returncode,0)
+        self.assertEqual(self.http("POST",base+"search",{},pin)[0],401)
+        remote("--destination","research","get",success=False)
+        self.stop()
+        with open_installation(self.state) as (_,db):
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT count(*) FROM export_checkpoints").fetchone()[0],0)
+
     def test_cli_metadata_reads_committed_wal_during_offline_writer(self):
         from docsrc.core.installation import open_read_snapshot
         from docsrc.core.collections import create_collection
