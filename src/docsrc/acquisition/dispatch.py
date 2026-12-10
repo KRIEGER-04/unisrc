@@ -26,7 +26,7 @@ class UnsupportedProfile(CoreError):
 
 # Bump when a processor's output semantics change. Cache keys include the selected
 # profile and exact bytes/options, never just a filesystem name or modification time.
-PROCESSOR_REVISION = "7"
+PROCESSOR_REVISION = "8"
 
 FILE_PROFILES = {
     ".txt": "document", ".md": "document", ".markdown": "document",

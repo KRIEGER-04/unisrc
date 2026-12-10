@@ -58,10 +58,8 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
         # Logical reference only: the shared library resolves it to an owned path.
         return "docsrc-asset:" + digest
 
-    def embed_local(reference: str, _suffix: str) -> str:
-        asset = media[reference.removeprefix("docsrc-asset:")]
-        marker = "!" if asset.media_type.startswith("image/") else ""
-        return f"{marker}[Archived media]({reference})"
+    def embed_local(reference: str, suffix: str) -> str:
+        return f"![[{reference}{suffix}]]"
 
     def remote_embed(url: str, _suffix: str) -> str:
         try:
@@ -75,7 +73,7 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
 
     now = datetime.now(timezone.utc)
     kinds={"none":(),"images":("image",),"videos":("video",),"all":("image","video")}[media_mode]
-    settings = dict(LIVE_TWEET_SETTINGS, mediaWidth=0, downloadMediaKinds=kinds,
+    settings = dict(LIVE_TWEET_SETTINGS, downloadMediaKinds=kinds,
                     imageMaxBytes=image_max_bytes,videoMaxBytes=video_max_bytes)
     if record is not None:
         # Do not generate translation requests for already observed records.

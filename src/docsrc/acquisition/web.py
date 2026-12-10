@@ -71,14 +71,14 @@ def website(request: AcquisitionRequest) -> DocumentPacket:
         body = readable_text(data).strip()
     else:
         decoded = readable_text(data)
-        parser = PageText()
+        parser = PageText(prefer_article=url is not None)
         parser.feed(decoded)
         parser.close()
         if not parser.has_markup:
             raise ValueError("response is not recognizable HTML")
-        # Preserve the original inert HTML extractor's complete visible text.
-        # Main/article selection must not silently discard body context.
-        body = _visible(parser.text)
+        # Supplied HTML retains the original extractor's visible-text
+        # semantics. New direct-URL capture keeps its article-focused mode.
+        body = (_visible(parser.main) or _visible(parser.text)) if url else _visible(parser.text)
         title = (parser.metadata.get("og:title") or " ".join("".join(parser.title).split())
                  or title)
         author = parser.metadata.get("author") or parser.metadata.get("article:author")

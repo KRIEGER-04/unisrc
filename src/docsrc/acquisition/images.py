@@ -179,7 +179,7 @@ def _json_asset(role: str, name: str, value: dict) -> Artifact:
 
 
 def _source_image(original: Artifact) -> str:
-    return f"![Source image](docsrc-asset:{original.digest})"
+    return f"![[docsrc-asset:{original.digest}]]"
 
 
 def screenshot_match(t: dict) -> dict:
