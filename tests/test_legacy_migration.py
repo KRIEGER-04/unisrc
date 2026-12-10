@@ -201,7 +201,7 @@ class MigrationTest(unittest.TestCase):
             self.assertTrue(plan_delete(lib,LOCAL_OWNER,d["source_id"])["can_delete"])
             pages=refresh(lib,"reference",enable=True)
             self.assertTrue(pages["enabled"])
-            self.assertTrue(any("photo.png" in p.read_text() for p in (self.vault/"reference"/"_authors").rglob("*.md")))
+            self.assertTrue(any("photo.png" in p.read_text() for p in (self.vault/"reference"/"authors").rglob("*.md")))
             self.assertEqual((self.vault/"reference/views/authors/old.md").read_bytes(),b"legacy generated page")
 
     def test_in_place_recovers_moved_raw_and_capture_bytes_without_rewriting_legacy_paths(self):
