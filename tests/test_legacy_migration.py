@@ -123,6 +123,67 @@ class MigrationTest(unittest.TestCase):
         after={str(p.relative_to(self.vault)):digest(p.read_bytes()) for p in (self.vault/"reference").rglob("*") if p.is_file()}
         self.assertEqual(before,after)
 
+    def test_multiline_unicode_legacy_tweet_and_extensionless_catalog(self):
+        rel,note,_=self.tweet()
+        renamed="reference/tweets/posts/Bala 🧤 - the ledger story just got 10x worse\nit's not just (1).md"
+        (self.vault/rel).rename(self.vault/renamed)
+        with sqlite3.connect(self.dbpath) as db:
+            for table in ("tweet_note_index","tweet_capture_refs","tweet_source_links","tweet_evidence"):
+                db.execute("UPDATE "+table+" SET note_path=? WHERE note_path=?",(renamed,rel))
+            # Original refresh_tweet_catalog stores an extensionless path.
+            db.execute("UPDATE tweet_catalog SET note_path=? WHERE note_path=?",(renamed[:-3],rel))
+            db.execute("UPDATE tweet_aliases SET canonical_path=? WHERE canonical_path=?",(renamed,rel))
+        # Dotted stems must have .md appended, not their suffix replaced.
+        other="reference/tweets/posts/Other\tauthor - version 2.0.md"
+        self.write(other,b"---\nauthor: Other\ntweet_url: https://x.com/other/status/456\n---\nA second tweet.\n")
+        self.insert("tweet_catalog",note_path=other[:-3],author="Other",handle="@other",year="unknown",
+                    display_date="",source_kind="plugin",tweet_url="https://x.com/other/status/456",text="A second tweet.")
+        from docsrc.core.corpus_audit import snapshot,compare
+        before=snapshot(self.vault)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            plan=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault)
+            self.assertTrue(plan["can_apply"],plan["issues"])
+            self.assertEqual({x["note"] for x in plan["entries"]},{renamed,other})
+            self.assertEqual(plan["unmapped"]["tweet_catalog"],[])
+            result=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault,apply=True,confirm=plan["digest"])
+            receipt=next(x for x in result["imported"] if x["legacy_note"]==renamed)
+            assets=lib._artifacts(receipt["version_id"])
+            original=next(x for x in assets if x["role"]=="legacy_note")
+            self.assertEqual(original["name"],digest(note)+".md")
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,receipt["source_id"],receipt["version_id"],
+                                               "legacy_note",original["name"]),note)
+            evidence=next(x for x in assets if x["role"]=="legacy_registry")
+            data=json.loads(lib.read_artifact(LOCAL_OWNER,receipt["source_id"],receipt["version_id"],
+                                              "legacy_registry",evidence["name"]))
+            self.assertEqual(data["rows"]["tweet_catalog"][0]["note_path"],renamed[:-3])
+        self.assertTrue(compare(before,snapshot(self.vault))["ok"])
+        self.assertEqual((self.vault/renamed).read_bytes(),note)
+
+    def test_invalid_rows_and_alias_cycles_are_aggregated(self):
+        good,_,_=self.document()
+        self.tweet()
+        for path in ("../escaped","reference/tweets/posts/../escape","reference/tweets/posts/nul\x00name"):
+            self.insert("tweet_catalog",note_path=path,year="unknown",display_date="",source_kind="plugin")
+        a="reference/tweets/posts/cycle-a.md"
+        b="reference/tweets/posts/cycle-b.md"
+        self.write(a,b"A");self.write(b,b"B")
+        self.insert("tweet_aliases",alias_path=a,canonical_path=b,reason="broken")
+        self.insert("tweet_aliases",alias_path=b,canonical_path=a,reason="broken")
+        self.insert("note_tags",note_path="reference/tweets/posts/missing.md",tag="test")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            plan=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault)
+            self.assertFalse(plan["can_apply"])
+            self.assertIn(good,{e["note"] for e in plan["entries"]})
+            self.assertIn("reference/tweets/posts/canonical.md",{e["note"] for e in plan["entries"]})
+            self.assertEqual(len(plan["unmapped"]["tweet_catalog"]),3)
+            self.assertEqual(len(plan["unmapped"]["tweet_aliases"]),2)
+            self.assertEqual(len([x for x in plan["issues"] if x.get("table")=="tweet_catalog"]),3)
+            self.assertIn("cycle in legacy tweet_aliases",str(plan["issues"]))
+            self.assertIn("missing.md",str(plan["issues"]))
+            self.assertEqual(lib.list(LOCAL_OWNER),[])
+
     def test_marked_sidecar_and_plural_raw_category(self):
         self.document()
         self.write("reference/documents/assets/paper/.ingest-generated",b"")
