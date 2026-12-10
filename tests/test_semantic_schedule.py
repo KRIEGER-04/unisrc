@@ -1,0 +1,172 @@
+"""Automatic semantic scheduling: explicit consent, durable attempts, one worker."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from threading import Event
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from docsrc.core import semantic_schedule as schedules
+from docsrc.core.catalog import Selection
+from docsrc.core.collection_transfer import _check_quiescent
+from docsrc.core.commands import Conflict, CoreError, IntakeRequest, LOCAL_OWNER
+from docsrc.core.installation import initialize, open_installation
+from docsrc.core.library import Library
+from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.semantic_provider import Inference, ProviderError
+from docsrc.core.semantic_registry import SemanticRegistry
+
+
+class SchedulerTest(unittest.TestCase):
+    def setUp(self):
+        folder=tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root=Path(folder.name)
+        self.state=root/"state"
+        self.vault=root/"vault"
+        initialize(self.state,self.vault)
+        self.now=datetime(2026,1,1,12,tzinfo=timezone.utc)
+        credentials=patch.dict("os.environ",{"OPENAI_API_KEY":"fixture-key"})
+        credentials.start()
+        self.addCleanup(credentials.stop)
+        self.calls=[]
+
+    def save(self,lib,key,author="HF",body=None,request=None):
+        body=body or "Funding analysis "+key
+        packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=(author,)),
+            body.encode(),(Artifact("original",key+".txt","text/plain",body.encode()),),
+            "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
+        return lib.save(LOCAL_OWNER,IntakeRequest(request or key,"reference",AdmissionPolicy.AUTO_SAVE,packet))
+
+    def configure(self,db,*,daily=1,revision=0):
+        return schedules.configure(db,LOCAL_OWNER,"reference",revision,Selection(author=("HF",)),
+            "openai:fixture",interval_seconds=10,max_batches_per_day=daily,max_documents=1)
+
+    def resume(self,db,revision):
+        return schedules.control(db,LOCAL_OWNER,"reference",revision,enable=True,allow_hosted=True,now=self.now)
+
+    def provider(self,model,system,payload,*,max_output_tokens):
+        self.calls.append(payload)
+        new=[] if any(t["path"]=="funding" for t in payload["topics"]) else [
+            {"path":"funding","label":"Funding","description":"Funding markets","aliases":[]}]
+        return Inference({"new_topics":new,"documents":[
+            {"version_id":d["version_id"],"topics":["funding"],"summary":"Funding analysis."}
+            for d in payload["documents"]]},100,20,None)
+
+    def worker(self,lib,provider=None):
+        return schedules.Scheduler(lib,provider=provider or self.provider,clock=lambda:self.now)
+
+    def finish(self,worker):
+        worker.flight.result.result(timeout=5)
+        self.assertTrue(worker.tick())
+        self.assertIsNone(worker.flight)
+
+    def test_daily_attempt_budget_and_author_scope(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.save(lib,"first")
+            self.save(lib,"second")
+            self.save(lib,"private-other","Other")
+            worker=self.worker(lib)
+            self.assertFalse(worker.tick())
+            with self.assertRaises(ValueError):
+                schedules.configure(db,LOCAL_OWNER,"reference",0,Selection(),"openai:fixture")
+            cfg=self.configure(db)
+            self.assertFalse(cfg["enabled"])
+            self.assertFalse(worker.tick())
+            with self.assertRaises(CoreError):
+                schedules.control(db,LOCAL_OWNER,"reference",1,enable=True,now=self.now)
+            self.resume(db,1)
+            self.assertIn("pause automatic semantic indexing before transfer",_check_quiescent(db,"reference"))
+            self.assertTrue(worker.tick())
+            row=schedules.status(db,LOCAL_OWNER,"reference")
+            self.assertEqual(row["attempts_today"],1)
+            self.assertEqual(row["active_job_id"],worker.flight.job_id)
+            self.finish(worker)
+            self.assertEqual(len(self.calls),1)
+            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["indexed"],1)
+            self.now+=timedelta(seconds=11)
+            worker.tick()
+            self.assertEqual(schedules.status(db,LOCAL_OWNER,"reference")["last_status"],"budget_exhausted")
+            self.assertEqual(len(self.calls),1)
+            self.now+=timedelta(days=1)
+            worker.tick()
+            self.finish(worker)
+            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["indexed"],2)
+            self.assertEqual(len(self.calls),2)
+            self.assertTrue(all("private-other" not in str(payload) for payload in self.calls))
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],3)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_pause_fences_late_response_and_preserves_budget(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.save(lib,"first")
+            self.configure(db)
+            self.resume(db,1)
+            entered,release=Event(),Event()
+            self.addCleanup(release.set)
+            def slow(*args,**kwargs):
+                entered.set()
+                release.wait(5)
+                return self.provider(*args,**kwargs)
+            worker=self.worker(lib,slow)
+            worker.tick()
+            self.assertTrue(entered.wait(5))
+            # A source save can proceed while the worker is blocked.
+            self.save(lib,"second")
+            paused=schedules.control(db,LOCAL_OWNER,"reference",2,enable=False,now=self.now)
+            self.assertFalse(paused["enabled"])
+            self.assertEqual(paused["attempts_today"],1)
+            with self.assertRaises(Conflict):
+                self.resume(db,2)
+            release.set()
+            self.finish(worker)
+            reg=SemanticRegistry(db)
+            self.assertEqual(reg.status(LOCAL_OWNER,"reference")["indexed"],0)
+            self.assertEqual(reg.status(LOCAL_OWNER,"reference")["jobs"],{"cancelled":1})
+            cfg=self.configure(db,revision=3)
+            self.assertEqual(cfg["attempts_today"],1)
+            self.resume(db,cfg["revision"])
+            worker.tick()
+            self.assertEqual(schedules.status(db,LOCAL_OWNER,"reference")["last_status"],"budget_exhausted")
+            self.assertEqual(len(self.calls),1)
+
+    def test_provider_failure_pauses_and_recovery_never_retries(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.save(lib,"first")
+            self.configure(db,daily=4)
+            self.resume(db,1)
+            calls=[]
+            def fail(*args,**kwargs):
+                calls.append(1)
+                raise ProviderError("fixture failure")
+            worker=self.worker(lib,fail)
+            worker.tick()
+            self.finish(worker)
+            row=schedules.status(db,LOCAL_OWNER,"reference")
+            self.assertFalse(row["enabled"])
+            self.assertEqual(row["last_status"],"provider_error")
+            self.now+=timedelta(days=1)
+            self.assertFalse(worker.tick())
+            self.assertEqual(calls,[1])
+            self.resume(db,row["revision"])
+            # Simulate a service exit immediately after the atomic job and
+            # budget reservation, before knowing whether a request was sent.
+            from docsrc.core.semantic_pipeline import prepare
+            enabled=schedules.status(db,LOCAL_OWNER,"reference")
+            job=prepare(lib,LOCAL_OWNER,"reference",Selection(author=("HF",)),"openai:fixture",
+                max_input_tokens=40000,max_documents=1,schedule=(enabled["revision"],self.now.date().isoformat()))
+            self.assertEqual(schedules.status(db,LOCAL_OWNER,"reference")["active_job_id"],job["batch"]["id"])
+        with open_installation(self.state) as (i,db):
+            self.assertEqual(schedules.recover_interrupted(db,now=self.now),1)
+            row=schedules.status(db,LOCAL_OWNER,"reference")
+            self.assertFalse(row["enabled"])
+            self.assertEqual(row["last_status"],"interrupted")
+            self.assertEqual(row["attempts_today"],1)
+            self.assertFalse(self.worker(Library(i,db)).tick())
+            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["jobs"],{"failed":2})
+            self.assertEqual(schedules.recover_interrupted(db,now=self.now),0)

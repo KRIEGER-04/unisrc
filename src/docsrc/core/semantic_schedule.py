@@ -196,7 +196,8 @@ class Scheduler:
             changed = job["error_code"]=="source_changed"
             self._advance(row,"source_changed" if changed else "paused",pause=not changed)
         elif job["state"]=="failed":
-            self._advance(row,job["error_code"],pause=True)
+            code="budget_exhausted" if job["error_code"]=="budget_exceeded" else job["error_code"]
+            self._advance(row,code,pause=True)
         elif flight.result.result() is None:
             self._settle_failure(row,flight.job_id,"provider_error")
         else:
