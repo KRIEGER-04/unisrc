@@ -460,6 +460,11 @@ class Staging:
                 packets = result if isinstance(result,tuple) else (result,)
                 if profile in {"audio","video"} and acquisition_cache_key(request,profile)!=cache_key:
                     raise CoreError("configured acquisition model changed")
+                if profile == "youtube" and request.youtube_audio_fallback:
+                    final_key = acquisition_cache_key(request, profile)
+                    if cache_key is not None and final_key != cache_key:
+                        raise CoreError("configured acquisition model changed")
+                    require_cache(self.db, collection, final_key)
                 plan,blobs = encode_packets(packets)
                 baseline = self._baseline(collection,packets)
                 payload_id = self._write_payload(collection,row["id"],{"kind":"packets","packets":plan},blobs)
