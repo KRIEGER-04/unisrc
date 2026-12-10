@@ -22,9 +22,6 @@ jobs:
       - run: python -m unittest discover -s tests -v
   macos-install:
     runs-on: macos-latest
-    env:
-      UV_TOOL_DIR: ${{ runner.temp }}/docsrc-tools
-      UV_TOOL_BIN_DIR: ${{ runner.temp }}/docsrc-bin
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,6 +32,10 @@ jobs:
       - run: python -m pip install uv
       - name: Install the CLI with existing Python and no manual activation
         run: |
+          export UV_TOOL_DIR="$RUNNER_TEMP/docsrc-tools"
+          export UV_TOOL_BIN_DIR="$RUNNER_TEMP/docsrc-bin"
+          echo "UV_TOOL_DIR=$UV_TOOL_DIR" >> "$GITHUB_ENV"
+          echo "UV_TOOL_BIN_DIR=$UV_TOOL_BIN_DIR" >> "$GITHUB_ENV"
           uv tool install --no-managed-python --python "$(command -v python3)" .
           echo "$UV_TOOL_BIN_DIR" >> "$GITHUB_PATH"
       - name: Exercise installed executable from an unrelated directory
