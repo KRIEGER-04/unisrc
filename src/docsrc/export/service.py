@@ -14,7 +14,7 @@ from docsrc.acquisition.render import markdown_text
 from docsrc.core.catalog import Catalog, Selection
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError
 from docsrc.core.models import fingerprint
-from .corpus import assemble_export, clean_tweet_body, strip_markdown_frontmatter, sx_line, sx_terms, sx_tokens
+from .corpus import assemble_export, clean_tweet_body, publication_stamp, strip_markdown_frontmatter, sx_line, sx_terms, sx_tokens
 
 if TYPE_CHECKING:
     from docsrc.core.library import Library
@@ -122,8 +122,10 @@ def prepare_export(library: Library, actor: Actor, options: ExportOptions,
         if row["kind"]=="tweet" and not options.raw:
             body=clean_tweet_body(body)
         meta=row["metadata"]
+        publication_order,publication_display=publication_stamp(meta.get("published_at"),row["date_key"])
         rows.append(dict(path=row["markdown_path"],kind=row["kind"],title=markdown_text(sx_line(meta["title"])),
                          date=row["date_key"],display_date=row["date_key"] or "Unknown date",
+                         publication_order=publication_order,publication_display=publication_display,
                          author=markdown_text(sx_line(", ".join(meta["authors"]))),
                          url=meta["source_url"] or "",body=body,fingerprint=row["markdown_sha256"],
                          coverage=row["coverage"],version_id=row["version_id"]))
