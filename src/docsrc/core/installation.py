@@ -20,6 +20,8 @@ from .schema import SCHEMA, SCHEMA_VERSION
 
 
 def default_state() -> Path:
+    if override:=os.environ.get("DOCSRC_INSTALLATION"):
+        return Path(override).expanduser()
     if sys.platform == "darwin":
         return Path.home() / "Library/Application Support/Docsrc"
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "docsrc"
