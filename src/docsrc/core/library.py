@@ -34,7 +34,7 @@ def legacy_owned_path(collection: str, path: str) -> bool:
             and len(rel.parts)>=3 and rel.parts[0]==collection and ".." not in rel.parts
             and not any(x.startswith(".") for x in rel.parts[1:-1])
             and not any(ord(c)<32 or ord(c)==127 or c=="\\" for c in path)
-            and rel.parts[1] not in {"views","_authors"}
+            and rel.parts[1] in {"tweets","books","documents","clippings","images","websites","transcripts"}
             and rel.parts[:3]!=("reference","tweets","authors"))
 
 
@@ -54,7 +54,10 @@ def _json(value: object) -> str:
 def packet_fingerprint(packet: DocumentPacket) -> str:
     """Meaningful revision bytes and metadata, independent of observed identity/time."""
     all_assets = (*packet.assets, *packet.observation_assets)
-    if len(packet.markdown) > MAX_ARTIFACT_BYTES or len(all_assets) > 64:
+    # Older structured books can have many chapter/media artifacts. Permit
+    # that bounded legacy closure without changing normal provider limits.
+    legacy=packet.provenance.producer.startswith("legacy-ingest-") or any(a.role=="legacy_representation" for a in packet.assets)
+    if len(packet.markdown) > MAX_ARTIFACT_BYTES or len(all_assets) > (4096 if legacy else 64):
         raise CoreError("packet exceeds size or artifact count limit")
     check_storage_budget([len(a.data) for a in all_assets], extra=len(packet.markdown))
     if any(a.role == MARKDOWN_ROLE for a in all_assets):
