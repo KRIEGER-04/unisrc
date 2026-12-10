@@ -1,8 +1,7 @@
 """Bounded public-origin retrieval shared by acquisition and connectors."""
 from __future__ import annotations
 
-from contextlib import nullcontext
-from http.client import HTTPConnection, HTTPSConnection
+from http.client import HTTPConnection, HTTPSConnection, HTTPException
 import ipaddress
 from ipaddress import ip_address
 import re
@@ -10,7 +9,7 @@ import socket
 import ssl
 import time
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 PRIVATE_URL_PARAMETERS = frozenset({
     "accesskey", "apikey", "auth", "authorization", "code", "credential", "key", "password",
@@ -61,20 +60,103 @@ class Redirect(ValueError):
         self.location = location
 
 
-def public_addresses(host: str) -> tuple:
-    answers = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+class NetworkFailure(OSError):
+    """Safe diagnosis: never include a provider body, URL query, or credential."""
+
+
+class ProviderResponseError(ValueError):
+    """A fixed, locally generated response-validation error."""
+
+
+def failure_detail(exc: Exception) -> str:
+    if isinstance(exc, (NetworkFailure, ProviderResponseError)):
+        return str(exc)
+    if isinstance(exc, HTTPError):
+        return f"HTTP {exc.code}"
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return "TLS certificate verification failed (check this Python interpreter's CA trust store)"
+    if isinstance(exc, ssl.SSLError):
+        return "TLS negotiation failed"
+    if isinstance(exc, socket.gaierror):
+        return "DNS resolution failed"
+    if isinstance(exc, TimeoutError):
+        return "network or processing timeout"
+    if isinstance(exc, ConnectionRefusedError):
+        return "connection refused"
+    if isinstance(exc, ConnectionResetError):
+        return "connection reset by peer"
+    if isinstance(exc, URLError):
+        reason = exc.reason
+        return failure_detail(reason) if isinstance(reason, Exception) and reason is not exc else "URL transport failed"
+    if isinstance(exc, HTTPException):
+        return "invalid or interrupted HTTP response"
+    if isinstance(exc, OSError):
+        return f"I/O failure (errno {exc.errno})" if isinstance(exc.errno, int) else "I/O failure"
+    if isinstance(exc, ValueError):
+        return "invalid or rejected provider response"
+    return type(exc).__name__
+
+
+def public_addresses(host: str, port: int = 443) -> tuple:
+    answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    # Validate the ENTIRE set before any connection, and use the validated
+    # socket addresses directly (no second DNS lookup or proxy bypass).
     if not answers or any(
         not ip_address(row[4][0]).is_global or ip_address(row[4][0]).is_multicast
         for row in answers
     ):
         raise ValueError("non-public connector address")
-    return answers[0]
+    return tuple(dict.fromkeys(answers))
+
+
+def connect_public(host: str, *, port: int, timeout: float, tls: bool) -> socket.socket:
+    try:
+        addresses = public_addresses(host, port)
+    except OSError as exc:
+        raise NetworkFailure(f"{host}: {failure_detail(exc)}") from exc
+    context = ssl.create_default_context() if tls else None
+    deadline = time.monotonic() + timeout
+    failures = []
+    last_error: OSError | None = None
+    for index, (family, kind, protocol, _, addr) in enumerate(addresses):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            failures.append("connection timeout")
+            break
+        # Reserve time for later DNS answers; do not let a dead IPv6/IPv4
+        # address consume the entire connection budget.
+        slice_seconds = min(remaining, max(0.5, remaining / (len(addresses)-index)))
+        attempt_deadline = time.monotonic() + slice_seconds
+        sock = socket.socket(family, kind, protocol)
+        try:
+            sock.settimeout(slice_seconds)
+            sock.connect(addr)
+            if context is not None:
+                sock.settimeout(max(0.001, attempt_deadline-time.monotonic()))
+                sock = context.wrap_socket(sock, server_hostname=host)
+            sock.settimeout(timeout)
+            return sock
+        except OSError as exc:
+            last_error = exc
+            failures.append(failure_detail(exc))
+            sock.close()
+            # A bad certificate is an operator-visible failure, not a
+            # reason to disable verification or trust a different origin.
+            if isinstance(exc, ssl.SSLCertVerificationError):
+                break
+        except BaseException:
+            sock.close()
+            raise
+    detail = "; ".join(dict.fromkeys(failures)) or "connection timeout"
+    raise NetworkFailure(f"{host}: {detail}") from last_error
 
 
 def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[str, ...] | None = None,
-          allow_redirects: bool = False, http_errors: bool = False) -> bytes | tuple[str, bytes]:
-    if limit <= 0:
-        raise ValueError("invalid response limit")
+          allow_redirects: bool = False, http_errors: bool = False,
+          user_agent: str = "Docsrc/0.1", accept: str = "*/*",
+          timeout: float = 8, read_seconds: float = 15) -> bytes | tuple[str, bytes]:
+    if limit <= 0 or not 0 < timeout <= 60 or not 0 < read_seconds <= 180:
+        raise ValueError("invalid response budget")
     target = urlsplit(url)
     plain_http = target.scheme == "http" and isinstance(content_type, tuple)
     if (
@@ -86,61 +168,57 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
         or target.fragment
     ):
         raise ValueError("connector origin not allowed")
-    family, kind, protocol, _, addr = public_addresses(allowed_host)
-    with socket.socket(family, kind, protocol) as sock:
-        sock.settimeout(8)
-        sock.connect((addr[0], 80, *addr[2:]) if plain_http else addr)
-        transport = nullcontext(sock) if plain_http else ssl.create_default_context().wrap_socket(sock, server_hostname=allowed_host)
-        with transport as secured:
-            conn = (HTTPConnection if plain_http else HTTPSConnection)(allowed_host, timeout=8)
-            conn.sock = secured
-            try:
-                conn.request(
-                    "GET",
-                    (target.path or "/") + ("?" + target.query if target.query else ""),
-                    headers={
-                        "Accept-Encoding": "identity",
-                        "User-Agent": "Docsrc/0.1",
-                    },
-                )
-                res = conn.getresponse()
-                if (allow_redirects or isinstance(content_type, tuple)) and res.status in {301, 302, 303, 307, 308}:
-                    location = res.getheader("Location")
-                    if location:
-                        raise Redirect(location)
-                if http_errors and res.status != 200:
-                    raise HTTPError(url, res.status, "provider HTTP error", res.headers, None)
-                if (
-                    res.status != 200
-                    or res.getheader("Content-Encoding", "identity").lower()
-                    != "identity"
-                ):
-                    raise ValueError("connector unavailable or redirect denied")
-                media = (
-                    res.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
-                )
-                typed = isinstance(content_type, tuple)
-                allowed = content_type if typed else (content_type,)
-                if content_type and media not in allowed:
-                    raise UnsupportedMedia("unsupported provider media type")
-                declared = res.getheader("Content-Length")
-                if declared is not None and (
-                    not declared.isdecimal() or int(declared) > limit
-                ):
-                    raise ValueError("invalid or excessive provider response length")
-                result = bytearray()
-                until = time.monotonic() + 15
-                while len(result) <= limit:
-                    if time.monotonic() > until:
-                        raise TimeoutError("connector deadline")
-                    part = res.read1(min(16384, limit + 1 - len(result)))
-                    if not part:
-                        if declared is not None and len(result) != int(declared):
-                            raise ValueError("incomplete provider response")
-                        return (media, bytes(result)) if typed else bytes(result)
-                    result.extend(part)
-                raise ValueError("provider response exceeds limit")
-            finally:
-                conn.close()
-
-
+    with connect_public(allowed_host, port=80 if plain_http else 443, timeout=timeout, tls=not plain_http) as secured:
+        conn = (HTTPConnection if plain_http else HTTPSConnection)(allowed_host, timeout=timeout)
+        conn.sock = secured
+        try:
+            conn.request(
+                "GET",
+                (target.path or "/") + ("?" + target.query if target.query else ""),
+                headers={
+                    "Accept-Encoding": "identity",
+                    "User-Agent": user_agent,
+                    "Accept": accept,
+                },
+            )
+            res = conn.getresponse()
+            if (allow_redirects or isinstance(content_type, tuple)) and res.status in {301, 302, 303, 307, 308}:
+                location = res.getheader("Location")
+                if location:
+                    raise Redirect(location)
+            if http_errors and res.status != 200:
+                raise HTTPError(url, res.status, "provider HTTP error", res.headers, None)
+            if res.status != 200:
+                raise ProviderResponseError(f"{allowed_host}: HTTP {res.status}")
+            if res.getheader("Content-Encoding", "identity").lower() != "identity":
+                raise ProviderResponseError(f"{allowed_host}: unsupported response encoding")
+            media = res.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
+            typed = isinstance(content_type, tuple)
+            allowed = content_type if typed else (content_type,)
+            if content_type and media not in allowed:
+                raise UnsupportedMedia("unsupported provider media type")
+            declared = res.getheader("Content-Length")
+            if declared is not None and (
+                not declared.isdecimal() or int(declared) > limit
+            ):
+                raise ProviderResponseError(f"{allowed_host}: invalid or excessive provider response length")
+            result = bytearray()
+            until = time.monotonic() + read_seconds
+            while len(result) <= limit:
+                remaining = until-time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("provider read deadline")
+                secured.settimeout(min(timeout,remaining))
+                part = res.read1(min(16384, limit + 1 - len(result)))
+                if not part:
+                    if declared is not None and len(result) != int(declared):
+                        raise ProviderResponseError(f"{allowed_host}: incomplete provider response")
+                    return (media, bytes(result)) if typed else bytes(result)
+                result.extend(part)
+            raise ProviderResponseError(f"{allowed_host}: provider response exceeds byte limit")
+        except HTTPError:
+            raise
+        except (OSError, HTTPException) as exc:
+            raise NetworkFailure(f"{allowed_host}: {failure_detail(exc)}") from exc
+        finally:
+            conn.close()
