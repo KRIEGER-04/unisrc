@@ -234,8 +234,37 @@ def sx_passages(text, size=3200):
     if current: yield current
 
 
-def sx_rank(rows,query,budget=None,*,hybrid=False):
+def sx_rank(rows,query,budget=None):
     """Local BM25 lexical passage ranking. No QMD/LLM invocation or embeddings."""
+    import math
+    from collections import Counter
+    terms=set(sx_terms(query))
+    if not terms: raise ValueError('Query must contain searchable terms')
+    passages=[]; df=Counter(); total=0; n=0
+    # Keep long-source excerpts small enough for tighter budgets.
+    size=min(3200,max(240,(budget-120)*2)) if budget else 3200
+    for e in rows:
+        title=sx_terms(e['title'])
+        for i,body in enumerate(sx_passages(e['body'],size),1):
+            n+=1
+            counts=sx_terms(body); length=sum(counts.values())
+            hits={t:counts[t] for t in terms if counts[t]}
+            df.update(hits.keys()); total+=length
+            if hits or terms.intersection(title): passages.append((e,i,body,hits,length,title))
+    # Include nonmatching passages in corpus length/DF statistics.
+    average=total/max(n,1) or 1
+    ranked=[]
+    for e,i,body,hits,length,title in passages:
+        score=sum(math.log(1+(n-df[t]+.5)/(df[t]+.5)) *
+                  (f*2.2/(f+1.2*(.25+.75*length/average))) for t,f in hits.items())
+        score+=.4*sum(1 for t in terms if title[t])
+        ranked.append(dict(e,body=body,passage=i,score=score))
+    return sorted(ranked,key=lambda e:(-e['score'],e['path'],e['passage']))
+
+
+def sx_hybrid_rank(rows,query,budget=None):
+    """Hybrid candidate passage ranking, separate from the original lexical algorithm."""
+    hybrid=True
     import math
     from collections import Counter
     terms=set(sx_terms(query))
@@ -308,7 +337,7 @@ def assemble_export(rows: list[dict], args, previous: dict[str, str], *, semanti
     removed=sorted(set(previous)-set(current))
     rows=[e for e in rows if previous.get(e['path'])!=e['fingerprint']]
     chronological=bool(args.author) or args.timeline
-    if args.query: rows=sx_rank(rows,args.query,args.tokens,hybrid=hybrid)
+    if args.query: rows=(sx_hybrid_rank if hybrid else sx_rank)(rows,args.query,args.tokens)
     elif args.author: rows.sort(key=lambda e:(e.get('publication_order', e['date'] or '9999'),e['path']))
     elif chronological: rows.sort(key=lambda e:(e['date'] or '9999',e['path']))
     else: rows.sort(key=lambda e:(SX_KINDS.index(e['kind']),e['date'] or '9999',e['path']))

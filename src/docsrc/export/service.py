@@ -174,7 +174,7 @@ def prepare_export(library: Library, actor: Actor, options: ExportOptions,
                         sx_tokens(markdown),omitted,len(removed),
                         coverage if semantic or options.query is not None else None,
                         len(records) if semantic else None,
-                        len(set(current)-set(previous)-set(delivered)) if semantic else None)
+                        sum(previous.get(path)!=digest and path not in delivered for path,digest in current.items()) if semantic else None)
     if not options.checkpoint:
         return result,None
     state={k:v for k,v in previous.items() if k in current}
