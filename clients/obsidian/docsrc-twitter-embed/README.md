@@ -36,3 +36,9 @@ Media archive choices are none/images/all, with Docsrc's independent limits. The
 ## Attribution
 
 The original supplied X/Twitter Post Embed plugin was by Mathieu Lohr (MIT), inspired by x-post-saver. The new plugin adapts its capture and presentation workflow to Docsrc. See LICENSE.
+
+### Provenance and local media
+
+Every new inline embed includes the author, publication date (or explicit unknown date), and canonical source URL, regardless of archive mode or previously saved date-display settings. Metadata placement remains configurable. Existing notes are not rewritten.
+
+Obsidian omits dot-prefixed directories from its file index. The plugin provides a render-time adapter for digest-named images, video and audio under `.docsrc/assets/<collection>/`, resolving paths against the containing Markdown file. Reading view and Live Preview render the existing files without copying, exposing private checkpoint files, or rewriting canonical Markdown. Missing resources retain their normal missing-file indicator. Existing embeds work after the updated plugin is enabled and the view reopened. Actual Obsidian rendering still needs desktop/mobile commissioning; mocked tests verify path handling and the adapter, not the application's internal DOM or device codecs.
