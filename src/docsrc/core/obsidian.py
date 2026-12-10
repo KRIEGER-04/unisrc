@@ -78,11 +78,9 @@ def local_embed(library, actor: Actor, collection: str, locator: str, *,
     if row is None:
         raise CoreError("saved tweet version is not available")
     import json
-    body=strip_markdown_frontmatter(verified.decode("utf-8"))
+    from .representation import logical_body
     assets=[a for a in library._artifacts(result.version_id) if a["role"]!="markdown"]
-    oldbase=str(PurePosixPath(result.markdown_path).parent)
-    old={posixpath.relpath(a["path"],oldbase):a["sha256"] for a in assets}
-    logical=restore_asset_links(body,old)
+    logical=logical_body(library,result.version_id,verified,result.markdown_path)
     base=containing.parent if containing else root
     path=None
     if root is not None and (library.installation.library==root or root in library.installation.library.parents):
