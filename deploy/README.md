@@ -4,7 +4,14 @@ This guide specifies the intended installation experience; implementation and ac
 
 ## Defaults
 
-Install the Python package with its locked dependencies. SQLite is included with Python. Optional extraction tools are installed only for selected capabilities. No separate database, container runtime or persistent process is needed.
+Install the CLI once from the repository checkout with an existing Python 3.12+ and uv:
+
+```sh
+uv tool install --no-managed-python .
+uv tool update-shell
+```
+
+If uv is absent on macOS, install it with `brew install uv`. Open a new shell after a PATH change. The `doc` executable is available from arbitrary working directories; no manual venv activation or global pip installation. Update by pulling the desired revision and running `uv tool install --reinstall --no-managed-python .`. Use `--python /absolute/path/to/python3.12` to select a particular existing interpreter. The CLI uses the host's native TLS trust store, with explicitly configured additional CAs allowed. SQLite is included with Python. Optional native extraction tools are installed only for selected capabilities. No separate database, container runtime or persistent process is needed.
 
 `doc init` creates a private state directory in the platform-appropriate application state location, a SQLite registry and a Markdown library at `~/Documents/Docsrc` by default. The user may select another root using `--library`, including their Obsidian vault. Explicit installation paths support multiple independent libraries. Use one default collection (`reference`); create additional domain collections as needed in the same SQLite registry. No connectors or consumers enabled initially.
 
@@ -25,6 +32,8 @@ doc get ...
 The CLI opens the shared core directly when no service is running and exits after its operation. No idle scheduler or HTTP listener is necessary.
 
 ## Use as a service
+
+Install the same CLI as a dedicated unprivileged service user; invoke its installed `doc` executable by absolute path from the service manager. Stop the service before updating its tool installation, then restart it against the same private state/library. No separate server package, shell activation or per-request environment setup is required. Native certificate updates are handled by the host trust store. 
 
 `doc serve` starts the HTTP API and dashboard, defaulting to loopback and port 8765. The dashboard configures connectors, intervals, per-item admission, review, saved history, consumer subscriptions and operational state. Continuous polling and delivery occur only for explicitly enabled instances/subscriptions.
 
@@ -71,3 +80,16 @@ These CLI examples describe the target behavior, not commands guaranteed to work
 ### Consumer subscriptions (U5d)
 
 Create an independent consumer for the authorized collection: `doc --collection biology consumers create etiograph --backfill current` (or `from_now`). It starts paused. Use `consumers list` and `consumers resume SUBSCRIPTION_ID --revision 1`, or the Consumers dashboard page. On required-auth listeners issue an independent token with `consumers token SUBSCRIPTION_ID`; trusted localhost/LAN needs none. Use the [delivery API contract](../docs/DELIVERY.md) for consumer pulls, artifact verification, ACKs and withdrawal/delete notices. Each accepted version commits its delivery event with Save, and consumer availability never blocks saving. Pause subscriptions before collection transfer; event identities and ACKs travel, credentials do not. Consumer-owned copies are not remotely erased. Etiograph's direct research receiver passed its integration gate.
+
+
+### Shell completion
+
+After installing `doc`, enable tab completion once in your shell configuration (after any existing completion initialization). For zsh, add to `~/.zshrc`:
+
+```sh
+autoload -Uz compinit
+compinit
+eval "$(doc completion zsh)"
+```
+
+If your zsh framework already calls `compinit`, only add the last line after it. For Bash, add `eval "$(doc completion bash)"` to `~/.bashrc` (or the startup file sourced by your interactive Bash). Start a new shell or source the configuration. Complete commands, nested subcommands, options, option values and input paths with Tab. Local completion also suggests saved author keys, tags, named destinations and collection IDs; it reads only the selected installation, never retrieves documents, starts the service, or contacts remote hosts. A missing, busy or ambiguous local registry does not block ordinary command completion. Shell registration is explicit; installation never edits shell files.

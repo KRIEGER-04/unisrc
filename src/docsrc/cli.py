@@ -1,9 +1,11 @@
+# PYTHON_ARGCOMPLETE_OK
 """Thin command adapter for offline or service-owned shared-core execution."""
 from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
 import json
+import os
 import re
 from pathlib import Path
 import sqlite3
@@ -11,7 +13,8 @@ import sys
 from uuid import uuid4
 
 from .acquisition.batch import discover, file_request
-from .acquisition.dispatch import UnsupportedProfile, produce, url_profile
+from .acquisition.dispatch import IMPLEMENTED, UnsupportedProfile, produce, url_profile
+from . import completion
 from .core.intake import acquire
 from .core.collections import create_collection, list_collections, local_collection_actor, local_installation_actor, select_collection
 from .core.commands import Actor, CoreError, IntegrityError, IntakeRequest, ReviewCommand, WriterActive
@@ -30,8 +33,8 @@ from .export.service import ExportOptions, prepare_export, commit_checkpoint
 
 
 def filters(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--author",action="append",default=[],help="exact author name or handle; repeatable OR")
-    parser.add_argument("--tag",action="append",default=[],help="tag or ancestor tag; repeatable AND")
+    parser.add_argument("--author",action="append",default=[],help="exact author name or handle; repeatable OR").completer = completion.authors
+    parser.add_argument("--tag",action="append",default=[],help="tag or ancestor tag; repeatable AND").completer = completion.tags
     parser.add_argument("--kind",action="append",choices=KINDS,default=[])
     parser.add_argument("--since",help="inclusive date or year/month")
     parser.add_argument("--until",help="inclusive date or year/month")
@@ -43,10 +46,12 @@ def selection(args: argparse.Namespace) -> Selection:
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="doc")
-    p.add_argument("--installation", type=Path, default=default_state(), help="private state directory")
-    p.add_argument("--destination", help="named remote capture destination; never falls back to the local registry")
-    p.add_argument("--collection", help="domain collection; otherwise infer from the library working directory or sole collection")
+    p.add_argument("--installation", type=Path, default=default_state(), help="private state directory").completer = completion.directories
+    p.add_argument("--destination", help="named remote capture destination; never falls back to the local registry").completer = completion.destinations
+    p.add_argument("--collection", help="domain collection; otherwise infer from the library working directory or sole collection").completer = completion.collections
     commands = p.add_subparsers(dest="command", required=True)
+    shell = commands.add_parser("completion", help="print shell registration for tab completion")
+    shell.add_argument("shell", choices=("zsh", "bash"))
     destinations = commands.add_parser("destinations",help="manage named remote capture destinations")
     destination_actions = destinations.add_subparsers(dest="destination_action",required=True)
     destination_actions.add_parser("list")
@@ -57,7 +62,7 @@ def parser() -> argparse.ArgumentParser:
     connect.add_argument("--token-env",help="environment variable containing a scoped capture token (optional)")
     connect.add_argument("--replace",action="store_true",help="explicitly replace an existing verified destination")
     remove = destination_actions.add_parser("remove")
-    remove.add_argument("name")
+    remove.add_argument("name").completer = completion.destinations
     receipt = commands.add_parser("capture-status",help="check a remote capture receipt")
     receipt.add_argument("capture_id")
     commands.add_parser("retry-remote",help="reconcile or replay the exact pending remote capture")
@@ -72,19 +77,19 @@ def parser() -> argparse.ArgumentParser:
     transfer_actions = transfer.add_subparsers(dest="transfer_action", required=True)
     transfer_actions.add_parser("plan")
     bundle = transfer_actions.add_parser("export")
-    bundle.add_argument("bundle",type=Path)
+    bundle.add_argument("bundle",type=Path).completer = completion.files
     bundle.add_argument("--confirm",required=True,metavar="SNAPSHOT_DIGEST")
     restore = transfer_actions.add_parser("import")
-    restore.add_argument("bundle",type=Path)
-    restore.add_argument("target",type=Path,help="new root containing state/ and library/")
+    restore.add_argument("bundle",type=Path).completer = completion.files
+    restore.add_argument("target",type=Path,help="new root containing state/ and library/").completer = completion.directories
     commit = transfer_actions.add_parser("commit")
-    commit.add_argument("handoff",type=Path,help="JSON result of transfer import")
+    commit.add_argument("handoff",type=Path,help="JSON result of transfer import").completer = completion.files
     activate = transfer_actions.add_parser("activate")
-    activate.add_argument("approval",type=Path,help="JSON result of source transfer commit")
+    activate.add_argument("approval",type=Path,help="JSON result of source transfer commit").completer = completion.files
     abort = transfer_actions.add_parser("abort")
     abort.add_argument("--confirm",required=True,metavar="TRANSFER_ID")
     init = commands.add_parser("init")
-    init.add_argument("--library", type=Path)
+    init.add_argument("--library", type=Path).completer = completion.directories
     serve = commands.add_parser("serve",help="run the authenticated local service")
     serve.add_argument("--port",type=int,default=8765)
     serve.add_argument("--lan",metavar="PRIVATE_IPV4",help="explicitly enable unencrypted HTTP on one trusted private LAN IPv4 interface (no wildcard binding)")
@@ -117,7 +122,7 @@ def parser() -> argparse.ArgumentParser:
     connector_actions.add_parser("catalogue")
     connector_actions.add_parser("export",help="portable JSON definitions; no runtime cursors")
     configure=connector_actions.add_parser("configure")
-    configure.add_argument("file",type=Path,help="one JSON or TOML ScheduleDefinition")
+    configure.add_argument("file",type=Path,help="one JSON or TOML ScheduleDefinition").completer = completion.files
     configure.add_argument("--revision",type=int)
     for action in ("pause","resume","discard-pending"):
         control=connector_actions.add_parser(action)
@@ -128,11 +133,11 @@ def parser() -> argparse.ArgumentParser:
     poll.add_argument("--once",action="store_true",required=True)
     poll.add_argument("connector_id",nargs="?")
     save = commands.add_parser("add", aliases=["stage"], help="acquire and add documents, or privately stage inputs")
-    save.add_argument("inputs", nargs="+")
+    save.add_argument("inputs", nargs="+").completer = completion.files
     profile = save.add_mutually_exclusive_group()
     profile.add_argument("--bookmark", action="store_true")
-    profile.add_argument("--profile", default="auto")
-    save.add_argument("--tag", action="append", default=[])
+    profile.add_argument("--profile", default="auto").completer = completion.choices(("auto", "tweet-author", *sorted(IMPLEMENTED)))
+    save.add_argument("--tag", action="append", default=[]).completer = completion.tags
     save.add_argument("--tags-from-path", action="store_true", help="match selected-root directory names only against approved vocabulary")
     save.add_argument("--reprocess", action="store_true")
     save.add_argument("--resave-deleted",metavar="SOURCE_ID",help="explicitly readmit one known deleted identity as a new source")
@@ -144,10 +149,10 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--language", help="YouTube caption language or local Whisper language (auto by default)")
     save.add_argument("--transcription-model", help="name of the locally configured Whisper model")
     save.add_argument("--continuous-context", action="store_true", help="condition Whisper windows on previous text")
-    save.add_argument("--caption-file", type=Path, help="explicitly supplied WebVTT for one YouTube URL; no retrieval")
+    save.add_argument("--caption-file", type=Path, help="explicitly supplied WebVTT for one YouTube URL; no retrieval").completer = completion.files
     save.add_argument("--caption-kind", choices=("creator", "automatic"), help="provenance of a supplied WebVTT track")
-    save.add_argument("--record-file", type=Path, help="authorized supplied PubMed XML, DOI/Reddit JSON or feed XML; do not retrieve it")
-    save.add_argument("--transcript-file", type=Path, help="authorized supplied podcast text or WebVTT transcript")
+    save.add_argument("--record-file", type=Path, help="authorized supplied PubMed XML, DOI/Reddit JSON or feed XML; do not retrieve it").completer = completion.files
+    save.add_argument("--transcript-file", type=Path, help="authorized supplied podcast text or WebVTT transcript").completer = completion.files
     save.add_argument("--episode", help="podcast episode GUID or permalink in the selected feed")
     save.add_argument("--podcast-transcript", action="store_true", help="retrieve a unique publisher-declared text transcript, never audio")
     timeline = save.add_argument_group("X/Twitter author timeline options (auto-detected profile URLs)")
@@ -181,8 +186,8 @@ def parser() -> argparse.ArgumentParser:
         if action=="acquire":
             operation.add_argument("--allow-hosted-vision",action="store_true")
     inspect = commands.add_parser("inspect", help="inspect local document structure without saving")
-    inspect.add_argument("input", type=Path)
-    inspect.add_argument("--profile", default="auto")
+    inspect.add_argument("input", type=Path).completer = completion.files
+    inspect.add_argument("--profile", default="auto").completer = completion.choices(("auto", *sorted(set(IMPLEMENTED) & {"document","book","website","image","subtitles","audio","video"})))
     inspect.add_argument("--preserve-layout", action="store_true")
     inspect.add_argument("--page-markers", action="store_true")
     inspect.add_argument("--language")
@@ -634,8 +639,16 @@ def execute(library: Library, args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    args = parser().parse_args(argv)
+    command_parser = parser()
+    if "_ARGCOMPLETE" in os.environ:
+        completion.autocomplete(command_parser)
+    args = command_parser.parse_args(argv)
     try:
+        if args.command == "completion":
+            if args.destination is not None or args.collection is not None:
+                raise CoreError("completion does not select a destination or collection")
+            sys.stdout.write(completion.shellcode(args.shell))
+            return 0
         if args.destination is not None or args.command in {"destinations","capture-status","retry-remote","discard-remote"}:
             from .remote_client import execute_remote
             if args.command!="destinations" and args.destination is None:
