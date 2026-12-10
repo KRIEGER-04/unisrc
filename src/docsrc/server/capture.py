@@ -149,7 +149,7 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
             "inputs":["text","explicit_bookmark","browser_snapshot"],
             "acquisition_policies":["none","server_if_allowed"],"retrieval_profiles":profiles[2:],
             "processing_states":["queued","leased","registered","needs_review","needs_reconciliation","failed","dismissed","blocked_clinical"],
-            "stage":True,"assessment":"SourceAssessment/v1","dashboard_path":"/",
+            "stage":True,"tweet_preview":True,"assessment":"SourceAssessment/v1","dashboard_path":"/",
             "limits":{"selection_bytes":65536,"snapshot_bytes":1048576,"request_bytes":MAX_REQUEST,
                       "metadata_fields":20,"image_bytes":MAX_IMAGE}}
 
