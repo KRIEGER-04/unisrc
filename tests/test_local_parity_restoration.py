@@ -58,6 +58,43 @@ class LocalParityRestorationTest(unittest.TestCase):
                 self.assertTrue(plan["can_delete"],plan)
                 delete(lib,LOCAL_OWNER,receipt.source_id,plan["digest"])
 
+    def test_incremental_views_and_verified_sync_conflict_archive(self):
+        from docsrc.core.author_views import inventory, archive_conflicts
+        from docsrc.core.doctor import doctor
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.save(lib,"alice","Alice original",namespace="tweet_status",identity="123")
+            self.save(lib,"bob","Bob original",namespace="tweet_status",identity="124",author="Bob")
+            refresh(lib,"reference",enable=True)
+            entries=inventory(lib,"reference")["files"]
+            alice=next(self.notes/e["path"] for e in entries if "alice-" in e["path"] and e["path"].endswith("2024.md"))
+            bob=next(self.notes/e["path"] for e in entries if "bob-" in e["path"] and e["path"].endswith("2024.md"))
+            old=alice.read_bytes()
+            before=bob.stat()
+            unchanged=refresh(lib,"reference",enable=True)
+            self.assertEqual(unchanged["written"],0)
+            self.assertEqual(unchanged["unchanged"],len(entries))
+            self.save(lib,"alice-next","Alice new",namespace="tweet_status",identity="125")
+            self.assertIn("Alice new",alice.read_text())
+            self.assertEqual((bob.stat().st_ino,bob.stat().st_mtime_ns),(before.st_ino,before.st_mtime_ns))
+            identical=alice.with_name("2024 2.md")
+            identical.write_bytes(alice.read_bytes())
+            stale=alice.with_name("2024 3.md")
+            stale.write_bytes(old)
+            unknown=alice.with_name("unrelated.md")
+            unknown.write_text("personal annotation")
+            report=doctor(lib,LOCAL_OWNER,"reference",deep=True,all_findings=True)
+            self.assertEqual(report["generated_view_sync_copies"],{"identical":1,"divergent":1})
+            self.assertEqual(report["finding_counts"],{"generated_view_sync_conflict":1,"untracked_file":1})
+            archived=archive_conflicts(lib,"reference",self.root/"view-archive")
+            self.assertEqual(archived["archived_conflicts"],2)
+            self.assertFalse(identical.exists())
+            self.assertFalse(stale.exists())
+            self.assertTrue(unknown.exists())
+            self.assertEqual({Path(e["archive"]).read_bytes() for e in archived["files"]},
+                             {old,alice.read_bytes()})
+            self.assertEqual(doctor(lib,LOCAL_OWNER,"reference",deep=True)["finding_counts"],{"untracked_file":1})
+
     def test_author_views_and_external_asset_link(self):
         asset=Artifact("media","photo.png","image/png",b"fixture image")
         body=f"Unique annual tweet body.\n\n![[docsrc-asset:{asset.digest}]]\n"
