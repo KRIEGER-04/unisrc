@@ -8,6 +8,7 @@ import re
 import secrets
 import sqlite3
 import time
+from threading import RLock
 from uuid import uuid4
 
 from docsrc.core.commands import Actor, CoreError
@@ -133,33 +134,40 @@ class Sessions:
         self.credentials = credentials
         self.trusted = trusted
         self.sessions: dict[str,Session] = {}
+        self._lock=RLock()
 
     def start(self, principal: Principal) -> tuple[str,Session]:
         if principal.role!="owner":
             raise AuthorizationError("dashboard requires an owner credential")
         now=time.monotonic()
-        self.sessions={k:v for k,v in self.sessions.items() if v.expires>now}
-        if len(self.sessions)>=MAX_SESSIONS:
-            raise CoreError("session capacity exceeded")
-        token=secrets.token_urlsafe(32)
-        session=Session(principal.credential_id,secrets.token_urlsafe(32),now+SESSION_SECONDS)
-        self.sessions[_digest(token)]=session
+        with self._lock:
+            self.sessions={k:v for k,v in self.sessions.items() if v.expires>now}
+            if len(self.sessions)>=MAX_SESSIONS:
+                raise CoreError("session capacity exceeded")
+            token=secrets.token_urlsafe(32)
+            session=Session(principal.credential_id,secrets.token_urlsafe(32),now+SESSION_SECONDS)
+            self.sessions[_digest(token)]=session
         return token,session
 
-    def authenticate(self, token: str) -> tuple[Principal,Session]:
+    def authenticate(self, token: str, *, credentials: Credentials | None=None) -> tuple[Principal,Session]:
         if not TOKEN.fullmatch(token):
             raise AuthenticationError("session required")
         key=_digest(token)
-        session=self.sessions.get(key)
-        if session is None or session.expires<=time.monotonic():
-            self.sessions.pop(key,None)
-            raise AuthenticationError("session expired")
+        with self._lock:
+            session=self.sessions.get(key)
+            if session is None or session.expires<=time.monotonic():
+                self.sessions.pop(key,None)
+                raise AuthenticationError("session expired")
+        # A reader uses credentials bound to its own WAL snapshot. Never
+        # access the writer's sqlite3 connection from a request thread.
+        credentials=credentials or self.credentials
         if session.credential_id == TRUSTED_OWNER:
             if not self.trusted:
                 raise AuthenticationError("trusted access disabled")
-            return self.credentials.trusted_owner(),session
-        return self.credentials.active(session.credential_id),session
+            return credentials.trusted_owner(),session
+        return credentials.active(session.credential_id),session
 
     def logout(self, token: str) -> None:
         if TOKEN.fullmatch(token):
-            self.sessions.pop(_digest(token),None)
+            with self._lock:
+                self.sessions.pop(_digest(token),None)
