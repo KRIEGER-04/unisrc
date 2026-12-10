@@ -2,7 +2,7 @@
 
 No document bytes are transmitted. Download only fixed public model files from
 a pinned upstream revision, with bounded bytes/deadline and verified weights.
-Never invoke this through implicit HTTP/connector/service acquisition.
+Only invoke on explicit CLI approval or the service's authorized on-demand model policy.
 """
 from __future__ import annotations
 
