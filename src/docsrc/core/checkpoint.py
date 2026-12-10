@@ -235,7 +235,7 @@ def _read_manifest(path: Path) -> dict:
     value=json.loads(read_regular(path,MAX_MANIFEST))
     fields={"format","schema_version","installation_id","created_at","collections","registry",
             "corpus","private_files","stage_directories","author_views","legacy_adopted","digest"}
-    if (not isinstance(value,dict) or set(value)!=fields or value["format"]!=FORMAT
+    if (not isinstance(value,dict) or not fields<=set(value) or set(value)-fields-{"legacy_link_acknowledgements"} or value["format"]!=FORMAT
             or value["schema_version"]!=SCHEMA_VERSION
             or not isinstance(value["installation_id"],str) or not ID.fullmatch(value["installation_id"])
             or type(value["legacy_adopted"]) is not bool
@@ -286,6 +286,22 @@ def _registry_check(path: Path, value: dict):
             raise IntegrityError("checkpoint private-payload manifest differs from database")
         _assert_owned(value["corpus"],owned)
         _assert_views(value["corpus"],value["author_views"])
+        acknowledgements=value.get("legacy_link_acknowledgements",[])
+        if not isinstance(acknowledgements,list):
+            raise IntegrityError("invalid checkpoint legacy link acknowledgements")
+        seen=set()
+        for entry in acknowledgements:
+            if (not isinstance(entry,dict) or set(entry)!={"path","sha256","targets"}
+                    or not isinstance(entry["path"],str) or entry["path"] in seen
+                    or not isinstance(entry["sha256"],str) or not HEX.fullmatch(entry["sha256"])
+                    or not isinstance(entry["targets"],list) or not entry["targets"]
+                    or any(not isinstance(t,str) or not t for t in entry["targets"])):
+                raise IntegrityError("invalid checkpoint legacy link acknowledgement")
+            if not db.execute("""SELECT 1 FROM sources s JOIN artifacts a ON a.version_id=s.current_version_id
+                WHERE s.collection='reference' AND s.visibility='active' AND a.role='markdown'
+                AND a.path=? AND a.sha256=?""",(entry["path"],entry["sha256"])).fetchone():
+                raise IntegrityError("legacy acknowledgement is not bound to current registered note")
+            seen.add(entry["path"])
         missing=db.execute("""SELECT count(*) FROM sources s
             LEFT JOIN library_catalog c ON c.source_id=s.id AND c.version_id=s.current_version_id
             WHERE s.visibility='active' AND c.source_id IS NULL""").fetchone()[0]
@@ -338,6 +354,15 @@ def create(library: Library) -> dict:
                "registry":_hash_file(dbpath),"corpus":before,"private_files":private,
                "stage_directories":dirs,"author_views":views,
                "legacy_adopted":os.path.lexists(installation.state/"legacy-adoption-reference.json")}
+        from .legacy_cleanup import acknowledgements
+        active={(r["path"],r["sha256"]) for r in library.db.execute("""SELECT a.path,a.sha256
+            FROM sources s JOIN artifacts a ON a.version_id=s.current_version_id
+            WHERE s.collection='reference' AND s.visibility='active' AND a.role='markdown'""")}
+        acks=[{"path":path,"sha256":digest,"targets":sorted(targets)}
+              for (path,digest),targets in sorted(acknowledgements(library).items())
+              if (path,digest) in active and targets]
+        if acks:
+            value["legacy_link_acknowledgements"]=acks
         value["digest"]=_digest(value)
         counts=_registry_check(dbpath,value)
         if _corpus(vault,collections)!=before:
@@ -444,6 +469,10 @@ def restore(vault: Path,state: Path,*,confirm: str,private_state: Path|None=None
             _check_registry(db)
         for name,views in value["author_views"].items():
             write_new(staged/("author-views-"+name+".json"),_json(views))
+        if value.get("legacy_link_acknowledgements"):
+            from .legacy_cleanup import ACK_FILE, ACK_FORMAT
+            write_new(staged/ACK_FILE,_json({"format":ACK_FORMAT,"installation_id":value["installation_id"],
+                                           "notes":value["legacy_link_acknowledgements"]}))
         if value["legacy_adopted"]:
             write_new(staged/"legacy-adoption-reference.json",
                       _json({"format":"DocsrcRestoredLegacyAdoption/v1","checkpoint_digest":value["digest"]}))
