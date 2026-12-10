@@ -98,7 +98,7 @@ class ImageCapture(Strict):
     content_base64: str=Field(max_length=11*1024**2)
     handling_intent: Literal["retain","stage"]="stage"
     profile: Literal["image","tweet-screenshot","clipping"]="image"
-    vision_model: str | None=Field(default=None,max_length=150)
+    vision_model: str | None=Field(default=None,max_length=557)
 
 
 def _uuid(value: str) -> str:
