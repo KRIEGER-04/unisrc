@@ -144,6 +144,9 @@ def run(args, *, invoke=_invoke, provider=infer) -> dict:
         if completion["state"] != "succeeded":
             return {"collection": collection, "batches": batches, "failed_job": job_id,
                     "error_code": completion["error_code"], "oversized": oversized}
+        if completion["indexed"] == 0:
+            # A section is not a completed source. Never publish partial tags.
+            continue
         publication = invoke(state, collection, ["publish", *fence, "--limit", str(args.max_documents)])
         completion["publication"] = publication
         if publication["failures"]:

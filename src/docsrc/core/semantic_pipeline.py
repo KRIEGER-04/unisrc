@@ -8,7 +8,8 @@ from uuid import uuid4
 from docsrc.export.corpus import clean_tweet_body, strip_markdown_frontmatter, sx_tokens
 from .catalog import Catalog, Selection
 from .commands import Actor, Conflict, CoreError, IntegrityError
-from .semantic import Taxonomy, Topic, validate_batch
+from .semantic import MAX_DOCUMENT_TOPICS, Taxonomy, Topic, validate_batch
+from . import semantic_sections as sections
 from .semantic_registry import MAX_BATCH, MAX_TOPICS, SemanticRegistry
 from .semantic_provider import parse_model
 
@@ -31,6 +32,11 @@ used by at least one document or its assigned descendants. Propose no more than
 32 new topics in a batch. Do not rename, remove, or redefine existing topics.
 Use concise single-line summaries of what the actual source argues; respect
 uncertainty, quoted material and coverage. Never invent source IDs or citations.
+For a document carrying section_start, section_end, and total_chars, classify
+only the supplied section, not the absent parts of the document. For a document
+with section_summaries, synthesize one short overall summary using all supplied
+section summaries. In that synthesis mode return topics: [] and new_topics: [];
+the system combines the already verified section topic memberships itself.
 Return only the requested JSON object, no Markdown or explanations."""
 
 
@@ -78,12 +84,66 @@ def discovery_response(response: object, expected: tuple[str, ...],
     return tuple(additions), output
 
 
+def _prompt_tokens(payload: dict) -> int:
+    return sx_tokens(SYSTEM) + sx_tokens(_json(payload)) + 256
+
+
+def _long_payload(db, collection: str, source_id: str, doc: dict,
+                  topics: list[dict], budget: int) -> tuple[dict | None, sections.Section | None, str | None]:
+    body = doc["text"]
+    version = doc["version_id"]
+    body_digest = sections.digest(body)
+    rows = sections.progress(db,collection,source_id,version)
+    start = rows[-1]["end_char"] if rows else 0
+    if rows and (rows[0]["body_sha256"],rows[0]["total_chars"]) != (body_digest,len(body)):
+        raise IntegrityError("verified source body differs from section progress")
+    if start == len(body):
+        ids = sections.memberships(db,collection,source_id,version)
+        if len(ids) > MAX_DOCUMENT_TOPICS:
+            return None,None,"consolidate_topics"
+        final = {k:v for k,v in doc.items() if k != "text"}
+        final["section_summaries"] = [r["summary"] for r in rows]
+        payload = {"topics": [], "documents": [final]}
+        if _prompt_tokens(payload) > budget:
+            return None,None,"section_summary_budget"
+        return payload,sections.Section("final",body_digest,len(body),start,start),None
+    if len(rows) >= sections.MAX_SECTIONS:
+        return None,None,"section_count_limit"
+
+    def payload_for(end: int) -> dict:
+        item = {**doc,"text":body[start:end],"section_start":start,
+                "section_end":end,"total_chars":len(body)}
+        return {"topics":topics,"documents":[item]}
+
+    # Binary search only a bounded candidate span: even one-byte ASCII text
+    # costs at least one estimated token per three bytes. Never silently cut
+    # source text out of a completed classification.
+    low, high = start + 1, min(len(body),start + budget*3)
+    upper = start
+    while low <= high:
+        mid = (low+high)//2
+        if _prompt_tokens(payload_for(mid)) <= budget:
+            upper = mid
+            low = mid+1
+        else:
+            high = mid-1
+    if upper == start:
+        return None,None,"section_input_budget"
+    end = sections.natural_end(body,start,upper)
+    payload = payload_for(end)
+    if _prompt_tokens(payload) > budget:
+        # A different number of digits in section_end can affect the estimate.
+        end = upper
+        payload = payload_for(end)
+    return payload,sections.Section("section",body_digest,len(body),start,end),None
+
+
 def prepare(library, actor: Actor, collection: str, selection: Selection, model: str, *,
             max_input_tokens: int, max_documents: int = 64) -> dict:
     """Select verified full bodies, then durably claim their exact versions.
 
-    No provider call while holding the writer. Long sources that cannot fit a
-    complete batch are explicitly returned as blocked, never truncated.
+    No provider call while holding the writer. Oversized sources are processed
+    as contiguous resumable sections after ordinary documents in the selection.
     """
     parse_model(model)
     if (type(max_input_tokens) is not int or not MIN_INPUT_TOKENS <= max_input_tokens <= MAX_INPUT_TOKENS
@@ -104,11 +164,13 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
     topics = [{"path": t.path, "label": t.label, "description": t.description, "aliases": list(t.aliases)}
               for t in sorted(taxonomy.by_id.values(), key=lambda t: t.path)]
     payload = {"topics": topics, "documents": []}
-    base = sx_tokens(SYSTEM) + sx_tokens(_json(payload)) + 256
+    base = _prompt_tokens(payload)
     if base >= max_input_tokens:
         raise CoreError("taxonomy alone exceeds input budget; consolidate or increase budget")
     estimated = base
     blocked = []
+    long_candidate = None
+    section = None
     examined = 0
     offset = 0
     stop = False
@@ -126,9 +188,17 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
             doc = {"version_id": row["version_id"], "kind": row["kind"], "coverage": row["coverage"],
                    "title": row["metadata"]["title"], "date": row["date_key"], "text": body}
             tokens = sx_tokens(_json(doc)) + 16
-            if base + tokens > max_input_tokens:
+            has_progress = bool(sections.progress(library.db,collection,row["source_id"],row["version_id"]))
+            if base + tokens > max_input_tokens or has_progress:
+                if long_candidate is None:
+                    candidate, part, reason = _long_payload(library.db,collection,row["source_id"],doc,topics,max_input_tokens)
+                    if candidate is not None:
+                        long_candidate = (candidate, part)
+                else:
+                    reason = None
                 if len(blocked) < 100:
-                    blocked.append({"version_id": row["version_id"], "estimated_tokens": tokens})
+                    blocked.append({"version_id": row["version_id"], "estimated_tokens": tokens,
+                                    "reason": reason or "deferred_sections"})
                 continue
             if estimated + tokens > max_input_tokens:
                 stop = True
@@ -139,18 +209,23 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
                 stop = True
                 break
         offset += len(rows)
+    if not payload["documents"] and long_candidate is not None:
+        payload, section = long_candidate
+        estimated = _prompt_tokens(payload)
+        blocked = [item for item in blocked if item["version_id"] != payload["documents"][0]["version_id"]]
     documents = payload["documents"]
     info = {"installation_id": library.installation.id, "collection": collection,
             "oversized": blocked, "examined": examined, "scan_limited": examined >= MAX_SCAN}
     if not documents:
         return {**info, "batch": None}
     # Verify against the actual serialized prompt, including JSON overhead.
-    if sx_tokens(SYSTEM) + sx_tokens(_json(payload)) + 256 > max_input_tokens:
+    if _prompt_tokens(payload) > max_input_tokens:
         raise IntegrityError("semantic payload exceeded budget")
     if not revision:
         revision = reg.replace_taxonomy(actor, collection, 0, Taxonomy(()))
-    batch = reg.claim(actor, collection, revision, tuple(d["version_id"] for d in documents), model)
-    return {**info, "batch": asdict(batch), "payload": payload, "estimated_input_tokens": estimated}
+    batch = reg.claim(actor, collection, revision, tuple(d["version_id"] for d in documents), model,section=section)
+    return {**info, "batch": asdict(batch), "payload": payload, "estimated_input_tokens": estimated,
+            "section": asdict(section) if section is not None else None}
 
 
 def complete(library, actor: Actor, collection: str, job_id: str, envelope: object) -> dict:
@@ -179,7 +254,10 @@ def complete(library, actor: Actor, collection: str, job_id: str, envelope: obje
     except (ValueError, TypeError):
         reg.fail(actor, collection, job_id, "invalid_response")
         return {"state": "failed", "job_id": job_id, "error_code": "invalid_response"}
-    return {"state": "succeeded", "job_id": job_id, "indexed": count, "new_topics": len(additions)}
+    part = library.db.execute("SELECT mode,end_char,total_chars FROM semantic_sections WHERE collection=? AND job_id=?",
+                              (collection,job_id)).fetchone()
+    return {"state": "succeeded", "job_id": job_id, "indexed": count, "new_topics": len(additions),
+            **({"section":dict(part)} if part is not None else {})}
 
 
 def publish_pending(library, actor: Actor, collection: str, *, limit: int = 128) -> dict:

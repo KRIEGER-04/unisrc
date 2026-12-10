@@ -138,6 +138,36 @@ CREATE TABLE IF NOT EXISTS semantic_job_items (
     FOREIGN KEY (source_id,version_id) REFERENCES versions(source_id,id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS semantic_jobs_by_source ON semantic_job_items(collection,source_id,job_id);
+
+-- Completed ranges are local semantic derivatives, not delivery artifacts.
+CREATE TABLE IF NOT EXISTS semantic_sections (
+    collection TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('section','final')),
+    body_sha256 TEXT NOT NULL,
+    total_chars INTEGER NOT NULL CHECK (total_chars > 0),
+    start_char INTEGER NOT NULL CHECK (start_char >= 0),
+    end_char INTEGER NOT NULL CHECK (end_char <= total_chars AND end_char >= start_char),
+    summary TEXT,
+    PRIMARY KEY (collection,job_id),
+    FOREIGN KEY (collection,job_id,source_id) REFERENCES semantic_job_items(collection,job_id,source_id) ON DELETE CASCADE,
+    FOREIGN KEY (source_id,version_id) REFERENCES versions(source_id,id) ON DELETE CASCADE,
+    CHECK ((mode='section' AND start_char<end_char) OR
+           (mode='final' AND start_char=end_char AND end_char=total_chars))
+);
+CREATE INDEX IF NOT EXISTS semantic_sections_source
+    ON semantic_sections(collection,source_id,version_id,start_char);
+CREATE TABLE IF NOT EXISTS semantic_section_topics (
+    collection TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    topic_id TEXT NOT NULL,
+    PRIMARY KEY (collection,job_id,topic_id),
+    FOREIGN KEY (collection,job_id) REFERENCES semantic_sections(collection,job_id) ON DELETE CASCADE,
+    FOREIGN KEY (collection,topic_id) REFERENCES semantic_topics(collection,id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS semantic_classifications (
     collection TEXT NOT NULL,
     source_id TEXT NOT NULL,
@@ -197,6 +227,7 @@ BEGIN
     WHERE collection=NEW.collection AND state='running' AND id IN (
         SELECT job_id FROM semantic_job_items WHERE collection=NEW.collection AND source_id=NEW.id
     );
+    DELETE FROM semantic_sections WHERE collection=NEW.collection AND source_id=NEW.id;
     DELETE FROM semantic_classifications WHERE collection=NEW.collection AND source_id=NEW.id;
 END;
 

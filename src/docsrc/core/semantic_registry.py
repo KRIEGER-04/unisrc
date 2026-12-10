@@ -16,6 +16,7 @@ from uuid import uuid4
 from .collections import require_collection_writable
 from .commands import Actor, Conflict, CoreError
 from .semantic import Classification, Taxonomy, Topic, validate_batch
+from . import semantic_sections as sections
 
 MAX_TOPICS = 2048
 MAX_BATCH = 128
@@ -87,8 +88,9 @@ class SemanticRegistry:
                            (collection,)).fetchone():
             raise Conflict("settle the running semantic batch before changing taxonomy")
         for topic_id in removed - set(merges):
-            if self.db.execute("SELECT 1 FROM semantic_topic_assignments WHERE collection=? AND topic_id=? LIMIT 1",
-                               (collection, topic_id)).fetchone():
+            if self.db.execute("""SELECT 1 FROM semantic_topic_assignments WHERE collection=? AND topic_id=?
+                UNION ALL SELECT 1 FROM semantic_section_topics WHERE collection=? AND topic_id=? LIMIT 1""",
+                (collection, topic_id, collection, topic_id)).fetchone():
                 raise Conflict("assigned topic needs an explicit merge target")
         with self.db:
             self.db.execute("""INSERT INTO semantic_taxonomies(collection,revision) VALUES (?,?)
@@ -106,12 +108,16 @@ class SemanticRegistry:
                 self.db.execute("""INSERT OR IGNORE INTO semantic_topic_assignments(collection,source_id,topic_id)
                     SELECT collection,source_id,? FROM semantic_topic_assignments
                     WHERE collection=? AND topic_id=?""", (target, collection, source))
+                self.db.execute("""INSERT OR IGNORE INTO semantic_section_topics(collection,job_id,topic_id)
+                    SELECT collection,job_id,? FROM semantic_section_topics
+                    WHERE collection=? AND topic_id=?""", (target, collection, source))
             self.db.executemany("DELETE FROM semantic_topics WHERE collection=? AND id=?",
                                 ((collection, topic_id) for topic_id in sorted(removed)))
         return revision + 1
 
     def claim(self, actor: Actor, collection: str, expected_revision: int,
-              version_ids: tuple[str, ...], model: str, *, refresh: bool = False) -> Batch:
+              version_ids: tuple[str, ...], model: str, *, refresh: bool = False,
+              section: sections.Section | None = None) -> Batch:
         """Durably claim an exact bounded set before any external model call."""
         self._write(actor, collection)
         if (not isinstance(version_ids, tuple) or not 1 <= len(version_ids) <= MAX_BATCH
@@ -139,6 +145,14 @@ class SemanticRegistry:
                 (collection, source["id"], version_id)).fetchone():
                 raise Conflict("source already indexed; refresh must be explicit")
             items.append((source["id"], version_id, ordinal))
+        if section is not None:
+            if len(items) != 1 or refresh:
+                raise ValueError("section jobs require one unindexed source")
+            sections.require_next(sections.progress(self.db, collection, items[0][0], version_ids[0]), section)
+        else:
+            for source_id, version_id, _ in items:
+                if sections.progress(self.db, collection, source_id, version_id):
+                    raise Conflict("resume existing section progress rather than reclassifying the document")
         batch = Batch(uuid4().hex, collection, revision, model.strip(), version_ids)
         with self.db:
             self.db.execute("""INSERT INTO semantic_jobs
@@ -146,6 +160,11 @@ class SemanticRegistry:
                 (collection, batch.id, revision, batch.model, _now()))
             self.db.executemany("INSERT INTO semantic_job_items VALUES (?,?,?,?,?)",
                                 ((collection, batch.id, *item) for item in items))
+            if section is not None:
+                self.db.execute("""INSERT INTO semantic_sections(collection,job_id,source_id,version_id,
+                    mode,body_sha256,total_chars,start_char,end_char) VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (collection,batch.id,items[0][0],version_ids[0],section.mode,section.body_sha256,
+                     section.total_chars,section.start,section.end))
         return batch
 
     def _running(self, collection: str, job_id: str):
@@ -179,6 +198,21 @@ class SemanticRegistry:
             raise ValueError("invalid semantic taxonomy additions")
         combined = Taxonomy((*taxonomy.by_id.values(), *additions))
         results = validate_batch(response, expected, combined)
+        section_row = self.db.execute("SELECT * FROM semantic_sections WHERE collection=? AND job_id=?",
+                                      (collection, job_id)).fetchone()
+        if section_row is not None:
+            if len(items) != 1 or (section_row["source_id"],section_row["version_id"]) != (items[0]["source_id"],expected[0]):
+                raise Conflict("semantic section claim does not match source")
+            section = sections.Section(section_row["mode"],section_row["body_sha256"],
+                        section_row["total_chars"],section_row["start_char"],section_row["end_char"])
+            sections.require_next(sections.progress(self.db,collection,items[0]["source_id"],expected[0]),section)
+            if section.mode == "final":
+                if additions or results[0].topic_ids:
+                    raise ValueError("section synthesis must not change topic membership")
+                all_topics = sections.memberships(self.db,collection,items[0]["source_id"],expected[0])
+                results = (Classification(expected[0],all_topics,results[0].summary),)
+        elif any(sections.progress(self.db,collection,item["source_id"],item["version_id"]) for item in items):
+            raise Conflict("source has unfinished section progress")
         with self.db:
             if additions:
                 for topic in additions:
@@ -189,6 +223,14 @@ class SemanticRegistry:
                 # Adding topics cannot invalidate an unchanged published note.
                 self.db.execute("""UPDATE semantic_note_projections SET taxonomy_revision=?
                     WHERE collection=? AND taxonomy_revision=?""", (revision + 1, collection, revision))
+            if section_row is not None and section_row["mode"] == "section":
+                result = results[0]
+                self.db.execute("UPDATE semantic_sections SET summary=? WHERE collection=? AND job_id=?",
+                                (result.summary,collection,job_id))
+                self.db.executemany("INSERT INTO semantic_section_topics VALUES (?,?,?)",
+                                    ((collection,job_id,t) for t in result.topic_ids))
+                results = ()
+                items = ()
             for item, result in zip(items, results, strict=True):
                 source_id = item["source_id"]
                 self.db.execute("DELETE FROM semantic_topic_assignments WHERE collection=? AND source_id=?",
@@ -278,7 +320,12 @@ class SemanticRegistry:
         usage = dict(self.db.execute("""SELECT sum(input_tokens) AS input_tokens,sum(output_tokens) AS output_tokens,
             sum(cost) AS reported_cost,count(input_tokens) AS measured_batches,count(cost) AS priced_batches
             FROM semantic_jobs WHERE collection=? AND state='succeeded'""",(collection,)).fetchone())
-        return {"taxonomy_revision": revision, "topics": len(taxonomy.by_id),
+        section_counts = dict(self.db.execute("""SELECT count(*) AS completed_sections,
+            count(DISTINCT CASE WHEN c.source_id IS NULL THEN p.source_id END) AS partial_sources
+            FROM semantic_sections p JOIN semantic_jobs j ON (j.collection,j.id)=(p.collection,p.job_id)
+            LEFT JOIN semantic_classifications c ON (c.collection,c.source_id,c.version_id)=(p.collection,p.source_id,p.version_id)
+            WHERE p.collection=? AND p.mode='section' AND j.state='succeeded'""",(collection,)).fetchone())
+        return {"taxonomy_revision": revision, "topics": len(taxonomy.by_id), **section_counts,
                 "active_sources": total, "indexed": indexed, "unindexed": total - indexed,
                 "published": published, "current_projections": current, "stale_projections": published-current,
                 "pending_publication": indexed-current, "publication_intents": intents,

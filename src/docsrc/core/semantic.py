@@ -9,6 +9,7 @@ import unicodedata
 _ID = re.compile(r"[0-9a-f]{32}\Z")
 _PATH = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*(?:/[a-z0-9]+(?:-[a-z0-9]+)*)*\Z")
 SUMMARY_FIELD = "docsrc_semantic_summary"
+MAX_DOCUMENT_TOPICS = 128
 
 
 def _text(value: str, limit: int) -> str:
@@ -91,7 +92,7 @@ class Classification:
     def __post_init__(self) -> None:
         if not isinstance(self.version_id, str) or not _ID.fullmatch(self.version_id):
             raise ValueError("invalid source version ID")
-        if (not isinstance(self.topic_ids, tuple) or len(self.topic_ids) > 64
+        if (not isinstance(self.topic_ids, tuple) or len(self.topic_ids) > MAX_DOCUMENT_TOPICS
                 or any(not isinstance(t, str) or not _ID.fullmatch(t) for t in self.topic_ids)
                 or len(set(self.topic_ids)) != len(self.topic_ids)):
             raise ValueError("invalid or duplicate topic assignments")
