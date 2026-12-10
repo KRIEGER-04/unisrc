@@ -16,7 +16,7 @@ Optional per-collection library organization, independent of admission classific
 2a. Registry state (implemented): schema v14, collection-owned taxonomy, version-bound classifications, memberships, durable single-batch claim/commit/cancel/fail, exact taxonomy revision and job fences, explicit merge/remap without reclassification, source-change/withdrawal invalidation, scoped transfer, checkpoint quiescence, and registry-level status and topic membership queries. The registry does not call a model or modify accepted bytes. Existing v13 registries fail closed; no automatic upgrade is included.
 2b. Registry/publication (implemented core, qualification pending): registered visible projection at the original note path; adjacent hidden exact accepted snapshot; durable publish/restore intents and explicit recovery; no source-version or delivery event creation. New accepted revisions and withdrawal restore the original note before the ordinary lifecycle; deletion confirmation includes both owned files. Catalog and exports distinguish visible path from accepted artifact hash, author views retain stable links, and transfer/checkpoint/doctor/prune inventory recognizes both files. Status distinguishes stale and unpublished projections. Legacy link-repair maintenance currently requires restored projections. Deployment still requires the operator-approved safe v13 upgrade and end-to-end qualification.
 3a. Indexing (implemented CLI foundation): explicitly authorized text-only OpenAI or OpenRouter API calls, bounded batches that discover topics and summarize together, exact current-version selection, validation and atomic addition of new topics and assignments. No model tools or direct vault access. Incremental runs select only unindexed current versions, record reported usage/cost, never retry an uncertain call, and publish native tags separately. The invoking CLI performs inference without the writer lock, using the existing local CLI/socket for prepare/complete/publish. Oversized sources are processed in resumable contiguous sections; only fully covered sources receive document-level tags and a final synthesis. A Codex CLI adapter is deferred until it can be isolated from the private vault and host files. No live provider qualification yet.
-3b. Taxonomy consolidation (implemented): one explicitly authorized taxonomy-only model job proposes conservative equivalent-topic merges; proposals are stored for digest-confirmed review, preserve surviving stable IDs and aliases, and atomically remap both document and section memberships. No rereading source text, no reclassification, and no downstream deliveries. Stale proposals cannot apply. Remaining indexing: selective reclassification, reuse across metadata-only source revisions, persistent scheduling/pause and retry controls. Do not trigger indexing on enrichment.
+3b. Taxonomy consolidation (implemented): one explicitly authorized taxonomy-only model job proposes conservative equivalent-topic merges; proposals are stored for digest-confirmed review, preserve surviving stable IDs and aliases, and atomically remap both document and section memberships. No rereading source text, no reclassification, and no downstream deliveries. Stale proposals cannot apply. Remaining indexing: selective reclassification and reuse across metadata-only source revisions. Automatic incremental scheduling is opt-in and persisted per collection (3c). Do not trigger indexing on enrichment.
 4. Retrieval: extend doc get/search with author, topic, date and collection filters, descendant expansion, taxonomy aliases/definitions, summary and full-text search union, deduplicated verified source export with citations and truthful indexing coverage/omissions. Preserve lexical fallback. Remote get/search via scoped read-only authorization and the existing named destination identity fence; no capture-token escalation. No mandatory query-time inference.
 5. Views: extend the existing generated-file manifest mechanism; author-specific views/authors/<author>/topics/ and collection views/topics/ contain linked summaries, dates and counts. Optional on-demand cited LLM dossier synthesis keyed by source version set and generation. Regenerate navigation deterministically, mark syntheses stale after additions, remove revoked-source material. Avoid rewriting unaffected pages.
 6. Dashboard: index and research section, per-collection and per-author progress (indexed/pending/failed/outdated), taxonomy, configured model, token/cost data when reported, build/pause/retry/refresh, corpus export and dossier generation.
@@ -32,7 +32,30 @@ Configure the provider credential in the local process environment (OPENAI_API_K
 
 Run these commands on the machine hosting the installation, including while doc serve is active. The provider call happens in the invoking CLI process, outside the service writer. Subsequent runs select only unindexed accepted versions. Each batch has bounded input/output and document counts. Oversized sources use exact contiguous section ranges and persist completed section summaries and topic memberships. A final summary call uses section summaries, while the program unions all section topics; no partial document is published. Completed ranges are not repeated after restart. A too-small final summary budget, section-count limit or excessive topic union is reported instead of silently dropping content. Increase the input budget or consolidate topics as indicated. Reported token usage and costs are incomplete when a provider omits them or an attempt fails.
 
-If a process stops with a running job, inspect status and explicitly settle the named job with index cancel JOB_ID --expect-installation INSTALLATION_ID before a new attempt. Use index publish to retry note publication without another inference. No continuous scheduling or remote dashboard controls yet.
+If a process stops with a running job, inspect status and explicitly settle the named job with index cancel JOB_ID --expect-installation INSTALLATION_ID before a new attempt. Use index publish to retry note publication without another inference. Automatic scheduling is available through the service; remote dashboard controls remain outstanding.
+
+## Automatic incremental indexing
+
+Configure a paused schedule with an explicit source filter (or --all), model,
+batch limits, UTC daily attempt budget and minimum interval. Resume with the
+current revision and explicit hosted consent. The service process must have
+the corresponding provider credential in its own environment.
+
+    doc --collection finance index schedule --author @haremfinacer --model openai:MODEL --max-batches-per-day 10
+    doc --collection finance index status
+    doc --collection finance index resume --revision 1 --allow-hosted
+    doc --collection finance index pause --revision 2
+
+Only doc serve runs automatic indexing; a single daemon worker performs model
+inference without the SQLite writer connection. The writer atomically reserves
+a batch and its daily attempt before launching the request. Completed sources
+are skipped; unfinished sections resume at their next range. Failure pauses the
+schedule. Resume explicitly to retry; no automatic retry of a failed or uncertain
+hosted call. Pause fences an in-flight response but cannot retract a request
+already sent to the provider. Interrupted scheduled requests pause on restart.
+The daily limit bounds attempted batches, not dollars or exact model tokens.
+Collection transfer requires a paused schedule; checkpoint restoration pauses
+all automatic indexing. Credentials are never stored in the registry.
 
 ## Taxonomy consolidation
 

@@ -48,7 +48,7 @@ DIRECT = (
     "capture_requests", "connector_instances", "delivery_events",
     "consumer_subscriptions", "consumer_deliveries",
     "semantic_taxonomies", "semantic_topics", "semantic_jobs", "semantic_job_items",
-    "semantic_taxonomy_proposals",
+    "semantic_taxonomy_proposals", "semantic_schedules",
     "semantic_classifications", "semantic_topic_assignments", "semantic_sections", "semantic_section_topics",
     "semantic_note_projections", "semantic_note_intents",
 )
@@ -125,6 +125,8 @@ def _check_quiescent(db: sqlite3.Connection, collection: str) -> list[str]:
          "pause all consumer subscriptions before transfer"),
         ("SELECT 1 FROM consumer_deliveries WHERE collection=? AND state='leased'",
          "clear consumer leases before transfer"),
+        ("SELECT 1 FROM semantic_schedules WHERE collection=? AND enabled=1",
+         "pause automatic semantic indexing before transfer"),
         ("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
          "settle running semantic batch before transfer"),
         ("SELECT 1 FROM review_requests WHERE collection=? AND status='pending'",

@@ -103,6 +103,9 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         # Only explicitly enabled connectors are due. No new provider work
         # occurs merely because an installation exists.
         scheduler=Scheduler(lib)
+        from docsrc.core.semantic_schedule import Scheduler as SemanticScheduler,recover_interrupted
+        recover_interrupted(db)
+        semantic_scheduler=SemanticScheduler(lib)
         credentials=Credentials(db)
         app=Application(lib,credentials,Sessions(credentials,trusted=authentication=="trusted"),
                         uuid4().hex,secrets.token_urlsafe(32),authentication)
@@ -156,6 +159,12 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                         except (CoreError,OSError,ValueError,sqlite3.Error):
                             # A core recovery or lease conflict must not kill
                             # the local service; operation state stays visible.
+                            pass
+                        try:
+                            semantic_scheduler.tick()
+                        except (CoreError,OSError,ValueError,sqlite3.Error):
+                            # The durable job/schedule remains visible; never
+                            # repeat an uncertain hosted call.
                             pass
                         next_poll=time.monotonic()+1
         finally:

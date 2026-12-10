@@ -124,6 +124,33 @@ CREATE TABLE IF NOT EXISTS semantic_jobs (
     CHECK ((state='running') = (finished_at IS NULL)),
     CHECK ((state IN ('failed','cancelled')) = (error_code IS NOT NULL))
 );
+
+-- Hosted scheduling is disabled until explicitly resumed by an owner.
+CREATE TABLE IF NOT EXISTS semantic_schedules (
+    collection TEXT PRIMARY KEY REFERENCES collections(id),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
+    model TEXT NOT NULL,
+    selector TEXT NOT NULL,
+    interval_seconds INTEGER NOT NULL CHECK (interval_seconds BETWEEN 10 AND 86400),
+    max_input_tokens INTEGER NOT NULL CHECK (max_input_tokens BETWEEN 4000 AND 100000),
+    max_output_tokens INTEGER NOT NULL CHECK (max_output_tokens BETWEEN 1024 AND 16384),
+    max_documents INTEGER NOT NULL CHECK (max_documents BETWEEN 1 AND 128),
+    max_batches_per_day INTEGER NOT NULL CHECK (max_batches_per_day BETWEEN 1 AND 100),
+    usage_day TEXT,
+    attempts_today INTEGER NOT NULL DEFAULT 0 CHECK (attempts_today >= 0),
+    due_at TEXT,
+    active_job_id TEXT,
+    last_job_id TEXT,
+    last_status TEXT NOT NULL CHECK (last_status IN ('configured','paused','ready','running',
+        'idle','succeeded','budget_exhausted','manual_job','source_changed','interrupted',
+        'provider_error','invalid_response','prepare_failed','publication_failed','blocked_sources','missing_credential')),
+    FOREIGN KEY (collection,active_job_id) REFERENCES semantic_jobs(collection,id),
+    FOREIGN KEY (collection,last_job_id) REFERENCES semantic_jobs(collection,id),
+    CHECK ((enabled=1 AND due_at IS NOT NULL) OR (enabled=0 AND due_at IS NULL AND active_job_id IS NULL))
+);
+CREATE INDEX IF NOT EXISTS semantic_schedules_due ON semantic_schedules(enabled,due_at,collection);
+
 CREATE TABLE IF NOT EXISTS semantic_taxonomy_proposals (
     collection TEXT NOT NULL,
     job_id TEXT NOT NULL,

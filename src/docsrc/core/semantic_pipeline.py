@@ -139,7 +139,8 @@ def _long_payload(db, collection: str, source_id: str, doc: dict,
 
 
 def prepare(library, actor: Actor, collection: str, selection: Selection, model: str, *,
-            max_input_tokens: int, max_documents: int = 64) -> dict:
+            max_input_tokens: int, max_documents: int = 64,
+            schedule: tuple[int,str] | None = None) -> dict:
     """Select verified full bodies, then durably claim their exact versions.
 
     No provider call while holding the writer. Oversized sources are processed
@@ -223,7 +224,7 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
         raise IntegrityError("semantic payload exceeded budget")
     if not revision:
         revision = reg.replace_taxonomy(actor, collection, 0, Taxonomy(()))
-    batch = reg.claim(actor, collection, revision, tuple(d["version_id"] for d in documents), model,section=section)
+    batch = reg.claim(actor, collection, revision, tuple(d["version_id"] for d in documents), model,section=section,schedule=schedule)
     return {**info, "batch": asdict(batch), "payload": payload, "estimated_input_tokens": estimated,
             "section": asdict(section) if section is not None else None}
 

@@ -1,0 +1,281 @@
+"""Opt-in automatic semantic indexing under the existing service writer.
+
+One bounded daemon worker makes text-only inference requests. It receives
+plain in-memory payloads, never a Library/SQLite connection. The service's
+original writer prepares, fences, commits and publishes all results.
+"""
+from __future__ import annotations
+
+from concurrent.futures import Future
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+import json
+import sqlite3
+from threading import Thread
+
+from .catalog import Selection
+from .collections import local_collection_actor, require_collection_writable
+from .commands import Actor, Conflict, CoreError
+from . import semantic_pipeline as pipeline
+from .semantic_provider import infer, key_for, parse_model
+from .semantic_registry import SemanticRegistry
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _stamp(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _write(db: sqlite3.Connection, actor: Actor, collection: str) -> None:
+    actor.require(collection, save=True)
+    if not actor.can_manage_identity:
+        raise CoreError("semantic schedule requires owner access")
+    require_collection_writable(db, collection)
+
+
+def status(db: sqlite3.Connection, actor: Actor, collection: str) -> dict | None:
+    actor.require(collection)
+    row = db.execute("SELECT * FROM semantic_schedules WHERE collection=?", (collection,)).fetchone()
+    if row is None:
+        return None
+    return {**dict(row), "enabled": bool(row["enabled"]), "selector": json.loads(row["selector"])}
+
+
+def configure(db: sqlite3.Connection, actor: Actor, collection: str, expected_revision: int,
+              selection: Selection, model: str, *, all_sources: bool = False,
+              interval_seconds: int = 60, max_input_tokens: int = 40000,
+              max_output_tokens: int = 16384, max_documents: int = 64,
+              max_batches_per_day: int = 10) -> dict:
+    _write(db, actor, collection)
+    parse_model(model)
+    if (selection == Selection()) != all_sources:
+        raise ValueError("explicitly select --all or at least one source filter, not both")
+    for value, low, high in ((interval_seconds, 10, 86400), (max_input_tokens, 4000, 100000),
+                             (max_output_tokens, 1024, 16384), (max_documents, 1, 128),
+                             (max_batches_per_day, 1, 100)):
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError("invalid semantic schedule limits")
+    prior = status(db, actor, collection)
+    revision = prior["revision"] if prior else 0
+    if expected_revision != revision or prior and prior["enabled"]:
+        raise Conflict("pause and reload semantic schedule before configuring")
+    selector = json.dumps(asdict(selection), sort_keys=True, ensure_ascii=True)
+    with db:
+        db.execute("""INSERT INTO semantic_schedules
+            (collection,revision,enabled,model,selector,interval_seconds,max_input_tokens,
+             max_output_tokens,max_documents,max_batches_per_day,last_status)
+            VALUES (?,?,0,?,?,?,?,?,?,?,'configured')
+            ON CONFLICT(collection) DO UPDATE SET revision=excluded.revision,model=excluded.model,
+            selector=excluded.selector,interval_seconds=excluded.interval_seconds,
+            max_input_tokens=excluded.max_input_tokens,max_output_tokens=excluded.max_output_tokens,
+            max_documents=excluded.max_documents,max_batches_per_day=excluded.max_batches_per_day,
+            last_status='configured'""",
+            (collection, revision+1, model, selector, interval_seconds, max_input_tokens,
+             max_output_tokens, max_documents, max_batches_per_day))
+    return status(db, actor, collection)
+
+
+def control(db: sqlite3.Connection, actor: Actor, collection: str, expected_revision: int, *,
+            enable: bool, allow_hosted: bool = False, now: datetime | None = None) -> dict:
+    _write(db, actor, collection)
+    row = status(db, actor, collection)
+    if row is None or row["revision"] != expected_revision:
+        raise Conflict("semantic schedule changed; reload before controlling")
+    if enable and not allow_hosted:
+        raise CoreError("resuming automatic indexing requires explicit hosted consent")
+    if row["enabled"] == enable:
+        return row
+    if enable:
+        if db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
+                      (collection,)).fetchone():
+            raise Conflict("settle the existing semantic job before resuming")
+        # When invoked through the service, credentials must exist in the
+        # service environment, not merely the calling shell.
+        key_for(row["model"])
+        with db:
+            db.execute("""UPDATE semantic_schedules SET enabled=1,revision=revision+1,
+                due_at=?,last_status='ready' WHERE collection=?""", (_stamp(now or _now()), collection))
+    else:
+        with db:
+            # The HTTP request may already have been sent. Fence its result;
+            # do not claim the provider call itself was cancelled/refunded.
+            if row["active_job_id"]:
+                db.execute("""UPDATE semantic_jobs SET state='cancelled',error_code='operator_cancelled',finished_at=?
+                    WHERE collection=? AND id=? AND state='running'""",
+                    (_stamp(now or _now()), collection, row["active_job_id"]))
+            db.execute("""UPDATE semantic_schedules SET enabled=0,revision=revision+1,
+                due_at=NULL,active_job_id=NULL,last_status='paused' WHERE collection=?""", (collection,))
+    return status(db, actor, collection)
+
+
+def recover_interrupted(db: sqlite3.Connection, *, now: datetime | None = None) -> int:
+    """Only called on service startup. Never retry a possibly paid request."""
+    stamp = _stamp(now or _now())
+    rows = db.execute("""SELECT collection,active_job_id FROM semantic_schedules
+        WHERE active_job_id IS NOT NULL""").fetchall()
+    for row in rows:
+        require_collection_writable(db, row["collection"])
+        with db:
+            db.execute("""UPDATE semantic_jobs SET state='failed',error_code='interrupted',finished_at=?
+                WHERE collection=? AND id=? AND state='running'""",
+                (stamp,row["collection"],row["active_job_id"]))
+            db.execute("""UPDATE semantic_schedules SET enabled=0,revision=revision+1,
+                due_at=NULL,active_job_id=NULL,last_status='interrupted' WHERE collection=?""", (row["collection"],))
+    return len(rows)
+
+
+@dataclass
+class Flight:
+    collection: str
+    revision: int
+    job_id: str
+    result: Future
+
+
+def _infer(future: Future, provider, model: str, payload: dict, max_output_tokens: int) -> None:
+    # This is the only function run on the worker. No DB, file or service
+    # access; no provider exceptions or untrusted output in logs.
+    try:
+        value = provider(model, pipeline.SYSTEM, payload, max_output_tokens=max_output_tokens)
+        future.set_result(asdict(value))
+    except Exception:
+        future.set_result(None)
+
+
+class Scheduler:
+    def __init__(self, library, *, provider=infer, clock=_now):
+        self.library = library
+        self.db = library.db
+        self.provider = provider
+        self.clock = clock
+        self.flight: Flight | None = None
+
+    def _advance(self, row, code: str, *, pause: bool = False, tomorrow: bool = False) -> None:
+        require_collection_writable(self.db,row["collection"])
+        now = self.clock().astimezone(timezone.utc)
+        due = (now.replace(hour=0,minute=0,second=0,microsecond=0)+timedelta(days=1)
+               if tomorrow else now+timedelta(seconds=row["interval_seconds"]))
+        with self.db:
+            self.db.execute("""UPDATE semantic_schedules SET enabled=?,due_at=?,active_job_id=NULL,
+                last_status=?,revision=revision+? WHERE collection=? AND revision=?""",
+                (0 if pause else 1,None if pause else _stamp(due),code,int(pause),
+                 row["collection"],row["revision"]))
+
+    def _settle_failure(self, row, job_id: str, code: str) -> None:
+        # Even if note publication/recovery is fenced, stopping paid work
+        # must remain possible. Do not disturb an already settled job.
+        require_collection_writable(self.db,row["collection"])
+        with self.db:
+            self.db.execute("""UPDATE semantic_jobs SET state='failed',error_code=?,finished_at=?
+                WHERE collection=? AND id=? AND state='running'""",
+                (code,_stamp(self.clock()),row["collection"],job_id))
+        self._advance(row,code,pause=True)
+
+    def _finish(self) -> None:
+        flight = self.flight
+        if flight is None or not flight.result.done():
+            return
+        # Keep the completed future available until the writer settles it;
+        # transient DB failures do not trigger another provider request.
+        row = self.db.execute("SELECT * FROM semantic_schedules WHERE collection=?",
+                              (flight.collection,)).fetchone()
+        if (row is None or not row["enabled"] or row["revision"] != flight.revision
+                or row["active_job_id"] != flight.job_id):
+            self.flight = None
+            return
+        require_collection_writable(self.db,flight.collection)
+        actor = local_collection_actor(self.db,flight.collection)
+        job = self.db.execute("SELECT state,error_code FROM semantic_jobs WHERE collection=? AND id=?",
+                              (flight.collection,flight.job_id)).fetchone()
+        if job is None:
+            self._advance(row,"interrupted",pause=True)
+        elif job["state"]=="cancelled":
+            changed = job["error_code"]=="source_changed"
+            self._advance(row,"source_changed" if changed else "paused",pause=not changed)
+        elif job["state"]=="failed":
+            self._advance(row,job["error_code"],pause=True)
+        elif flight.result.result() is None:
+            self._settle_failure(row,flight.job_id,"provider_error")
+        else:
+            try:
+                if job["state"]=="running":
+                    result=pipeline.complete(self.library,actor,flight.collection,flight.job_id,flight.result.result())
+                    if result["state"]!="succeeded":
+                        self._advance(row,"invalid_response",pause=True)
+                        self.flight=None
+                        return
+                # Also handles a retry of the writer settlement after a
+                # committed result but before publication/advance.
+                publication=pipeline.publish_pending(self.library,actor,flight.collection,limit=row["max_documents"])
+                if publication["failures"]:
+                    self._advance(row,"publication_failed",pause=True)
+                else:
+                    self._advance(row,"succeeded")
+            except (CoreError,ValueError,OSError):
+                state=self.db.execute("SELECT state FROM semantic_jobs WHERE collection=? AND id=?",
+                                      (flight.collection,flight.job_id)).fetchone()
+                if state and state[0]=="running":
+                    self._settle_failure(row,flight.job_id,"interrupted")
+                else:
+                    self._advance(row,"publication_failed",pause=True)
+        self.flight=None
+
+    def tick(self) -> bool:
+        """Run one bounded writer step. Never wait for network inference."""
+        if self.flight is not None:
+            self._finish()
+            return True
+        now=self.clock().astimezone(timezone.utc)
+        row=self.db.execute("""SELECT * FROM semantic_schedules
+            WHERE enabled=1 AND due_at<=? AND collection NOT IN (SELECT collection FROM collection_transfers)
+            ORDER BY due_at,collection LIMIT 1""",(_stamp(now),)).fetchone()
+        if row is None:
+            return False
+        collection=row["collection"]
+        actor=local_collection_actor(self.db,collection)
+        if row["active_job_id"]:
+            # A launch failed after the durable reservation, or the service
+            # stopped at that boundary. Do not attempt another external call.
+            self._settle_failure(row,row["active_job_id"],"interrupted")
+            return True
+        day=now.date().isoformat()
+        if row["usage_day"]==day and row["attempts_today"]>=row["max_batches_per_day"]:
+            self._advance(row,"budget_exhausted",tomorrow=True)
+            return True
+        if self.db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
+            self._advance(row,"manual_job")
+            return True
+        try:
+            key_for(row["model"])
+        except CoreError:
+            self._advance(row,"missing_credential",pause=True)
+            return True
+        try:
+            # Finish already-committed publication without another model call.
+            if SemanticRegistry(self.db).status(actor,collection)["pending_publication"]:
+                report=pipeline.publish_pending(self.library,actor,collection,limit=row["max_documents"])
+                if report["failures"]:
+                    self._advance(row,"publication_failed",pause=True)
+                    return True
+            prepared=pipeline.prepare(self.library,actor,collection,Selection(**json.loads(row["selector"])),
+                row["model"],max_input_tokens=row["max_input_tokens"],max_documents=row["max_documents"],
+                schedule=(row["revision"],day))
+        except (CoreError,ValueError,OSError):
+            self._advance(row,"prepare_failed",pause=True)
+            return True
+        if prepared["batch"] is None:
+            blocked=bool(prepared["oversized"] or prepared["scan_limited"])
+            self._advance(row,"blocked_sources" if blocked else "idle",pause=blocked)
+            return True
+        job_id=prepared["batch"]["id"]
+        future=Future()
+        self.flight=Flight(collection,row["revision"],job_id,future)
+        try:
+            Thread(target=_infer,args=(future,self.provider,row["model"],prepared["payload"],row["max_output_tokens"]),
+                   daemon=True,name="docsrc-semantic-inference").start()
+        except RuntimeError:
+            future.set_result(None)
+        return True

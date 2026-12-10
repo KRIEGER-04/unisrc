@@ -180,6 +180,7 @@ def _quiescent(library: Library, collections: list[str]) -> None:
         ("SELECT 1 FROM replacement_cleanup", "unfinished replacement cleanup"),
         ("SELECT 1 FROM review_requests WHERE status='pending'", "unfinished review"),
         ("SELECT 1 FROM semantic_jobs WHERE state='running'", "settle running semantic batches before checkpoint"),
+        ("SELECT 1 FROM semantic_schedules WHERE active_job_id IS NOT NULL", "settle automatic semantic publication before checkpoint"),
         ("SELECT 1 FROM sources WHERE visibility='deleting'", "unfinished source deletion"),
         ("SELECT 1 FROM collection_transfers", "collection transfer state cannot be cloned into a checkpoint"),
         ("SELECT 1 FROM connector_runtime WHERE lease_until IS NOT NULL", "unfinished connector lease"),
@@ -468,6 +469,8 @@ def restore(vault: Path,state: Path,*,confirm: str,private_state: Path|None=None
                 # Restoring a previous checkpoint must not silently restart
                 # external side effects. Reissue credentials and resume explicitly.
                 db.execute("UPDATE connector_instances SET enabled=0")
+                db.execute("""UPDATE semantic_schedules SET enabled=0,due_at=NULL,active_job_id=NULL,
+                    revision=revision+1,last_status='paused' WHERE enabled=1""")
                 db.execute("UPDATE consumer_subscriptions SET state='paused' WHERE state='active'")
             _check_registry(db)
         for name,views in value["author_views"].items():

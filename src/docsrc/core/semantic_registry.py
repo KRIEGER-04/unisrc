@@ -126,7 +126,8 @@ class SemanticRegistry:
 
     def claim(self, actor: Actor, collection: str, expected_revision: int,
               version_ids: tuple[str, ...], model: str, *, refresh: bool = False,
-              section: sections.Section | None = None) -> Batch:
+              section: sections.Section | None = None,
+              schedule: tuple[int, str] | None = None) -> Batch:
         """Durably claim an exact bounded set before any external model call."""
         self._write(actor, collection)
         if (not isinstance(version_ids, tuple) or not 1 <= len(version_ids) <= MAX_BATCH
@@ -167,6 +168,15 @@ class SemanticRegistry:
             self.db.execute("""INSERT INTO semantic_jobs
                 (collection,id,taxonomy_revision,model,state,created_at) VALUES (?,?,?,?,'running',?)""",
                 (collection, batch.id, revision, batch.model, _now()))
+            if schedule is not None:
+                schedule_revision,day=schedule
+                reserved=self.db.execute("""UPDATE semantic_schedules SET active_job_id=?,last_job_id=?,
+                    usage_day=?,attempts_today=CASE WHEN usage_day=? THEN attempts_today+1 ELSE 1 END,last_status='running'
+                    WHERE collection=? AND revision=? AND enabled=1 AND model=? AND active_job_id IS NULL
+                    AND (usage_day IS NULL OR usage_day<>? OR attempts_today<max_batches_per_day)""",
+                    (batch.id,batch.id,day,day,collection,schedule_revision,batch.model,day)).rowcount
+                if reserved!=1:
+                    raise Conflict("semantic schedule changed or daily batch budget exhausted")
             self.db.executemany("INSERT INTO semantic_job_items VALUES (?,?,?,?,?)",
                                 ((collection, batch.id, *item) for item in items))
             if section is not None:
@@ -338,7 +348,9 @@ class SemanticRegistry:
             FROM semantic_sections p JOIN semantic_jobs j ON (j.collection,j.id)=(p.collection,p.job_id)
             LEFT JOIN semantic_classifications c ON (c.collection,c.source_id,c.version_id)=(p.collection,p.source_id,p.version_id)
             WHERE p.collection=? AND p.mode='section' AND j.state='succeeded'""",(collection,)).fetchone())
+        from .semantic_schedule import status as schedule_status
         return {"taxonomy_revision": revision, "topics": len(taxonomy.by_id), **section_counts,
+                "schedule":schedule_status(self.db,actor,collection),
                 "active_sources": total, "indexed": indexed, "unindexed": total - indexed,
                 "published": published, "current_projections": current, "stale_projections": published-current,
                 "pending_publication": indexed-current, "publication_intents": intents,

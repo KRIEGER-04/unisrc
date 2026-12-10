@@ -19,6 +19,21 @@ def configure(parser, filters) -> None:
     actions = parser.add_subparsers(dest="index_action", required=True)
     actions.add_parser("status")
     actions.add_parser("topics")
+    scheduled=actions.add_parser("schedule",help="configure a paused automatic indexing schedule")
+    filters(scheduled)
+    scheduled.add_argument("--all",action="store_true",help="explicitly include all accepted sources")
+    scheduled.add_argument("--revision",type=int,default=0)
+    scheduled.add_argument("--model",required=True)
+    scheduled.add_argument("--interval",type=int,default=60,help="seconds between batches")
+    scheduled.add_argument("--max-input-tokens",type=int,default=40000)
+    scheduled.add_argument("--max-output-tokens",type=int,default=16384)
+    scheduled.add_argument("--max-documents",type=int,default=64)
+    scheduled.add_argument("--max-batches-per-day",type=int,default=10)
+    for name in ("pause","resume"):
+        control=actions.add_parser(name,help=name+" automatic semantic indexing")
+        control.add_argument("--revision",required=True,type=int)
+        if name=="resume":
+            control.add_argument("--allow-hosted",required=True,action="store_true")
     actions.add_parser("proposals",help="inspect pending taxonomy merge proposals")
     consolidate=actions.add_parser("consolidate",help="propose equivalent topic merges; no source text sent")
     prep_tax=actions.add_parser("prepare-consolidation",help="claim a bounded taxonomy-only model job")
@@ -69,6 +84,15 @@ def execute(library, actor, args, selection):
     if action == "topics":
         revision, taxonomy = reg.taxonomy(actor, collection)
         return {"revision": revision, "items": [asdict(t) for t in sorted(taxonomy.by_id.values(), key=lambda t: t.path)]}
+    from .core import semantic_schedule as schedule
+    if action=="schedule":
+        return schedule.configure(library.db,actor,collection,args.revision,selection(args),args.model,
+            all_sources=args.all,interval_seconds=args.interval,max_input_tokens=args.max_input_tokens,
+            max_output_tokens=args.max_output_tokens,max_documents=args.max_documents,
+            max_batches_per_day=args.max_batches_per_day)
+    if action in {"pause","resume"}:
+        return schedule.control(library.db,actor,collection,args.revision,enable=action=="resume",
+                                allow_hosted=getattr(args,"allow_hosted",False))
     from .core import semantic_consolidation as consolidation
     if action=="proposals":
         return consolidation.proposals(library,actor,collection)
