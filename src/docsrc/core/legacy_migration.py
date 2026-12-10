@@ -235,7 +235,7 @@ class Inventory:
 
     def logical_raw(self,kind,name,rel):
         if name=="vault":
-            sub=RAW_DIR.get(kind)
+            sub=RAW_DIR.get({"books":"book","documents":"document"}.get(kind,kind))
             if not sub:
                 raise ValueError("unknown legacy raw category: "+str(kind))
             base=self.vault/"reference"/sub
@@ -395,6 +395,28 @@ class Inventory:
                         add(path,"media",expected if isinstance(expected,str) and DIGEST.fullmatch(expected) else None)
                     except (OSError,CoreError,ValueError):
                         warnings.append("capture attachment unavailable: "+pathvalue)
+        # The legacy generator marks its owned sidecar directory. Preserve
+        # even sections not directly linked from the canonical Markdown.
+        sidecar=None
+        if kind=="book" and note.parent==self.vault/"reference"/"books":
+            sidecar=note.with_suffix("")
+        elif kind=="document" and note.parent==self.vault/"reference"/"documents":
+            sidecar=note.parent/"assets"/note.stem
+        if sidecar is not None and (sidecar/".ingest-generated").is_file():
+            _safe_file(sidecar/".ingest-generated",self.roots)
+            for folder,dirs,files in os.walk(sidecar,followlinks=False):
+                dirs[:]=sorted(d for d in dirs if not d.startswith(".") and not (Path(folder)/d).is_symlink())
+                for name in sorted(files):
+                    if name.startswith("."):
+                        continue
+                    path=Path(folder)/name
+                    if path.is_symlink():
+                        warnings.append("symbolic generated attachment skipped: "+str(path))
+                        continue
+                    media=mimetypes.guess_type(name)[0] or ""
+                    role="section" if path.suffix.lower()==".md" else "media" if media.startswith(("image/","audio/","video/")) else "legacy_attachment"
+                    add(path,role)
+            warnings.append("retained marked legacy generated sidecar; nested links may need reconciliation: "+str(sidecar))
         # Source notes often refer to raw paths, local media and generated
         # chapters. Copy direct owned attachments; never copy arbitrary linked
         # personal notes, private config, or whole directories.
