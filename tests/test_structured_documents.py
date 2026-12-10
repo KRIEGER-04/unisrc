@@ -197,7 +197,7 @@ class StructuredDocumentTest(unittest.TestCase):
             self.assertIn("First Division", note)
             self.assertIn("### Page 1", note)
             self.assertIn("Derived sections", note)
-            self.assertIn("Embedded image", note)
+            self.assertIn("![[../../../.docsrc/assets/reference/", note)
             self.assertEqual(db.execute("SELECT count(*) FROM artifacts WHERE role='media'").fetchone()[0], 1)
             self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.source_id, saved.version_id, "original", "book.pdf"), data)
 

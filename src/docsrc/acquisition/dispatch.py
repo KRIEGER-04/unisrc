@@ -26,7 +26,7 @@ class UnsupportedProfile(CoreError):
 
 # Bump when a processor's output semantics change. Cache keys include the selected
 # profile and exact bytes/options, never just a filesystem name or modification time.
-PROCESSOR_REVISION = "7"
+PROCESSOR_REVISION = "8"
 
 FILE_PROFILES = {
     ".txt": "document", ".md": "document", ".markdown": "document",
@@ -227,10 +227,10 @@ def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacke
     if profile in {"feed", "podcast"}:
         packets = feed(request, podcast=profile == "podcast")
         extras = tuple(a for a in request.evidence if a.role not in {"feed_response", "transcript"})
-        return tuple(replace(p, metadata=replace(p.metadata, tags=request.tags), assets=(*p.assets, *extras),
+        return tuple(replace(p, metadata=replace(p.metadata, tags=tuple(dict.fromkeys((*p.metadata.tags,*request.tags)))), assets=(*p.assets, *extras),
                              observation_assets=(*p.observation_assets, *request.observation_assets)) for p in packets)
     if profile in VISION_PROFILES:
-        return tuple(replace(p, metadata=replace(p.metadata, tags=request.tags), assets=(*p.assets, *request.evidence),
+        return tuple(replace(p, metadata=replace(p.metadata, tags=tuple(dict.fromkeys((*p.metadata.tags,*request.tags)))), assets=(*p.assets, *request.evidence),
                              observation_assets=(*p.observation_assets, *request.observation_assets))
                      for p in screenshot(request, profile))
     if profile == "bookmark":
@@ -265,7 +265,7 @@ def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacke
                               page_markers=request.page_markers, sections=request.sections)
     consumed = {"youtube": {"caption"}, "publication": {"provider_record"}, "reddit": {"provider_record"}, "tweet": {"tweet_record"}}.get(profile, set())
     evidence = tuple(a for a in request.evidence if a.role not in consumed)
-    return replace(packet, metadata=replace(packet.metadata, tags=request.tags),
+    return replace(packet, metadata=replace(packet.metadata, tags=tuple(dict.fromkeys((*packet.metadata.tags,*request.tags)))),
                    assets=(*packet.assets, *evidence),
                    observation_assets=(*packet.observation_assets, *request.observation_assets,
                        *(a for a in request.evidence if profile=="tweet" and a.role=="tweet_record")))

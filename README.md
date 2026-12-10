@@ -113,3 +113,7 @@ The normal add/stage command infers author timelines from profile URLs; status U
 ### Live retrieval diagnostics
 
 If a provider fetch fails, the CLI reports the provider HTTP status, DNS/connection error, TLS verification failure or bounded response error where available. For a TLS certificate error, check the trust store of the Python interpreter used by `doc` (on macOS python.org distributions, run the matching Install Certificates.command if needed). Do not disable TLS verification. Direct provider connections validate all public DNS addresses and do not use ambient HTTP proxy settings. Re-run the same `doc add URL` after correcting the issue; a pre-save retrieval failure does not create a library document.
+
+### Extraction fidelity
+
+See [the original-ingestor parity audit](docs/EXTRACTION-AUDIT.md). Generated local media and section wikilinks use paths relative to their containing Markdown file; supplied Markdown's own links are not automatically rewritten. The parity suite compares the pinned pre-extraction implementation, rather than the old CLI facade that now imports shared code. Live local qualification remains necessary.

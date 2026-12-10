@@ -19,6 +19,7 @@ import xml.etree.ElementTree as ET
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES, read_regular
 from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, artifact_storage_name, sha256
+from docsrc.core.links import resolve_asset_links
 from .book_structure import (
     annotate_ebook_navigation, derive_pdf_structure_plan, epub_package_info,
     markdown_heading_records, pandoc_to_markdown, parse_calibre_ebook_with_structure,
@@ -29,6 +30,7 @@ from .native_io import conversion_budget
 from .pdf_native import extract_pdf_asset_stage, extract_pdf_pages
 from .pdf_text import render_pdf_pages
 from .render import markdown_text
+from .attribution import deterministic_document_author
 from .tweet_fetch import live_media_extension
 
 MAX_ZIP_MEMBERS = 10000
@@ -77,9 +79,12 @@ def _short(value: str, n: int) -> str:
     return value.encode()[:n].decode("utf-8", "ignore").strip()
 
 
-def _metadata(name: str, fields: dict) -> DocumentMetadata:
+def _metadata(name: str, fields: dict, body: str = "") -> DocumentMetadata:
     title = next(iter(fields.get("title", ())), "") or PurePosixPath(name).stem
     authors = tuple(dict.fromkeys(_short(x, 512) for x in fields.get("creator", ()) if x.strip()))[:256]
+    if not authors:
+        inferred=deterministic_document_author(source_name=name,body=body)
+        authors=(inferred,) if inferred else ()
     published = next(iter(fields.get("date", ())), None)
     return DocumentMetadata(_short(title, 4096), authors=authors, published_at=_short(published, 128) if published else None)
 
@@ -159,12 +164,6 @@ def _pdf_images(raw: Path, scratch: Path) -> tuple[dict[int, list[str]], list[Ar
     return by_page, list(assets.values()), result["reason"]
 
 
-def _pdf_links(body: str) -> str:
-    # The native PDF renderer emits Obsidian-style asset embeds. Adapt only
-    # generated logical references to the portable managed Markdown contract.
-    return re.sub(r"!\[\[(docsrc-asset:[0-9a-f]{64})\]\]", r"![Embedded image](\1)", body)
-
-
 def _derived(body: str, plan: dict | None, toc: list[dict], original: Artifact,
              *, media: list[Artifact], sections: bool) -> tuple[str, list[Artifact]]:
     if plan is None:
@@ -177,20 +176,16 @@ def _derived(body: str, plan: dict | None, toc: list[dict], original: Artifact,
         entry = {k: v for k, v in item.items() if k != "body"}
         if sections:
             title = str(item.get("title") or "Section")
-            section_body = _pdf_links(item["body"])
             # Section files reside beside the content-addressed media objects.
-            def resolve(match: re.Match[str]) -> str:
-                if match[1] not in names:
-                    raise CoreError("derived section references an unowned artifact")
-                return names[match[1]]
-            section_body = re.sub(r"(?<=\]\()docsrc-asset:([0-9a-f]{64})(?=\))", resolve, section_body)
+            section_body = resolve_asset_links(item["body"],names)
             text = (f"# {markdown_text(title)}\n\n"
-                    f"Derived from [{markdown_text(original.name)}]({artifact_storage_name(original)}).\n\n"
+                    f"Derived from [[./{artifact_storage_name(original)}|{original.name.replace('|','¦').replace('[','(').replace(']',')')}]].\n\n"
                     + section_body.strip() + "\n")
             asset = Artifact("section", f"section-{index:04d}.md", "text/markdown", text.encode())
             result.append(asset)
             entry["artifact"] = asset.name
-            links.append(f"- [{markdown_text(title)}](docsrc-asset:{asset.digest})")
+            alias=title.replace("|","¦").replace("[","(").replace("]",")").replace("\n"," ")
+            links.append(f"- [[docsrc-asset:{asset.digest}|{alias}]]")
         entries.append(entry)
     diagnostics = {k: v for k, v in plan.items() if k != "sections"}
     diagnostics.update(sections=entries, toc=toc)
@@ -239,32 +234,29 @@ def structured_document(original: Artifact, *, book: bool = False,
             if not original.data.startswith(b"%PDF-"):
                 raise ValueError("invalid PDF signature")
             pages = extract_pdf_pages(raw, preserve_layout=preserve_layout, minimum_text=1)
-            # Escape extracted literal text, but reflow the raw prose first so
-            # the existing line/paragraph heuristics operate on the real text.
+            # Preserve the original PDF renderer's prose/layout and punctuation.
             by_page, assets, reason = _pdf_images(raw, scratch)
             notes.append(reason)
             outline = read_pdf_outline(raw)
             plan = derive_pdf_structure_plan(raw, pages, preserve_layout=preserve_layout,
-                                             outline_result=outline, assets_by_page=by_page,
-                                             text_transform=markdown_text)
+                                             outline_result=outline, assets_by_page=by_page)
             plan["outline"] = outline["entries"]
             plan["outline_reason"] = outline["reason"]
             if book:
                 prepare_book_navigation(plan)
                 body = render_pdf_book_body(pages, preserve_layout=preserve_layout,
                                             explicit_page_headings=page_markers, assets_by_page=by_page,
-                                            structure_plan=plan, text_transform=markdown_text)
+                                            structure_plan=plan)
                 contents = render_book_structure_contents(plan)
                 if contents:
                     body = contents + "\n\n" + body
             else:
                 body = render_pdf_pages(pages, preserve_layout=preserve_layout, page_markers=page_markers,
-                                        assets_by_page=by_page, text_transform=markdown_text)
+                                        assets_by_page=by_page)
                 if plan["ok"]:
                     contents = render_book_structure_contents(plan)
                     if contents:
                         body = contents + "\n\n" + body
-            body = _pdf_links(body)
             producer = "native-pdf-book" if book else "native-pdf-document"
         elif suffix in {".epub", ".mobi", ".azw3"}:
             aliases: dict[str, Artifact] = {}
@@ -315,6 +307,6 @@ def structured_document(original: Artifact, *, book: bool = False,
     all_assets = (original, *assets, *derived)
     if len(all_assets) > 64 or sum(len(a.data) for a in all_assets) + len(body.encode()) > MAX_PACKET_BYTES:
         raise CoreError("structured document exceeds packet budget")
-    return DocumentPacket(SourceIdentity("file", original.digest), _metadata(original.name, fields),
+    return DocumentPacket(SourceIdentity("file", original.digest), _metadata(original.name, fields, body),
                           (body.strip() + "\n").encode(), all_assets, "partial",
                           Provenance(producer, now, _short("; ".join(notes), 4096)))

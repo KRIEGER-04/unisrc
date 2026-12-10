@@ -5,7 +5,6 @@ from datetime import datetime, timezone
 import json
 from pathlib import PurePosixPath
 import posixpath
-import re
 from typing import TYPE_CHECKING
 
 from .commands import CoreError, IntegrityError
@@ -40,8 +39,8 @@ def read_packet(library: Library, source_id: str, version_id: str) -> DocumentPa
         raise IntegrityError("invalid managed version header") from exc
     base = str(PurePosixPath(note["path"]).parent)
     paths = {posixpath.relpath(a["path"], base): a["sha256"] for a in artifacts if a["role"] != "markdown"}
-    body = re.sub(r"(?<=\]\()([^)\n]+)(?=\))",
-                  lambda m: "docsrc-asset:" + paths[m[1]] if m[1] in paths else m[1], body)
+    from .links import restore_asset_links
+    body = restore_asset_links(body,paths)
     assets = tuple(Artifact(a["role"], a["name"], a["media_type"],
                             verify(library._path(a["path"]), a["sha256"], a["size"]))
                    for a in artifacts if a["role"] != "markdown")

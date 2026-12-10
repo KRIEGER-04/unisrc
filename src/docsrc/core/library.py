@@ -70,13 +70,8 @@ def _note(packet: DocumentPacket, identity: SourceIdentity, source_id: str, vers
     # Producers use logical digest references; only owned artifact paths can be
     # resolved here. Both current notes and adjacent history keep valid links.
     asset_paths = {a["sha256"]: a["relative_to_note"] for a in assets}
-    def resolve_link(match: re.Match[str]) -> str:
-        digest = match.group(1)
-        if digest not in asset_paths:
-            raise CoreError("Markdown references an unowned artifact")
-        return asset_paths[digest]
-    body = re.sub(r"(?<=\]\()docsrc-asset:([0-9a-f]{64})(?=\))",
-                  resolve_link, packet.markdown.decode("utf-8"))
+    from .links import resolve_asset_links
+    body = resolve_asset_links(packet.markdown.decode("utf-8"),asset_paths)
     data = header.encode() + body.encode()
     if len(data) > MAX_MANAGED_BYTES:
         raise CoreError("managed Markdown exceeds byte limit")
