@@ -1,6 +1,7 @@
 """Installed build identification, with no registry, subprocess, or network access."""
 from __future__ import annotations
 
+import argparse
 from importlib import metadata
 import json
 import re
@@ -38,3 +39,14 @@ def version_text() -> str:
         kind = "editable checkout" if direct["dir_info"].get("editable") else "local install"
         return f"{result} ({kind}; git revision unavailable)"
     return result
+
+
+class PrintVersion(argparse.Action):
+    """Emit a single machine-readable line regardless of terminal width."""
+
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(version_text())
+        parser.exit()
