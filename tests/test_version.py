@@ -1,7 +1,9 @@
 """Version display identifies the installed VCS revision, without initialization."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 from importlib import metadata
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -41,6 +43,16 @@ class VersionTest(unittest.TestCase):
             self.assertEqual(version_text(), "docsrc 0.1.0 (git commit unavailable)")
         with patch("docsrc.version.metadata.distribution", side_effect=metadata.PackageNotFoundError):
             self.assertEqual(version_text(), "docsrc (uninstalled source; version unknown)")
+
+    def test_long_git_version_is_one_line(self):
+        from docsrc.cli import parser
+        expected = f"docsrc 0.1.0 (git obsidian-legacy-migration @ {COMMIT})"
+        out = io.StringIO()
+        with patch("docsrc.version.version_text", return_value=expected), redirect_stdout(out):
+            with self.assertRaises(SystemExit) as result:
+                parser().parse_args(["--version"])
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(out.getvalue(), expected + "\n")
 
     def test_cli_version_before_initialization(self):
         with tempfile.TemporaryDirectory() as folder:
