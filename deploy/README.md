@@ -80,3 +80,16 @@ These CLI examples describe the target behavior, not commands guaranteed to work
 ### Consumer subscriptions (U5d)
 
 Create an independent consumer for the authorized collection: `doc --collection biology consumers create etiograph --backfill current` (or `from_now`). It starts paused. Use `consumers list` and `consumers resume SUBSCRIPTION_ID --revision 1`, or the Consumers dashboard page. On required-auth listeners issue an independent token with `consumers token SUBSCRIPTION_ID`; trusted localhost/LAN needs none. Use the [delivery API contract](../docs/DELIVERY.md) for consumer pulls, artifact verification, ACKs and withdrawal/delete notices. Each accepted version commits its delivery event with Save, and consumer availability never blocks saving. Pause subscriptions before collection transfer; event identities and ACKs travel, credentials do not. Consumer-owned copies are not remotely erased. Etiograph's direct research receiver passed its integration gate.
+
+
+### Shell completion
+
+After installing `doc`, enable tab completion once in your shell configuration (after any existing completion initialization). For zsh, add to `~/.zshrc`:
+
+```sh
+autoload -Uz compinit
+compinit
+eval "$(doc completion zsh)"
+```
+
+If your zsh framework already calls `compinit`, only add the last line after it. For Bash, add `eval "$(doc completion bash)"` to `~/.bashrc` (or the startup file sourced by your interactive Bash). Start a new shell or source the configuration. Complete commands, nested subcommands, options, option values and input paths with Tab. Local completion also suggests saved author keys, tags, named destinations and collection IDs; it reads only the selected installation, never retrieves documents, starts the service, or contacts remote hosts. A missing, busy or ambiguous local registry does not block ordinary command completion. Shell registration is explicit; installation never edits shell files.

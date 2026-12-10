@@ -3,7 +3,7 @@ name = "docsrc"
 version = "0.1.0"
 description = "Private document acquisition and library application"
 requires-python = ">=3.12"
-dependencies = ["pydantic==2.14.4", "truststore==0.10.5"]
+dependencies = ["pydantic==2.14.4", "truststore==0.10.5", "argcomplete==3.8.0"]
 
 [project.scripts]
 doc = "docsrc.cli:main"

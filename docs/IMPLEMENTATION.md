@@ -72,3 +72,5 @@ PR #25 restored original FxTwitter request semantics within the shared security 
 ### Native local CLI installation and system trust
 
 The operator confirmed the failed macOS tweet retrieval was a Python CA trust-store issue (the explicit certifi bundle fixed it). Install `doc` once as a user-wide uv tool using an existing compatible Python; its dependency isolation is transparent to the user and requires no shell activation. All Python provider TLS contexts use native OS trust with verified hostnames, without global SSL injection or an insecure fallback. Explicit CA locations remain configurable. Use the same executable under a server service account and restart after updates. A macOS CI job exercises the installed package outside the source checkout and TLS verification. Live operator verification remains required; service supervision and coordinated backups are separate remaining U6 work.
+
+The native installation slice also includes zsh/Bash tab completion via `doc completion SHELL`, with parser-derived command/option/value completion, paths and bounded local metadata completion. No dependency on a repo checkout or activated environment.

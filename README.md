@@ -124,3 +124,15 @@ If a provider fetch fails, the CLI reports the provider HTTP status, DNS/connect
 ### Extraction fidelity
 
 See [the original-ingestor parity audit](docs/EXTRACTION-AUDIT.md). Generated local media and section wikilinks use paths relative to their containing Markdown file; supplied Markdown's own links are not automatically rewritten. The parity suite compares the pinned pre-extraction implementation, rather than the old CLI facade that now imports shared code. Live local qualification remains necessary.
+
+### Shell completion
+
+After installing `doc`, enable tab completion once in your shell configuration (after any existing completion initialization). For zsh, add to `~/.zshrc`:
+
+```sh
+autoload -Uz compinit
+compinit
+eval "$(doc completion zsh)"
+```
+
+If your zsh framework already calls `compinit`, only add the last line after it. For Bash, add `eval "$(doc completion bash)"` to `~/.bashrc` (or the startup file sourced by your interactive Bash). Start a new shell or source the configuration. Complete commands, nested subcommands, options, option values and input paths with Tab. Local completion also suggests saved author keys, tags, named destinations and collection IDs; it reads only the selected installation, never retrieves documents, starts the service, or contacts remote hosts. A missing, busy or ambiguous local registry does not block ordinary command completion. Shell registration is explicit; installation never edits shell files.
