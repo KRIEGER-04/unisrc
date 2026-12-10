@@ -172,3 +172,8 @@ eval "$(doc completion zsh)"
 ```
 
 If your zsh framework already calls `compinit`, only add the last line after it. For Bash, add `eval "$(doc completion bash)"` to `~/.bashrc` (or the startup file sourced by your interactive Bash). Start a new shell or source the configuration. Complete commands, nested subcommands, options, option values and input paths with Tab. Local completion also suggests saved author keys, tags, named destinations and collection IDs; it reads only the selected installation, never retrieves documents, starts the service, or contacts remote hosts. A missing, busy or ambiguous local registry does not block ordinary command completion. Shell registration is explicit; installation never edits shell files.
+
+
+### Reference corpus integrity checkpoint
+
+`doc corpus-audit snapshot --vault /path/to/existing-vault` inventories all paths under root-level `reference/`, including files Git ignores. Compare snapshots with `doc corpus-audit compare BEFORE AFTER` or take a new snapshot and compare with `doc corpus-audit verify BEFORE`. The standalone standard-library script is `src/docsrc/core/corpus_audit.py`. Every legacy CLI migration apply checks the complete original tree before and after, saves private external JSON reports, and refuses success on an incomplete or changed tree. Use `--baseline` and `--audit-dir` for an explicit earlier checkpoint and report location. See [migration guide](docs/LEGACY-MIGRATION.md#full-corpus-preservation-audit). The audit is not a backup or an in-place migration implementation.
