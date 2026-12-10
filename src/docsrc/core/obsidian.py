@@ -70,7 +70,7 @@ def local_embed(library, actor: Actor, collection: str, locator: str, *,
     if not isinstance(result,Receipt):
         raise CoreError("unexpected single tweet receipt")
     # A cache hit may refer to an older accepted revision. Return its exact
-    # verified text and the active canonical path separately.
+    # verified text and path, without claiming that it is the current version.
     verified=library.read_markdown(actor,result.source_id,collection,version_id=result.version_id)
     row=library.db.execute("""SELECT v.metadata,v.coverage FROM versions v JOIN sources s ON s.id=v.source_id
         WHERE v.id=? AND s.id=? AND s.collection=? AND s.visibility='active'""",
