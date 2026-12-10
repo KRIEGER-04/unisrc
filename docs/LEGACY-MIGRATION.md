@@ -218,3 +218,18 @@ doc backup verify --vault "$VAULT"
 ```
 
 Archival preserves exact copies (including divergent versions) under digest-qualified paths, verifies bytes before removing a vault copy, and never archives a registered artifact or unrelated note. The refresh now leaves unchanged pages untouched and only regenerates changed pages; existing iCloud conflicts or conflicts subsequently created by sync are not silently deleted. This is a read-only doctor classification, not a corpus/checkpoint exclusion.
+
+### Remove redundant files without archiving
+
+Prefer pruning verified duplicates and replaced generated views over maintaining redundant archives. Stop Obsidian, the service and synchronization writers:
+
+```sh
+doc prune --plan > "$AUDIT/prune.json"
+jq '{summary, retained}' "$AUDIT/prune.json"
+doc prune --confirm "$(jq -er .digest "$AUDIT/prune.json")"
+doc doctor --deep
+doc backup
+doc backup verify --vault "$VAULT"
+```
+
+Only exact verified source duplicates and disposable generated views are eligible by default. The command rechecks the plan, hashes and surviving copies, and preserves files potentially referenced by retained notes. It creates no archive. Numeric book conflict copies must match the same source's current or historical registered Markdown; different content is retained. For recognized divergent generated view conflicts, an operator who knows the pages contain no wanted edits may additionally use --discard-generated-conflicts on both plan and confirmation. Previously archived generated conflict pages can be deleted when no intentional edits need preserving; they are not required for checkpoint recovery.
