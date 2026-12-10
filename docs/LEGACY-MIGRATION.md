@@ -88,7 +88,7 @@ DOCSRC_MAX_ARTIFACT_MIB=0 DOCSRC_MAX_PACKET_MIB=0 \
   --vault "$VAULT" --in-place --plan > "$AUDIT/adoption-plan.json"
 ```
 
-If old books use named external raw roots, include each approved physical directory explicitly: `--raw-root books-external=/absolute/path/to/books` (use the actual old root name from `raw_source_index` / `ingest_files.raw_root`). The built-in vault raw roots follow the old script's category directories. The migration never blindly opens an arbitrary old original_path or follows symlinks.
+If old books use named external raw roots, include each approved physical directory explicitly: `--raw-root books-external=/absolute/path/to/books` (use the actual old root name from `raw_source_index` / `ingest_files.raw_root`). The built-in vault raw roots follow the old script's category directories. The migration never blindly opens an arbitrary old original_path or follows symlinks. In-place planning also recovers stale raw/media/capture locators by exact recorded SHA-256 from inventoried vault raw/assets/media and historical backup files. The plan records recovered paths in `recovered_evidence`; existing files with conflicting bytes, unsafe symbolic paths, unknown external roots, and truly missing originals still block apply. A matching backup is copied into managed evidence rather than registered under `.ingest`. Missing canonical notes are not inferred from similarity or recreated automatically.
 
 For inputs above the default 25 MiB artifact / 100 MiB packet admission policy, set the trusted process configuration for both plan and apply, for example `export DOCSRC_MAX_ARTIFACT_MIB=0 DOCSRC_MAX_PACKET_MIB=0`. In-memory and generated Markdown, artifact-count and staging quotas remain applicable.
 
