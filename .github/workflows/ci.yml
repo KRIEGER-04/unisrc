@@ -52,6 +52,7 @@ jobs:
           unset SSL_CERT_FILE SSL_CERT_DIR PYTHONPATH
           "$UV_TOOL_DIR/docsrc/bin/python" -m unittest discover -s tests -p 'test_tls.py' -v
           "$UV_TOOL_DIR/docsrc/bin/python" -m unittest discover -s tests -p 'test_completion.py' -v
+          "$UV_TOOL_DIR/docsrc/bin/python" -m unittest discover -s tests -p 'test_legacy_path_cleanup.py' -v
   uv-git-install:
     strategy:
       fail-fast: false
