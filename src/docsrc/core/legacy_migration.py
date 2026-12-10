@@ -214,8 +214,12 @@ class Inventory:
                 self.associate(table,row,"note_path")
         for row in rows["tweet_aliases"]:
             # Do not admit a malformed edge as evidence for a valid target.
-            if row["alias_path"] in self.aliases and row["alias_path"] not in self.invalid_aliases:
-                self.associate("tweet_aliases",row,"canonical_path")
+            try:
+                alias=self.note_relative(row["alias_path"])
+                if alias in self.aliases and alias not in self.invalid_aliases:
+                    self.associate("tweet_aliases",row,"canonical_path")
+            except (CoreError,ValueError,OSError,TypeError):
+                pass  # Already reported during edge validation.
         for row in rows["ingest_files"]:
             if row.get("output_path"):
                 self.associate("ingest_files",row,"output_path")
@@ -952,6 +956,16 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
         if not report["can_apply"]:
             raise Conflict("migration has unresolved conflicts or missing records; inspect dry run")
         require_collection_writable(library.db,collection)
+        pending=library.installation.state/"legacy-adoption-pending.json"
+        if in_place:
+            payload=_json({"format":FORMAT,"migration_digest":digest,"collection":collection})
+            if os.path.lexists(pending):
+                if read_regular(pending,None)!=payload:
+                    raise Conflict("unfinished adoption belongs to another confirmed plan")
+            else:
+                write_new(pending,payload)
+        elif os.path.lexists(pending):
+            raise Conflict("finish the pending in-place adoption first")
         # Plan is recomputed on apply, then each item is rebuilt and checked
         # immediately before its ordinary durable Save. A failed run is
         # resumable with the same request IDs; no legacy file is changed.
@@ -991,6 +1005,8 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
             report["legacy_database_archive"]=_archive_registry(library,source,dbhash)
             report["verification"]={"active_sources":total,"catalog_entries":indexed,
                                     "verified_receipts":len(report["imported"]),"legacy_state_artifact_paths":legacy_paths}
+            if not corpus_audit.compare(reference_before,corpus_audit.snapshot(vault))["ok"]:
+                raise Conflict("reference tree changed during in-place adoption; service remains fenced")
             report["migration_complete"]=True
             # Preserve exact full-tree report (including unowned legacy files)
             # privately so later health checks have a pre-cutover inventory.
@@ -1003,4 +1019,6 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
                     raise Conflict("existing adoption inventory differs from confirmed migration")
             else:
                 write_new(target,payload)
+            pending.unlink()
+            fsync_dir(pending.parent)
         return report
