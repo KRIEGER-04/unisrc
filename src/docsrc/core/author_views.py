@@ -167,15 +167,14 @@ def _render(library, collection: str) -> dict[str, bytes]:
             body = [_header("Tweets by " + display + " — " + year,key,year)]
             for item in entries:
                 content = library.read_markdown(actor,item["source_id"],collection,version_id=item["version_id"])
-                raw = strip_markdown_frontmatter(content.decode("utf-8")).strip()
+                from .representation import logical_body
+                raw = logical_body(library,item["version_id"],content,item["markdown_path"]).strip()
                 assets = [a for a in library._artifacts(item["version_id"]) if a["role"] != "markdown"]
-                old_dir = str(PurePosixPath(item["markdown_path"]).parent)
                 new_dir = str(PurePosixPath(annual).parent)
                 # Rebase only registered generated links. Unrelated user links
                 # are not inferred or silently rewritten.
-                old = {posixpath.relpath(a["path"],old_dir):a["sha256"] for a in assets}
                 new = {a["sha256"]:posixpath.relpath(a["path"],new_dir) for a in assets}
-                raw = resolve_asset_links(restore_asset_links(raw,old),new)
+                raw = resolve_asset_links(raw,new)
                 body.extend(["**Date:** " + (item["date_key"] or "undated"),
                              relative_wikilink(item["markdown_path"],annual,"Canonical source"), raw, "---"])
             pages[annual] = ("\n\n".join(body).rstrip() + "\n").encode()
