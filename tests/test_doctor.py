@@ -1,4 +1,6 @@
 """Doctor is a collection-scoped, no-repair audit."""
+import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -67,6 +69,49 @@ class DoctorTest(unittest.TestCase):
                 for path, data in {**fixtures, **genuine}.items():
                     self.assertEqual(path.read_bytes(), data)
                 self.assertTrue(symlink.is_symlink())
+
+    def test_only_unchanged_inventoried_legacy_views_are_ignored(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            state, notes = root/"state", root/"notes"
+            initialize(state, notes)
+            with open_installation(state) as (installation, db):
+                lib = Library(installation, db)
+                paths = [
+                    "reference/views/authors/alice.md",
+                    "reference/tweets/authors/alice/2026.md",
+                ]
+                body = b"# Generated legacy page\n"
+                for path in paths:
+                    (notes/path).parent.mkdir(parents=True, exist_ok=True)
+                    (notes/path).write_bytes(body)
+                report_path = state/"legacy-adoption-reference.json"
+                report_path.write_text(json.dumps({
+                    "format": "DocsrcLegacyMigration/v1",
+                    "collection": "reference",
+                    "reference_inventory": {"retained": [
+                        {"classification": "legacy_generated_view", "kind": "file",
+                         "path": path, "sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body)}
+                        for path in paths
+                    ]},
+                }))
+                report = doctor(lib, LOCAL_OWNER, "reference", deep=True)
+                self.assertTrue(report["ok"], report)
+                self.assertEqual(report["ignored_untracked_counts"], {"legacy_generated_view": 2})
+                (notes/paths[0]).write_bytes(b"# User edited this page\n")
+                extra = notes/"reference/views/authors/bob.md"
+                extra.write_text("# New unregistered page")
+                media = notes/"reference/tweets/assets/orphan.png"
+                media.parent.mkdir(parents=True)
+                media.write_bytes(b"unknown picture")
+                report = doctor(lib, LOCAL_OWNER, "reference", deep=True)
+                self.assertEqual(report["ignored_untracked_counts"], {"legacy_generated_view": 1})
+                self.assertEqual(report["finding_counts"], {
+                    "legacy_view_changed_or_unverified": 1, "untracked_file": 2,
+                })
+                self.assertIn({"code": "untracked_file", "path": media.relative_to(notes).as_posix()},
+                              report["findings"])
+                self.assertFalse(report["ok"])
 
     def test_audit_reports_damage_and_untracked_files_without_repair(self):
         with tempfile.TemporaryDirectory() as folder:
