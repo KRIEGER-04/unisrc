@@ -16,7 +16,7 @@ from uuid import uuid4
 from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, Receipt
 from .filesystem import (
     MAX_ARTIFACT_BYTES, MAX_MANAGED_BYTES, MAX_PACKET_BYTES, checked_dir,
-    fsync_dir, managed_path, verify, write_new,
+    fsync_dir, managed_path, verify, write_new, check_storage_budget,
 )
 from .installation import Installation
 from .models import AdmissionPolicy, Artifact, DocumentPacket, SourceIdentity, artifact_storage_name, fingerprint, sha256
@@ -36,9 +36,7 @@ def packet_fingerprint(packet: DocumentPacket) -> str:
     all_assets = (*packet.assets, *packet.observation_assets)
     if len(packet.markdown) > MAX_ARTIFACT_BYTES or len(all_assets) > 64:
         raise CoreError("packet exceeds size or artifact count limit")
-    if (sum(len(a.data) for a in all_assets) + len(packet.markdown) > MAX_PACKET_BYTES
-            or any(len(a.data) > MAX_ARTIFACT_BYTES for a in all_assets)):
-        raise CoreError("packet exceeds byte limit")
+    check_storage_budget([len(a.data) for a in all_assets], extra=len(packet.markdown))
     if any(a.role == MARKDOWN_ROLE for a in all_assets):
         raise ValueError("the markdown artifact role is reserved")
     if len(packet.provenance.producer) > 128 or len(packet.provenance.detail.encode()) > 4096:
@@ -222,10 +220,10 @@ class Library:
         provenance={"producer":"acquisition-cache","observed_at":datetime.now(timezone.utc).isoformat(),
                     "detail":"cached acquisition identity and processor configuration"}
         if observation_assets:
-            if (len(observation_assets)>64 or any(a.role==MARKDOWN_ROLE or len(a.data)>MAX_ARTIFACT_BYTES
-                    for a in observation_assets) or sum(len(a.data) for a in observation_assets)>MAX_PACKET_BYTES
+            if (len(observation_assets)>64 or any(a.role==MARKDOWN_ROLE for a in observation_assets)
                     or len({(a.role,a.name) for a in observation_assets})!=len(observation_assets)):
                 raise ValueError("invalid cached observation artifacts")
+            check_storage_budget([len(a.data) for a in observation_assets])
             op=uuid4().hex
             work=self.installation.work/op
             work.mkdir(mode=0o700)
