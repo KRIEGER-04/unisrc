@@ -6,6 +6,8 @@ import base64
 import hashlib
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -140,6 +142,29 @@ class MigrationTest(unittest.TestCase):
             result=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault,apply=True,confirm=plan["digest"])
             doc=next(x for x in result["imported"] if x["legacy_note"]=="reference/documents/paper.md")
             self.assertEqual(lib.read_artifact(LOCAL_OWNER,doc["source_id"],doc["version_id"],"section","chapter.md"),b"# Chapter\n")
+
+    def test_cli_apply_automatically_audits_full_reference(self):
+        self.document()
+        # Not an indexed file: the integrity guard still checks its bytes.
+        self.write("reference/.ignored-by-git",b"preserve")
+        from docsrc.core.corpus_audit import snapshot,write_json
+        baseline=write_json(self.root/"baseline.json",snapshot(self.vault),self.vault)
+        cmd=[sys.executable,"-m","docsrc","--installation",str(self.state),
+             "migrate-legacy","--vault",str(self.vault)]
+        result=subprocess.run(cmd+["--plan"],capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        plan=json.loads(result.stdout)
+        directory=self.root/"migration-audit"
+        result=subprocess.run(cmd+["--apply","--confirm",plan["digest"],"--baseline",str(baseline),
+                                    "--audit-dir",str(directory)],capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        report=json.loads(result.stdout)
+        self.assertTrue(report["reference_audit"]["ok"])
+        self.assertEqual(report["reference_audit"]["counts"],{"added":0,"removed":0,"modified":0})
+        self.assertTrue((directory/"before.json").exists())
+        self.assertTrue((directory/"after.json").exists())
+        self.assertTrue((directory/"diff.json").exists())
+        self.assertIn(".ignored-by-git",json.loads((directory/"before.json").read_text())["entries"])
 
     def test_changed_plan_missing_hash_conflict(self):
         rel,note,raw=self.document()
