@@ -65,6 +65,16 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
             value = (value[0], value[1], value[2] or previous[2])
         owned[path] = value
 
+    from .author_views import inventory
+    try:
+        views = inventory(library,collection)
+        if views is not None:
+            if not views["complete"]:
+                finding("author_views_need_refresh")
+            for entry in views["files"]:
+                owned[entry["path"]]=(entry["sha256"],entry["size"],True)
+    except (CoreError,OSError,ValueError):
+        finding("author_views_manifest_unverified")
     hashed = 0
     for path, (digest, size, current) in owned.items():
         relative = PurePosixPath(path)
