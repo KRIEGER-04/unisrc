@@ -1,4 +1,10 @@
-"""Recover a typed representation from exact registered version bytes."""
+"""Recover typed representations from exact registered version bytes.
+
+Legacy adoption retains the original Markdown at its existing path. A verified
+logical representation records the identity and owned-link projection without
+injecting Docsrc frontmatter into those bytes. Later revisions use native
+headers at the same canonical path.
+"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -9,10 +15,55 @@ from typing import TYPE_CHECKING
 
 from .commands import CoreError, IntegrityError
 from .filesystem import verify
-from .models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from .models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, sha256
 
 if TYPE_CHECKING:
     from .library import Library
+
+LEGACY_ROLE="legacy_representation"
+LEGACY_FORMAT="DocsrcAdoptedMarkdown/v1"
+
+
+def legacy_projection(library: Library, artifacts, markdown: bytes) -> dict | None:
+    """Match the exact adopted revision, not a later native version."""
+    digest=sha256(markdown)
+    found=[]
+    for a in artifacts:
+        if a["role"]!=LEGACY_ROLE:
+            continue
+        try:
+            value=json.loads(verify(library._path(a["path"]),a["sha256"],a["size"]))
+            if not isinstance(value,dict) or value.get("format")!=LEGACY_FORMAT:
+                raise ValueError("unknown legacy representation")
+            if value.get("markdown_sha256")!=digest:
+                continue
+            if (set(value)!={"format","identity","markdown_sha256","logical_markdown","legacy_path"}
+                    or not isinstance(value["logical_markdown"],str) or not value["logical_markdown"].strip()):
+                raise ValueError("invalid adopted representation")
+            SourceIdentity(**value["identity"])
+            found.append(value)
+        except (ValueError,TypeError,KeyError) as exc:
+            raise IntegrityError("invalid legacy Markdown representation") from exc
+    if len(found)>1 and any(x!=found[0] for x in found):
+        raise IntegrityError("conflicting adopted Markdown representations")
+    return found[0] if found else None
+
+
+def logical_body(library: Library, version_id: str, markdown: bytes, markdown_path: str) -> str:
+    """Verified logical body for generated views/exports/Obsidian embeds.
+
+    Callers have already authorized the version and read its exact Markdown.
+    No bulk attachment reads are needed to rebase links.
+    """
+    artifacts=library._artifacts(version_id)
+    legacy=legacy_projection(library,artifacts,markdown)
+    if legacy is not None:
+        return legacy["logical_markdown"]
+    from docsrc.export.corpus import strip_markdown_frontmatter
+    from .links import restore_asset_links
+    base=str(PurePosixPath(markdown_path).parent)
+    paths={posixpath.relpath(a["path"],base):a["sha256"] for a in artifacts if a["role"]!="markdown"}
+    return restore_asset_links(strip_markdown_frontmatter(markdown.decode("utf-8")),paths)
 
 
 def read_packet(library: Library, source_id: str, version_id: str) -> DocumentPacket:
@@ -25,22 +76,28 @@ def read_packet(library: Library, source_id: str, version_id: str) -> DocumentPa
     note = next((a for a in artifacts if a["role"] == "markdown"), None)
     if note is None:
         raise IntegrityError("accepted version has no canonical Markdown")
-    content = verify(library._path(note["path"]), note["sha256"], note["size"]).decode("utf-8")
-    if not content.startswith("---\n") or "\n---\n\n" not in content:
-        raise IntegrityError("managed version lacks its canonical metadata header")
-    header, body = content.split("\n---\n\n", 1)
-    try:
-        fields = {key: json.loads(value) for line in header.splitlines()[1:]
-                  for key, value in [line.split(": ", 1)]}
-        identity = SourceIdentity(fields["source_namespace"], fields["source_external_id"])
-        if fields["docsrc_source_id"] != source_id or fields["docsrc_version_id"] != version_id:
-            raise IntegrityError("managed version identity mismatch")
-    except (KeyError, ValueError) as exc:
-        raise IntegrityError("invalid managed version header") from exc
-    base = str(PurePosixPath(note["path"]).parent)
-    paths = {posixpath.relpath(a["path"], base): a["sha256"] for a in artifacts if a["role"] != "markdown"}
-    from .links import restore_asset_links
-    body = restore_asset_links(body,paths)
+    data = verify(library._path(note["path"]), note["sha256"], note["size"])
+    legacy=legacy_projection(library,artifacts,data)
+    if legacy is not None:
+        identity=SourceIdentity(**legacy["identity"])
+        body=legacy["logical_markdown"]
+    else:
+        content=data.decode("utf-8")
+        if not content.startswith("---\n") or "\n---\n\n" not in content:
+            raise IntegrityError("managed version lacks its canonical metadata header")
+        header, body = content.split("\n---\n\n", 1)
+        try:
+            fields = {key: json.loads(value) for line in header.splitlines()[1:]
+                      for key, value in [line.split(": ", 1)]}
+            identity = SourceIdentity(fields["source_namespace"], fields["source_external_id"])
+            if fields["docsrc_source_id"] != source_id or fields["docsrc_version_id"] != version_id:
+                raise IntegrityError("managed version identity mismatch")
+        except (KeyError, ValueError) as exc:
+            raise IntegrityError("invalid managed version header") from exc
+        base = str(PurePosixPath(note["path"]).parent)
+        paths = {posixpath.relpath(a["path"], base): a["sha256"] for a in artifacts if a["role"] != "markdown"}
+        from .links import restore_asset_links
+        body = restore_asset_links(body,paths)
     assets = tuple(Artifact(a["role"], a["name"], a["media_type"],
                             verify(library._path(a["path"]), a["sha256"], a["size"]))
                    for a in artifacts if a["role"] != "markdown")
