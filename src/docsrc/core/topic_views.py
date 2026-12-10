@@ -85,11 +85,15 @@ def render(library, collection: str) -> dict[str, bytes]:
         raise CoreError("topic views exceed source budget")
     by_source = {r["source_id"]:dict(r) for r in rows}
     assignments: dict[str,set[str]] = defaultdict(set)
+    assignment_count=0
     for r in library.db.execute("""SELECT a.source_id,a.topic_id FROM semantic_topic_assignments a
         JOIN semantic_classifications sc ON (sc.collection,sc.source_id)=(a.collection,a.source_id)
         JOIN sources s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.source_id,sc.version_id)
         WHERE a.collection=? AND s.visibility='active' ORDER BY a.source_id,a.topic_id LIMIT ?""",
         (collection,MAX_MEMBERSHIPS+1)):
+        assignment_count+=1
+        if assignment_count>MAX_MEMBERSHIPS:
+            raise CoreError("topic views exceed membership budget")
         if r["source_id"] not in by_source:
             raise IntegrityError("topic membership lacks a current catalog source")
         topic=taxonomy.by_id.get(r["topic_id"])
