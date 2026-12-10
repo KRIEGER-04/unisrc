@@ -121,6 +121,26 @@ class MigrationTest(unittest.TestCase):
         after={str(p.relative_to(self.vault)):digest(p.read_bytes()) for p in (self.vault/"reference").rglob("*") if p.is_file()}
         self.assertEqual(before,after)
 
+    def test_marked_sidecar_and_plural_raw_category(self):
+        self.document()
+        self.write("reference/documents/assets/paper/.ingest-generated",b"")
+        self.write("reference/documents/assets/paper/sections/chapter.md",b"# Chapter\n")
+        raw=b"another original"
+        self.write("reference/books/raw/book.pdf",raw)
+        book="reference/books/book.md"
+        self.write(book,b"# Book\n")
+        self.insert("ingest_files",kind="book",sha256=digest(raw),raw_path="reference/books/raw/book.pdf",
+                    output_path=book,processed_at=WHEN,raw_root="vault",raw_relpath="book.pdf")
+        self.insert("raw_source_index",category="books",root_name="vault",relpath="book.pdf",
+                    size_bytes=len(raw),mtime_ns=1,sha256=digest(raw),indexed_at=WHEN)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            plan=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault)
+            self.assertTrue(plan["can_apply"],plan["issues"])
+            result=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault,apply=True,confirm=plan["digest"])
+            doc=next(x for x in result["imported"] if x["legacy_note"]=="reference/documents/paper.md")
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,doc["source_id"],doc["version_id"],"section","chapter.md"),b"# Chapter\n")
+
     def test_changed_plan_missing_hash_conflict(self):
         rel,note,raw=self.document()
         with open_installation(self.state) as (i,db):
