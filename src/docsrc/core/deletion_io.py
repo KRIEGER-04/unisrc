@@ -13,7 +13,6 @@ import stat
 from typing import Iterator
 
 from .commands import IntegrityError
- 
 
 @contextmanager
 def directory(root: Path, parts: tuple[str,...]) -> Iterator[int]:
