@@ -181,6 +181,43 @@ class TranscriptIntakeTest(unittest.TestCase):
             row = Library(i, db).list(LOCAL_OWNER)[0]
             self.assertEqual(row["external_id"], VIDEO)
 
+    @unittest.skipUnless(MEDIA_TOOLS, "FFmpeg not installed")
+    def test_youtube_audio_fallback_keeps_audio_and_replays_without_retrieval(self):
+        source = self.root / "audio.wav"
+        source.write_bytes(wav_bytes())
+        audio = self.root / "fixture.m4a"
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(source), "-c:a", "aac", str(audio)], check=True)
+        raw = audio.read_bytes()
+        native_calls = []
+        whisper_calls = []
+        transcribe = self.mock_whisper(whisper_calls)
+        def command(argv, **kwargs):
+            if argv[0] != "yt-dlp":
+                return transcribe(argv, **kwargs)
+            native_calls.append(argv)
+            if "--dump-single-json" in argv:
+                return json.dumps({"id": VIDEO, "title": "Fixture video", "channel": "Fixture Channel"}).encode()
+            self.assertNotIn("--skip-download", argv)
+            self.assertIn("bestaudio", argv[argv.index("--format")+1])
+            self.assertEqual(argv[-1], URL)
+            directory = Path(argv[argv.index("--output")+1]).parent
+            (directory / (VIDEO + ".m4a")).write_bytes(raw)
+            return b""
+        with open_installation(self.state) as (i, db), patch("docsrc.acquisition.transcripts.require"), \
+             patch("docsrc.acquisition.transcripts.bounded_stdout", side_effect=command):
+            lib = Library(i, db)
+            request = self.command("audio-fallback", locator=URL, youtube_audio_fallback=True)
+            result = acquire(lib, LOCAL_OWNER, request)
+            self.assertEqual(acquire(lib, LOCAL_OWNER, request), result)
+            duplicate = acquire(lib, LOCAL_OWNER, self.command("audio-fallback-again", locator=URL,
+                                                               youtube_audio_fallback=True))
+            self.assertEqual(result.version_id, duplicate.version_id)
+            self.assertEqual(len(native_calls), 2)
+            self.assertEqual(len(whisper_calls), 1)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, result.source_id, result.version_id,
+                                              "original", VIDEO+".m4a"), raw)
+            self.assertIn(b"Audio-only stream transcribed locally", lib.read_markdown(LOCAL_OWNER, result.source_id))
+
     def test_default_model_download_is_consent_gated_and_reusable(self):
         from docsrc.acquisition import model_download
         cache = self.root / "private-models" / "default"
