@@ -243,7 +243,10 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         if has_content:
             p=_packet(item,locator,scope,tags,observed,artifact)
             extras.extend(p.assets)
-        value=AcquisitionRequest(locator,profile="auto",tags=tags,observation_assets=tuple(extras))
+        tweet_media=item.metadata.get("tweet_media","all")
+        if "tweet_media" in item.metadata and (item.profile_hint!="tweet" or tweet_media not in {"none","images","all"}):
+            raise ValueError("invalid tweet media policy")
+        value=AcquisitionRequest(locator,profile="auto",tags=tags,observation_assets=tuple(extras),tweet_media=tweet_media)
         # Do not grant hosted model access or arbitrary provider profiles
         # through a browser capture. Shared URL dispatch owns retrieval.
         if resolve_profile(value) not in {"website","tweet","youtube"}:
