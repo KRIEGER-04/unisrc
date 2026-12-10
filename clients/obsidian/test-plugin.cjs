@@ -6,12 +6,17 @@ const fs=require("node:fs");
 const path=require("node:path");
 const {webcrypto}=require("node:crypto");
 const source=fs.readFileSync(path.join(__dirname,"docsrc-twitter-embed","main.js"),"utf8");
-const obsidian={Plugin:class{},PluginSettingTab:class{},Modal:class{},Notice:class{},MarkdownView:class{},
+const notices=[];
+const obsidian={Plugin:class{},PluginSettingTab:class{},Modal:class{},Notice:class{
+    constructor(message,duration){this.message=message;this.duration=duration;this.hidden=false;notices.push(this);}
+    hide(){this.hidden=true;}
+    setMessage(message){this.message=message;}
+},MarkdownView:class{},
     FileSystemAdapter:class{},TFile:class{},MarkdownRenderChild:class{},Platform:{isDesktopApp:true}};
 const context=vm.createContext({require:id=>id==="obsidian"?obsidian:require(id),module:{exports:{}},console,
     URL,crypto:webcrypto,navigator:{clipboard:{}},process});
 vm.runInContext(source,context,{filename:"main.js"});
-const f=vm.runInContext("({canonical,origin,spans,replaceSpans,formatEmbed,protectedNote,requestId,hiddenMediaTarget,mediaResource,renderHiddenMedia})",context);
+const f=vm.runInContext("({canonical,origin,spans,replaceSpans,formatEmbed,protectedNote,requestId,hiddenMediaTarget,mediaResource,renderHiddenMedia,targetFromElement,renderImageFallback,withFetchNotice})",context);
 const Plugin=context.module.exports;
 const serial=x=>JSON.parse(JSON.stringify(x));
 const id="1".repeat(32);
@@ -78,14 +83,37 @@ test("adapter renders existing hidden media without writing; missing and unsafe 
         const target=f.hiddenMediaTarget("./"+asset,"Note.md");
         assert.equal(await f.mediaResource(adapter,target),"app://local/"+asset);
         let child=null;
-        const el={isConnected:true,getAttribute:k=>k==="src"?"./"+asset:null,
-            querySelector:()=>child,replaceChildren:c=>{child=c;},
+        const attrs={src:"./"+asset};
+        const el={isConnected:false,getAttribute:k=>attrs[k]??null,textContent:"",
+            setAttribute:(k,v)=>attrs[k]=v,
+            querySelector:()=>child,querySelectorAll:()=>[],replaceChildren:c=>{child=c;},
             ownerDocument:{createElement:kind=>({kind,style:{},attrs:{},
                 setAttribute(k,v){this.attrs[k]=v;},getAttribute(k){return this.attrs[k];}})}};
         await f.renderHiddenMedia(el,"Note.md",adapter,new WeakMap());
         assert.equal(child.kind,"img");
         assert.equal(child.attrs.src,"app://local/"+asset);
         assert.equal(fs.readFileSync(full,"utf8"),"fixture");
+        // Obsidian may omit src and expose only the unresolved placeholder.
+        assert.deepEqual(serial(f.targetFromElement({getAttribute:()=>null,
+            textContent:'“./'+asset+'” could not be found.'},"Note.md")),target);
+        assert.deepEqual(serial(f.targetFromElement({getAttribute:k=>k==="data-href"?"../"+asset:null},
+            "Folder/Note.md")),target);
+        delete attrs.src;
+        delete attrs["data-docsrc-target"];
+        el.textContent='“./'+asset+'” could not be found.';
+        child=null;
+        await f.renderHiddenMedia(el,"Note.md",adapter,new Map());
+        assert.equal(child.kind,"img");
+        assert.equal(attrs["data-docsrc-target"],asset);
+        let revoked=null;
+        const win={URL:{createObjectURL:()=>"blob:fixture",revokeObjectURL:url=>{revoked=url;}},Blob};
+        child.ownerDocument={defaultView:win};
+        adapter.readBinary=async()=>new Uint8Array(fs.readFileSync(full)).buffer;
+        const attempt={};
+        await f.renderImageFallback(child,adapter,target,attempt,()=>true);
+        assert.equal(child.attrs.src,"blob:fixture");
+        attempt.dispose();
+        assert.equal(revoked,"blob:fixture");
         fs.unlinkSync(full);child=null;
         await f.renderHiddenMedia(el,"Note.md",adapter,new WeakMap());
         assert.equal(child,null);
@@ -94,6 +122,20 @@ test("adapter renders existing hidden media without writing; missing and unsafe 
         fs.symlinkSync(outside,full);
         assert.equal(await f.mediaResource(adapter,target),null);
     }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+test("persistent loading notice dismisses on success and failure",async()=>{
+    await f.withFetchNotice("Fetching tweet…",async n=>{
+        assert.equal(n.duration,0);assert.equal(n.hidden,false);
+    });
+    assert.equal(notices.at(-1).hidden,true);
+    await assert.rejects(f.withFetchNotice("Fetching tweet…",async()=>{throw Error("lost reply");}));
+    assert.equal(notices.at(-1).hidden,true);
+    const p=new Plugin();
+    p.settings={mode:"local",saveOnPaste:false,pasteFormat:"plain"};
+    p.preview=async()=>({status_id:"123",metadata:{authors:["Alice"],published_at:"2024-01-01",source_url:url},markdown:"body"});
+    const output=await p.render(url,[{start:0,end:url.length,url}],"Note.md");
+    assert.match(output,/body/);
+    assert.equal(notices.at(-1).hidden,true);
 });
 test("local capture persists before submission and retries exact request",async()=>{
     const p=new Plugin();
