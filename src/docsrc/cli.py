@@ -155,6 +155,7 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--language", help="YouTube caption language or local Whisper language (auto by default)")
     save.add_argument("--transcription-model", help="name of the locally configured Whisper model")
     save.add_argument("--download-model", action="store_true", help="authorize first-use default Whisper model download without prompting")
+    save.add_argument("--youtube-audio-fallback", action="store_true", help="if no matching YouTube captions exist, download audio only and transcribe locally")
     save.add_argument("--continuous-context", action="store_true", help="condition Whisper windows on previous text")
     save.add_argument("--caption-file", type=Path, help="explicitly supplied WebVTT for one YouTube URL; no retrieval").completer = completion.files
     save.add_argument("--caption-kind", choices=("creator", "automatic"), help="provenance of a supplied WebVTT track")
@@ -287,7 +288,8 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
             raise ValueError("author timeline saves require only X/Twitter author profile URLs; save other inputs separately")
         incompatible=("tags_from_path","resave_deleted","request_id","preserve_layout","page_markers",
                       "sections","vision_model","language","transcription_model","continuous_context",
-                      "caption_file","caption_kind","record_file","transcript_file","episode","podcast_transcript")
+                      "caption_file","caption_kind","record_file","transcript_file","episode","podcast_transcript",
+                      "youtube_audio_fallback","download_model")
         if any(getattr(args,name,None) for name in incompatible):
             raise ValueError("incompatible author timeline option; use date bounds and cursor to resume an author batch")
         from .core.author import save_authors
@@ -303,6 +305,11 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
         return int(any(row["error"] for row in result["authors"]))
     if timeline_options_requested(args):
         raise ValueError("author timeline options require X/Twitter author profile URLs")
+    if args.youtube_audio_fallback and any(
+            not value.lower().startswith(("https://", "http://"))
+            or (url_profile(value) if profile == "auto" else profile) != "youtube"
+            for value in args.inputs):
+        raise ValueError("YouTube audio fallback requires only YouTube video URLs")
     root_id = args.request_id or uuid4().hex
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}", root_id):
         raise ValueError("invalid request ID")
@@ -407,7 +414,8 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
                     preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections,
                     vision_model=args.vision_model, language=args.language,
                     transcription_model=args.transcription_model, continuous_context=args.continuous_context,
-                    episode=args.episode, podcast_transcript=args.podcast_transcript))
+                    episode=args.episode, podcast_transcript=args.podcast_transcript,
+                    youtube_audio_fallback=args.youtube_audio_fallback))
                 continue
             for item in discover(Path(value), excluded):
                 if item.error:
@@ -685,8 +693,9 @@ def main(argv: list[str] | None = None) -> int:
             emit({"model": DEFAULT_MODEL, "path": str(path)})
             return 0
         if getattr(args, "download_model", False) and (args.destination is not None
-                or args.command == "stage" or args.profile not in {"audio", "video"}):
-            raise CoreError("--download-model requires explicit local audio or video acquisition")
+                or args.command == "stage" or (args.profile not in {"audio", "video"}
+                and not getattr(args, "youtube_audio_fallback", False))):
+            raise CoreError("--download-model requires explicit local audio/video or YouTube audio fallback")
         if args.command == "completion":
             if args.destination is not None or args.collection is not None:
                 raise CoreError("completion does not select a destination or collection")
