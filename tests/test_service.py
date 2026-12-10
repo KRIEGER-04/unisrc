@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sqlite3
 import socket
 import subprocess
 import sys
@@ -56,12 +57,13 @@ class ServiceTest(unittest.TestCase):
         self.process=None
         self.addCleanup(self.stop)
 
-    def start(self,lan=None,authentication="required"):
+    def start(self,lan=None,authentication="required",launcher=None):
         extra=["--lan",lan] if lan is not None else []
         if authentication is not None:
             extra.extend(["--auth",authentication])
-        self.process=subprocess.Popen([sys.executable,"-m","docsrc","--installation",str(self.state),"serve","--port","0",*extra],
-                                      stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        command=([sys.executable,"-m","docsrc","--installation",str(self.state),"serve","--port","0",*extra]
+                 if launcher is None else [sys.executable,"-c",launcher,str(self.state)])
+        self.process=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         deadline=time.monotonic()+15
         while time.monotonic()<deadline:
             if self.process.poll() is not None:
@@ -290,6 +292,91 @@ class ServiceTest(unittest.TestCase):
         remote("--destination","auth","add","--bookmark","https://example.org/authorized",env=env)
         self.assertNotIn(self.capture["token"],(client_state/"remote-clients.json").read_text())
         self.assertFalse((client_state/"registry.sqlite3").exists())
+
+    def test_cli_metadata_reads_committed_wal_during_offline_writer(self):
+        from docsrc.core.installation import open_read_snapshot
+        from docsrc.core.collections import create_collection
+        with open_installation(self.state) as (i,db):
+            create_collection(db,"committed",library=self.notes)
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT INTO collections VALUES ('uncommitted')")
+            with open_read_snapshot(self.state) as (_,reader):
+                self.assertEqual([r[0] for r in reader.execute("SELECT id FROM collections ORDER BY id")],
+                                 ["committed","reference"])
+                with self.assertRaises(sqlite3.OperationalError):
+                    reader.execute("INSERT INTO collections VALUES ('illegal')")
+            result=self.cli("collections","list")
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(json.loads(result.stdout)["items"],["committed","reference"])
+            result=self.cli("--collection","reference","status")
+            self.assertEqual(result.returncode,0,result.stderr)
+            result=self.cli("--collection","reference","library","list")
+            self.assertEqual(result.returncode,0,result.stderr)
+            result=self.cli("--collection","reference","operations")
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertNotEqual(self.cli("collections","create","second-writer").returncode,0)
+            db.rollback()
+
+    def test_http_and_cli_reads_during_blocked_service_writer(self):
+        from concurrent.futures import ThreadPoolExecutor
+        # Block an actual scheduler operation on the writer thread, keeping
+        # an uncommitted SQLite write open. Reads must not queue behind it.
+        launcher = """
+import sys,time
+from pathlib import Path
+from docsrc.connectors.scheduler import Scheduler
+from docsrc.server.runtime import serve
+state=Path(sys.argv[1])
+original=Scheduler.run_due
+def blocking(self,*args,**kwargs):
+    trigger=state/"test-trigger"
+    if trigger.exists():
+        trigger.unlink()
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.execute("INSERT INTO collections VALUES ('uncommitted')")
+        (state/"test-started").touch()
+        try:
+            deadline=time.monotonic()+12
+            while not (state/"test-release").exists() and time.monotonic()<deadline:
+                time.sleep(.02)
+        finally:
+            self.db.rollback()
+    return original(self,*args,**kwargs)
+Scheduler.run_due=blocking
+serve(state,0,authentication="required")
+"""
+        self.start(launcher=launcher)
+        self.login()
+        (self.state/"test-trigger").touch()
+        release=self.state/"test-release"
+        self.addCleanup(release.touch)
+        deadline=time.monotonic()+5
+        while not (self.state/"test-started").exists() and time.monotonic()<deadline:
+            time.sleep(.02)
+        self.assertTrue((self.state/"test-started").exists())
+        try:
+            began=time.monotonic()
+            self.assertEqual(self.owner_call("GET","/api/v2/collections")["items"],["reference"])
+            self.assertEqual(self.owner_call("GET","/api/v2/overview")["sources"],0)
+            self.assertEqual(self.owner_call("POST","/api/v2/library/search",{"query":"fixture"})["items"],[])
+            self.assertEqual(self.http("GET","/api/v2/collections",headers=self.bearer())[0],403)
+            self.assertEqual(self.http("GET","/api/v2/collections")[0],401)
+            cli=self.cli("collections","list")
+            self.assertEqual(cli.returncode,0,cli.stderr)
+            self.assertEqual(json.loads(cli.stdout)["items"],["reference"])
+            self.assertLess(time.monotonic()-began,6)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                queued=pool.submit(self.owner_call,"POST","/api/v2/collections",{"id":"new"})
+                try:
+                    time.sleep(.25)
+                    self.assertFalse(queued.done())
+                    self.assertEqual(self.owner_call("GET","/api/v2/collections")["items"],["reference"])
+                finally:
+                    release.touch()
+                self.assertEqual(queued.result(timeout=10)["id"],"new")
+            self.assertEqual(self.owner_call("GET","/api/v2/collections")["items"],["new","reference"])
+        finally:
+            release.touch()
 
     def test_real_service_cli_parity_and_writer_fence(self):
         before=self.root/"before.txt"
