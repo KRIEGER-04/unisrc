@@ -1,0 +1,423 @@
+"use strict";
+// Docsrc Twitter Embed. UI adapted from the supplied X/Twitter Post Embed
+// workflow; Docsrc alone owns all canonical notes, evidence and indexing.
+const {Plugin, PluginSettingTab, Setting, Modal, Notice, MarkdownView,
+       Platform, FileSystemAdapter, TFile, requestUrl} = require("obsidian");
+
+const DEFAULTS = Object.freeze({
+    mode: "local", cli: "doc", installation: "", collection: "reference",
+    origin: "http://127.0.0.1:8765", allowLan: false, remoteBinding: null,
+    autoPasteEmbed: true, saveOnPaste: false, pasteFormat: "blockquote",
+    includeTweetDate: false, metadataAtTop: false, separatorPosition: "none",
+    mediaMode: "all", copyPathToClipboard: true, openAfterSave: false,
+});
+const LEGACY_KEYS = ["autoPasteEmbed","saveOnPaste","pasteFormat","includeTweetDate",
+    "metadataAtTop","separatorPosition","mediaMode","copyPathToClipboard","openAfterSave"];
+const STATUS_RE = /https?:\/\/(?:www\.)?(?:x\.com|twitter\.com|mobile\.twitter\.com)\/(?:[A-Za-z0-9_]{1,15}|i\/web)\/status\/\d{1,25}(?!\d)(?:\/[A-Za-z0-9_\/-]*)?(?:\?[^\s<>()\[\]"']*)?/gi;
+const HEX = /^[0-9a-f]{32}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const COLLECTION = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+function canonical(raw) {
+    const u = new URL(raw);
+    if (!["http:","https:"].includes(u.protocol) || u.username || u.password || u.port ||
+        !["x.com","www.x.com","twitter.com","www.twitter.com","mobile.twitter.com"].includes(u.hostname)) {
+        throw new Error("Expected a public X/Twitter status URL.");
+    }
+    const match = u.pathname.match(/^\/(?:[A-Za-z0-9_]{1,15}|i\/web)\/status\/(\d{1,25})(?:\/[^?#]*)?$/);
+    if (!match) throw new Error("Expected an X/Twitter status URL, not a profile.");
+    return "https://x.com/i/status/" + match[1];
+}
+function statusId(url) { return canonical(url).split("/").pop(); }
+function origin(value, allowLan) {
+    const u = new URL(value);
+    if (u.username || u.password || u.search || u.hash || u.pathname !== "/")
+        throw new Error("Use an exact server origin, without a path or credentials.");
+    if (u.protocol === "https:") return u.origin;
+    if (u.protocol !== "http:") throw new Error("Use HTTPS or a trusted local HTTP server.");
+    if (["localhost","127.0.0.1"].includes(u.hostname)) return u.origin;
+    const octets = u.hostname.split(".").map(Number);
+    const privateIp = /^\d+\.\d+\.\d+\.\d+$/.test(u.hostname) && octets.every(x => x>=0 && x<=255) &&
+        (octets[0]===10 || octets[0]===192 && octets[1]===168 ||
+         octets[0]===172 && octets[1]>=16 && octets[1]<=31);
+    if (!allowLan || !privateIp) throw new Error("Unencrypted HTTP requires an explicitly trusted private LAN IPv4 address.");
+    return u.origin;
+}
+function requestId() {
+    if (!globalThis.crypto || typeof globalThis.crypto.getRandomValues!=="function") throw new Error("Secure randomness unavailable.");
+    const bytes=globalThis.crypto.getRandomValues(new Uint8Array(16));
+    bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
+    const h=Array.from(bytes,x=>x.toString(16).padStart(2,"0")).join("");
+    return [h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join("-");
+}
+function safeRelative(value) {
+    return typeof value==="string" && value.endsWith(".md") && !value.startsWith("/") &&
+        !/[\r\n\\|[\]]/.test(value) && value.split("/").every(x=>x && x!=="." && x!=="..");
+}
+function validEmbed(result,url) {
+    if (!result || result.schema!=="DocsrcTweetEmbed/v1" || result.status_id!==statusId(url))
+        throw new Error("Docsrc returned an unexpected tweet identity.");
+    return result;
+}
+function safeText(value) { return String(value||"").replace(/[\r\n]/g," ").replace(/[\\*_#[\]<>|]/g,"\\$&"); }
+function formatEmbed(value, settings) {
+    const meta=value.metadata||{};
+    const author=safeText((meta.authors||[])[0]||"Unknown author");
+    const date=settings.includeTweetDate && meta.published_at ? " — "+safeText(meta.published_at) : "";
+    const url=canonical(meta.source_url||("https://x.com/i/status/"+value.status_id));
+    let body=String(value.markdown||"").trim();
+    // Use the backend's exact rendered thread and owned links, not a second
+    // extractor. Remove only its redundant final canonical source link.
+    body=body.replace(/\n+\[View source\]\(https:\/\/x\.com\/[A-Za-z0-9_]+\/status\/\d+\)\s*$/,"");
+    let footer="— "+author+date+" ([Source]("+url+"))";
+    if (value.vault_path && safeRelative(value.vault_path)) footer+=" · [[/"+value.vault_path+"|Archived tweet]]";
+    const combined=settings.metadataAtTop ? footer+"\n\n"+body : body+"\n\n"+footer;
+    const quote=combined.split("\n").map(line=>line ? "> "+line : ">").join("\n");
+    let result=settings.pasteFormat==="plain" ? combined : settings.pasteFormat==="callout"
+        ? "> [!quote] "+author+date+"\n"+quote : quote;
+    if (["above","both"].includes(settings.separatorPosition)) result="---\n"+result;
+    if (["below","both"].includes(settings.separatorPosition)) result+="\n---";
+    return result;
+}
+function spans(text, existing=false) {
+    const result=[];
+    let fence=null, offset=0;
+    for (const line of text.split("\n")) {
+        const marker=line.match(/^\s*(\x60{3,}|~{3,})/);
+        if (existing && marker) {
+            if (!fence) fence=marker[1]; else if (fence[0]===marker[1][0] && marker[1].length>=fence.length) fence=null;
+        } else if (!fence) {
+            for (const m of line.matchAll(STATUS_RE)) {
+                const start=m.index,end=start+m[0].length;
+                if (existing && (line.slice(0,start).endsWith("](") || line.slice(0,start).endsWith("<") ||
+                    line.slice(0,start).split("\x60").length%2===0)) continue;
+                try { result.push({start:offset+start,end:offset+end,url:canonical(m[0])}); } catch (_) {}
+            }
+        }
+        offset+=line.length+1;
+    }
+    return result;
+}
+function replaceSpans(text,matches,values) {
+    for (const m of matches.slice().reverse()) {
+        if (values.has(m.url)) text=text.slice(0,m.start)+"\n\n"+values.get(m.url)+"\n\n"+text.slice(m.end);
+    }
+    return text;
+}
+function protectedNote(editor,file) {
+    const text=editor.getValue();
+    const header=text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+    return !!(header && /^(?:docsrc_source_id|docsrc_version_id|generated_by):/m.test(header[1])) ||
+        !!(file && /(?:^|\/)(?:_authors|\.docsrc)(?:\/|$)|\/[0-9a-f]{32}\/(?:document|\.version-[0-9a-f]{32})\.md$/.test(file.path));
+}
+
+class InputModal extends Modal {
+    constructor(app,title,label,callback,password=false) {
+        super(app);this.title=title;this.label=label;this.callback=callback;this.password=password;
+    }
+    onOpen() {
+        const el=this.contentEl;el.createEl("h2",{text:this.title});
+        const input=el.createEl("input",{type:this.password?"password":"text",placeholder:this.label});
+        input.style.width="100%";
+        const button=el.createEl("button",{text:"Continue",cls:"mod-cta"});
+        const submit=()=>{const value=input.value.trim();this.close();this.callback(value);};
+        button.onclick=submit;input.addEventListener("keydown",e=>{if(e.key==="Enter")submit();});
+        input.focus();
+    }
+    onClose(){this.contentEl.empty();}
+}
+class ConfirmDiscard extends Modal {
+    constructor(app,id,callback){super(app);this.id=id;this.callback=callback;}
+    onOpen(){
+        this.contentEl.createEl("h2",{text:"Discard local pending receipt?"});
+        this.contentEl.createEl("p",{text:"This does not undo a save or stage that may already have committed. Request: "+this.id});
+        this.contentEl.createEl("button",{text:"Discard local copy",cls:"mod-warning"}).onclick=()=>{this.close();this.callback();};
+    }
+    onClose(){this.contentEl.empty();}
+}
+
+class DocsrcTwitterEmbed extends Plugin {
+    async onload(){
+        const previous=await this.loadData();
+        let prefs=previous?.settings||{};
+        if (!previous) {
+            try {
+                const old=JSON.parse(await this.app.vault.adapter.read((this.app.vault.configDir||".obsidian")+"/plugins/x-twitter-post-embed/data.json"));
+                prefs=Object.fromEntries(LEGACY_KEYS.filter(k=>k in old).map(k=>[k,old[k]]));
+            } catch (_) {}
+        }
+        this.settings={...DEFAULTS,...prefs};
+        if (!previous && !Platform.isDesktopApp) this.settings.mode="server";
+        this.pending=previous?.pending||null;
+        this.token="";
+        this.queue=Promise.resolve();
+        await this.persist();
+        this.addRibbonIcon("twitter","Save X post to Docsrc",()=>this.ask("save"));
+        this.addCommand({id:"save-x-post",name:"Save X post",callback:()=>this.ask("save")});
+        this.addCommand({id:"stage-x-post",name:"Stage X post for review",callback:()=>this.ask("stage")});
+        this.addCommand({id:"parse-unparsed-links",name:"Parse unparsed tweet links in current note",
+            editorCallback:(editor,view)=>this.run(()=>this.parse(editor,view.file))});
+        this.addCommand({id:"retry-pending",name:"Retry pending Docsrc capture",callback:()=>this.run(()=>this.retry())});
+        this.addCommand({id:"discard-pending",name:"Discard pending local capture",callback:()=>{
+            if (!this.pending) return new Notice("No pending capture.");
+            new ConfirmDiscard(this.app,this.pending.id,()=>this.run(async()=>{this.pending=null;await this.persist();})).open();
+        }});
+        this.addCommand({id:"set-session-token",name:"Enter capture token for this session",callback:()=>this.askToken()});
+        this.addSettingTab(new DocsrcSettings(this.app,this));
+        this.registerEvent(this.app.workspace.on("editor-paste",(evt,editor,view)=>{
+            if(evt.defaultPrevented||!this.settings.autoPasteEmbed||protectedNote(editor,view.file))return;
+            const text=evt.clipboardData?.getData("text/plain")||"";
+            const found=spans(text);
+            if(!found.length)return;
+            evt.preventDefault();
+            const start=editor.getCursor("from");
+            editor.replaceSelection(text);
+            const end=editor.getCursor("to");
+            const file=view.file, filePath=file?.path;
+            this.run(async()=>{
+                const replacement=await this.render(text,found,filePath);
+                if(view.file?.path!==filePath||editor.getRange(start,end)!==text){
+                    new Notice("Note changed during retrieval; original paste left untouched.");return;
+                }
+                editor.replaceRange(replacement,start,end);
+            });
+        }));
+        if (this.pending) new Notice("Docsrc has an unresolved capture. Use Retry pending Docsrc capture.",10000);
+    }
+    async persist(){await this.saveData({settings:this.settings,pending:this.pending});}
+    run(task){
+        const next=this.queue.then(task);
+        this.queue=next.catch(err=>{new Notice("Docsrc: "+String(err?.message||err).slice(0,280),10000);});
+        return this.queue;
+    }
+    ask(action){
+        new InputModal(this.app,action==="save"?"Save X post":"Stage X post","https://x.com/…/status/…",
+            raw=>this.run(async()=>this.notifyReceipt(await this.capture(canonical(raw),action,null)))).open();
+    }
+    askToken(){
+        new InputModal(this.app,"Session capture token","Leave blank for trusted access",value=>{
+            this.token=value;new Notice("Token set for this session only.");
+        },true).open();
+    }
+    async parse(editor,file){
+        if(protectedNote(editor,file))throw new Error("Docsrc-managed notes are read-only; use an annotation note.");
+        const original=editor.getValue(),path=file?.path,found=spans(original,true);
+        if(!found.length){new Notice("No bare X/Twitter status links found.");return;}
+        const updated=await this.render(original,found,path);
+        if(editor.getValue()!==original||file?.path!==path){new Notice("Note changed; no text replaced.");return;}
+        editor.setValue(updated);
+    }
+    async render(text,found,note){
+        const values=new Map();
+        // Serialized to match the backend's single writer and avoid provider bursts.
+        for(const url of new Set(found.map(m=>m.url))){
+            try {
+                let value;
+                if(this.settings.saveOnPaste && this.settings.mode==="local")
+                    value=await this.capture(url,"save",note||null);
+                else {
+                    value=await this.preview(url);
+                    if(this.settings.saveOnPaste) {
+                        try{await this.capture(url,"save",null);}
+                        catch(err){new Notice("Preview ready; save unresolved. Use Retry pending capture.",10000);}
+                    }
+                }
+                values.set(url,formatEmbed(value,this.settings));
+            } catch(err) {
+                new Notice("Tweet left as a link: "+String(err?.message||err).slice(0,180),7000);
+            }
+        }
+        return replaceSpans(text,found,values);
+    }
+    localSettings(){
+        if(!Platform.isDesktopApp||!(this.app.vault.adapter instanceof FileSystemAdapter))
+            throw new Error("Local CLI is desktop-only. Select Server mode for mobile.");
+        if(!COLLECTION.test(this.settings.collection))throw new Error("Set an explicit collection.");
+        return {mode:"local",cli:this.settings.cli,installation:this.settings.installation,
+            collection:this.settings.collection,vault:this.app.vault.adapter.getBasePath()};
+    }
+    async cli(config,args){
+        const path=require("path"),os=require("os"),{execFile}=require("child_process");
+        let executable=config.cli==="doc"?"doc":config.cli.replace(/^~(?=\/)/,os.homedir());
+        if(executable!=="doc"&&!path.isAbsolute(executable))throw new Error("Choose doc on PATH or an absolute executable.");
+        const base=[];
+        if(config.installation)base.push("--installation",config.installation.replace(/^~(?=\/)/,os.homedir()));
+        if(!COLLECTION.test(config.collection))throw new Error("Invalid collection.");
+        base.push("--collection",config.collection);
+        const env={...process.env,PATH:[path.join(os.homedir(),".local/bin"),"/opt/homebrew/bin","/usr/local/bin",process.env.PATH||"/usr/bin:/bin"].join(path.delimiter)};
+        return await new Promise((resolve,reject)=>{
+            execFile(executable,[...base,...args],{cwd:config.vault,env,timeout:600000,maxBuffer:16*1024*1024},
+                (err,stdout,stderr)=>{
+                    if(err)return reject(new Error((stderr||err.message).slice(0,280)));
+                    try{resolve(JSON.parse(stdout));}catch(_){reject(new Error("Invalid Docsrc CLI response."));}
+                });
+        });
+    }
+    async remoteRequest(config,endpoint,body,binding=null,allow404=false){
+        const base=origin(config.origin,config.allowLan);
+        if(!COLLECTION.test(config.collection))throw new Error("Set an explicit collection.");
+        const headers={"X-Docsrc-Client":"1"};
+        if(this.token)headers.Authorization="Bearer "+this.token;
+        if(binding){
+            headers["X-Docsrc-Installation"]=binding.installation;
+            headers["X-Docsrc-Principal"]=binding.principal;
+        }
+        let response;
+        try{
+            response=await requestUrl({url:base+"/api/v2/collections/"+config.collection+endpoint,
+                method:body===undefined?"GET":"POST",headers,contentType:body===undefined?undefined:"application/json",
+                body,throw:false});
+        }catch(_){throw new Error("Server response unavailable; any submitted capture remains pending.");}
+        if(allow404 && response.status===404)return null;
+        if(response.status<200||response.status>=300)throw new Error("Docsrc server returned HTTP "+response.status+".");
+        return response.json;
+    }
+    async remoteConfig(){
+        const config={mode:"server",origin:origin(this.settings.origin,this.settings.allowLan),
+            allowLan:this.settings.allowLan,collection:this.settings.collection};
+        const caps=await this.remoteRequest(config,"/capabilities");
+        if(caps.schema!=="CaptureCapabilities/v2"||caps.capture_only!==true||
+            !caps.destinations?.includes(config.collection)||!HEX.test(caps.installation_id)||
+            typeof caps.principal_id!=="string"||!caps.tweet_preview)
+            throw new Error("Connect to an authorized, current Docsrc capture service.");
+        const binding={installation:caps.installation_id,principal:caps.principal_id};
+        const old=this.settings.remoteBinding;
+        if(old&&(old.origin!==config.origin||old.collection!==config.collection||
+                 old.installation!==binding.installation||old.principal!==binding.principal))
+            throw new Error("Server identity changed; explicitly reconnect in plugin settings.");
+        if(!old){this.settings.remoteBinding={...binding,origin:config.origin,collection:config.collection};await this.persist();}
+        return {...config,binding};
+    }
+    async preview(url){
+        const media=this.settings.mediaMode;
+        if(this.settings.mode==="local"){
+            const cfg=this.localSettings();
+            return validEmbed(await this.cli(cfg,["tweet-embed",url,"--media",media]),url);
+        }
+        const cfg=await this.remoteConfig();
+        return validEmbed(await this.remoteRequest(cfg,"/tweet-preview",JSON.stringify({locator:url,media}),cfg.binding),url);
+    }
+    async capture(url,action,note){
+        if(this.pending)throw new Error("Resolve the pending capture before starting another.");
+        const media=this.settings.mediaMode;
+        if(!["save","stage"].includes(action)||!["none","images","all"].includes(media))
+            throw new Error("Invalid capture policy.");
+        const id=requestId();
+        let cfg;
+        if(this.settings.mode==="local"){
+            cfg=this.localSettings();
+            const info=await this.cli(cfg,["status"]);
+            if(!HEX.test(info.installation_id)||info.collection!==cfg.collection)
+                throw new Error("Unexpected Docsrc installation identity.");
+            cfg={...cfg,expected:info.installation_id};
+        }else cfg=await this.remoteConfig();
+        const wire=cfg.mode==="server"?JSON.stringify({schema_version:2,capture_id:id,
+            source_channel:"obsidian",requested_destination:cfg.collection,sensitivity:"public",
+            items:[{item_id:"1",locator:url,profile_hint:"tweet",capture_intent:"url_only",
+                acquisition_policy:"server_if_allowed",metadata:{status_id:statusId(url),tweet_media:media},
+                handling_intent:action==="save"?"retain":"stage"}]}):null;
+        this.pending={id,url,action,media,note,config:cfg,wire};
+        await this.persist();
+        return this.submitPending();
+    }
+    async submitPending(){
+        const p=this.pending;
+        if(!p||!UUID.test(p.id)||canonical(p.url)!==p.url||!["save","stage"].includes(p.action)||
+            !["none","images","all"].includes(p.media)||!COLLECTION.test(p.config?.collection))
+            throw new Error("Invalid pending capture; inspect/discard it explicitly.");
+        let value;
+        if(p.config.mode==="local"){
+            if(!Platform.isDesktopApp||!(this.app.vault.adapter instanceof FileSystemAdapter)||
+                p.config.vault!==this.app.vault.adapter.getBasePath()||!HEX.test(p.config.expected))
+                throw new Error("Pending capture belongs to another local vault or installation.");
+            const args=["tweet-embed",p.url,"--action",p.action,"--request-id",p.id,
+                "--expect-installation",p.config.expected,"--media",p.media,"--vault",p.config.vault];
+            if(p.note)args.push("--note",p.note);
+            value=validEmbed(await this.cli(p.config,args),p.url);
+            if(!["saved","duplicate","staged"].includes(value.status)||value.receipt?.request_id!==p.id)
+                throw new Error("No verified local receipt; capture remains pending.");
+        }else if(p.config.mode==="server"){
+            const cfg=p.config,binding=cfg.binding;
+            const wire=JSON.parse(p.wire);
+            if(wire.capture_id!==p.id||wire.requested_destination!==cfg.collection||wire.items?.[0]?.locator!==p.url||
+                wire.items[0].handling_intent!==(p.action==="save"?"retain":"stage")||!HEX.test(binding?.installation))
+                throw new Error("Invalid pending server envelope.");
+            const caps=await this.remoteRequest(cfg,"/capabilities",undefined,binding);
+            if(caps.installation_id!==binding.installation||caps.principal_id!==binding.principal)
+                throw new Error("Server or principal changed; reconnect to the original destination.");
+            let result=await this.remoteRequest(cfg,"/captures/by-request/"+p.id,undefined,binding,true);
+            const settled=r=>r&&r.items?.length===1&&
+                (r.items[0].processing_state==="registered"&&r.items[0].native_commit_verified===true||
+                 r.items[0].processing_state==="needs_review"&&r.items[0].reference_state==="staged"&&r.items[0].payload_available===true);
+            if(!settled(result))result=await this.remoteRequest(cfg,"/captures",p.wire,binding);
+            if(result?.schema!=="CaptureStatus/v2"||result.capture_id!==p.id||result.destination!==cfg.collection||!settled(result))
+                throw new Error("Server did not confirm a retained or staged capture; inspect and retry.");
+            value={status:result.items[0].reference_state==="staged"?"staged":result.items[0].already_saved?"duplicate":"saved",
+                status_id:statusId(p.url),receipt:result};
+        }else throw new Error("Unknown pending transport.");
+        this.pending=null;
+        try{await this.persist();}catch(err){this.pending=p;throw err;}
+        return value;
+    }
+    async retry(){
+        if(!this.pending){new Notice("No pending capture.");return;}
+        await this.notifyReceipt(await this.submitPending());
+    }
+    async notifyReceipt(value){
+        new Notice(value.status==="staged"?"Tweet staged for review.":value.status==="duplicate"?"Tweet already archived.":"Tweet archived in Docsrc.");
+        if(!safeRelative(value.vault_path))return;
+        const file=this.app.vault.getAbstractFileByPath(value.vault_path);
+        if(this.settings.copyPathToClipboard){
+            try{await navigator.clipboard.writeText("[[/"+value.vault_path+"]]");}catch(_){}
+        }
+        if(this.settings.openAfterSave){
+            if(file instanceof TFile)await this.app.workspace.getLeaf(false).openFile(file);
+            else new Notice("Saved note not yet indexed by Obsidian; use the copied path.");
+        }
+    }
+    async update(key,value){
+        if(this.pending && ["mode","cli","installation","collection","origin","allowLan"].includes(key))
+            throw new Error("Resolve the pending capture before changing its destination.");
+        this.settings[key]=value;
+        if(["origin","collection","allowLan"].includes(key))this.settings.remoteBinding=null;
+        await this.persist();
+    }
+}
+
+class DocsrcSettings extends PluginSettingTab {
+    constructor(app,plugin){super(app,plugin);this.plugin=plugin;}
+    display(){
+        const el=this.containerEl,p=this.plugin;el.empty();
+        const set=(key,value)=>p.run(()=>p.update(key,value));
+        el.createEl("h2",{text:"Docsrc Twitter Embed"});
+        new Setting(el).setName("Backend").setDesc("Local CLI (desktop) or Docsrc capture service (desktop/mobile).")
+            .addDropdown(d=>d.addOption("local","Local CLI").addOption("server","Server").setValue(p.settings.mode)
+                .onChange(v=>{set("mode",v).then(()=>this.display());}));
+        for(const [key,label,desc] of [
+            ["cli","CLI executable","doc on PATH, or an absolute path to the installed CLI."],
+            ["installation","Installation directory","Blank uses the CLI default."],
+            ["collection","Collection","Explicit Docsrc collection ID."],
+            ["origin","Service origin","For server mode. Exact HTTP(S) origin."],
+        ])new Setting(el).setName(label).setDesc(desc).addText(t=>t.setValue(p.settings[key]).onChange(v=>set(key,v.trim())));
+        new Setting(el).setName("Trust unencrypted private LAN").setDesc("HTTP exposes content and credentials to the network.")
+            .addToggle(t=>t.setValue(p.settings.allowLan).onChange(v=>set("allowLan",v)));
+        new Setting(el).setName("Server connection").setDesc("Capture token is session-only. Reconnect explicitly after a server/principal change.")
+            .addButton(b=>b.setButtonText("Token").onClick(()=>p.askToken()))
+            .addButton(b=>b.setButtonText("Reconnect").onClick(()=>p.run(async()=>{
+                if(p.pending)throw new Error("Resolve pending capture first.");
+                p.settings.remoteBinding=null;await p.persist();await p.remoteConfig();new Notice("Docsrc service verified.");
+            })));
+        for(const [key,label] of [["autoPasteEmbed","Auto-embed pasted tweet URLs"],["saveOnPaste","Also archive on paste"],
+            ["includeTweetDate","Include date"],["metadataAtTop","Metadata above body"],
+            ["copyPathToClipboard","Copy saved note link (local vault only)"],["openAfterSave","Open saved note (local vault only)"]])
+            new Setting(el).setName(label).addToggle(t=>t.setValue(!!p.settings[key]).onChange(v=>set(key,v)));
+        for(const [key,label,options] of [["pasteFormat","Paste format",["blockquote","callout","plain"]],
+            ["mediaMode","Media archive policy",["none","images","all"]],
+            ["separatorPosition","Separators",["none","above","below","both"]]])
+            new Setting(el).setName(label).addDropdown(d=>{for(const x of options)d.addOption(x,x);d.setValue(p.settings[key]).onChange(v=>set(key,v));});
+        new Setting(el).setName("Pending capture").setDesc(p.pending?p.pending.id:"None")
+            .addButton(b=>b.setButtonText("Retry").onClick(()=>p.run(()=>p.retry())));
+        el.createEl("p",{text:"Author/year pages, stored media, deduplication and indexing are managed by Docsrc. The plugin never edits canonical notes."});
+    }
+}
+module.exports=DocsrcTwitterEmbed;
