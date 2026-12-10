@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .commands import CoreError
-from .filesystem import MAX_PACKET_BYTES, checked_dir, verify
+from .filesystem import packet_limit, exceeds, checked_dir, verify
 from .library import packet_fingerprint
 from .models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, sha256
 
@@ -31,7 +31,7 @@ def encode_packets(packets: tuple[DocumentPacket, ...]) -> tuple[list[dict], dic
             "observation_assets": [{"role": a.role, "name": a.name, "media_type": a.media_type, **store(a.data)}
                                    for a in packet.observation_assets],
         })
-    if sum(map(len, blobs.values())) > MAX_PACKET_BYTES:
+    if exceeds(sum(map(len, blobs.values())), packet_limit()):
         raise CoreError("multi-document result exceeds private byte budget")
     return plan, blobs
 
@@ -69,7 +69,7 @@ def encode_request(request: AcquisitionRequest) -> tuple[dict, dict[str, bytes]]
     plan["file"] = artifact(request.file) if request.file else None
     plan["evidence"] = [artifact(a) for a in request.evidence]
     plan["observation_assets"] = [artifact(a) for a in request.observation_assets]
-    if sum(map(len, blobs.values())) > MAX_PACKET_BYTES:
+    if exceeds(sum(map(len, blobs.values())), packet_limit()):
         raise CoreError("prepared request exceeds private byte budget")
     return plan, blobs
 
