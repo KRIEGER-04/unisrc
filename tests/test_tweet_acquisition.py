@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 
 from docsrc.acquisition import tweet_identity
 from docsrc.acquisition.tweet_fetch import live_http
-from docsrc.acquisition.network import Redirect
+from docsrc.acquisition.network import Redirect, NetworkFailure
 from docsrc.core.commands import IntakeRequest, LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.intake import acquire
@@ -131,6 +131,45 @@ class TweetAcquisitionTest(unittest.TestCase):
             self.assertIn("Partial capture", note)
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["coverage"], "partial")
 
+
+    def test_original_request_headers_and_bounded_timeouts(self) -> None:
+        endpoint = "https://api.fxtwitter.com/2/thread/42"
+        photo = "https://pbs.twimg.com/media/photo.jpg"
+        with patch("docsrc.acquisition.tweet_fetch.fetch", return_value=b"fixture") as get:
+            self.assertEqual(live_http(endpoint, limit=4096), b"fixture")
+            get.assert_called_once_with(endpoint, 4096, "api.fxtwitter.com",
+                allow_redirects=True, http_errors=True,
+                user_agent="ingest-source/1.0 (local tweet archive)",
+                accept="application/json", timeout=15, read_seconds=45)
+        with patch("docsrc.acquisition.tweet_fetch.fetch", return_value=b"fixture") as get:
+            self.assertEqual(live_http(photo, media=True, limit=1024), b"fixture")
+            get.assert_called_once_with(photo, 1024, "pbs.twimg.com",
+                allow_redirects=True, http_errors=True,
+                user_agent="ingest-source/1.0 (local tweet archive)",
+                accept="*/*", timeout=60, read_seconds=180)
+
+    def test_failed_provider_paths_report_safe_underlying_errors(self) -> None:
+        url = "https://x.com/fixture/status/42"
+        def transport(endpoint, **kwargs):
+            if endpoint.startswith("https://publish.twitter.com/"):
+                raise HTTPError(endpoint, 403, "synthetic private response", None, None)
+            raise NetworkFailure("api.fxtwitter.com: TLS certificate verification failed")
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            with patch("docsrc.acquisition.tweet.live_http", side_effect=transport):
+                with self.assertRaisesRegex(ValueError,
+                        r"before save: FxTwitter .*TLS certificate verification failed.*oEmbed \(HTTP 403\)") as error:
+                    acquire(lib, LOCAL_OWNER, IntakeRequest("failure","reference",AdmissionPolicy.AUTO_SAVE,
+                                                            AcquisitionRequest(url)))
+                self.assertNotIn("synthetic private response", str(error.exception))
+                self.assertEqual(lib.list(LOCAL_OWNER), [])
+            focal = {"id":"42","url":url,"text":"Fixture recovery","lang":"en",
+                     "author":{"screen_name":"fixture","name":"Fixture"}}
+            raw = json.dumps({"code":200,"status":focal,"thread":[focal]}).encode()
+            with patch("docsrc.acquisition.tweet.live_http", return_value=raw):
+                receipt = acquire(lib, LOCAL_OWNER, IntakeRequest("failure","reference",AdmissionPolicy.AUTO_SAVE,
+                                                                   AcquisitionRequest(url)))
+                self.assertEqual(receipt.status, "saved")
 
 if __name__ == "__main__":
     unittest.main()

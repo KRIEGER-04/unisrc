@@ -127,8 +127,9 @@ def connect_public(host: str, *, port: int, timeout: float, tls: bool) -> socket
         # address consume the entire connection budget.
         slice_seconds = min(remaining, max(0.5, remaining / (len(addresses)-index)))
         attempt_deadline = time.monotonic() + slice_seconds
-        sock = socket.socket(family, kind, protocol)
+        sock = None
         try:
+            sock = socket.socket(family, kind, protocol)
             sock.settimeout(slice_seconds)
             sock.connect(addr)
             if context is not None:
@@ -139,13 +140,15 @@ def connect_public(host: str, *, port: int, timeout: float, tls: bool) -> socket
         except OSError as exc:
             last_error = exc
             failures.append(failure_detail(exc))
-            sock.close()
+            if sock is not None:
+                sock.close()
             # A bad certificate is an operator-visible failure, not a
             # reason to disable verification or trust a different origin.
             if isinstance(exc, ssl.SSLCertVerificationError):
                 break
         except BaseException:
-            sock.close()
+            if sock is not None:
+                sock.close()
             raise
     detail = "; ".join(dict.fromkeys(failures)) or "connection timeout"
     raise NetworkFailure(f"{host}: {detail}") from last_error
@@ -179,6 +182,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                     "Accept-Encoding": "identity",
                     "User-Agent": user_agent,
                     "Accept": accept,
+                    "Connection": "close",
                 },
             )
             res = conn.getresponse()
@@ -208,8 +212,14 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                 remaining = until-time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("provider read deadline")
-                secured.settimeout(min(timeout,remaining))
-                part = res.read1(min(16384, limit + 1 - len(result)))
+                # A Connection: close response can already own and close
+                # the socket when Content-Length is exhausted. Do not touch
+                # that descriptor again just to detect end of body.
+                if res.isclosed():
+                    part = b""
+                else:
+                    secured.settimeout(min(timeout,remaining))
+                    part = res.read1(min(16384, limit + 1 - len(result)))
                 if not part:
                     if declared is not None and len(result) != int(declared):
                         raise ProviderResponseError(f"{allowed_host}: incomplete provider response")
