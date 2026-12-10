@@ -1,6 +1,7 @@
 """Typed boundaries for the original screenshot/vision and local OCR algorithms."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import base64
 import json
@@ -14,7 +15,7 @@ from .tls import tls_context
 from typing import Any
 
 from docsrc.core.commands import CoreError
-from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint, sha256
+from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint, sha256, vision_models
 from .image_io import image_for_api, ocr_text
 from .native_io import conversion_budget
 from .render import markdown_text
@@ -88,6 +89,10 @@ def _hosted_response(req: urllib.request.Request) -> bytes:
         raise CoreError("hosted vision response exceeds byte budget")
 
 
+class VisionFallbackError(CoreError):
+    """A definitive provider rejection or complete unusable response."""
+
+
 def extract_vision(original: Artifact, profile: str, model: str) -> tuple[dict, bytes]:
     """One explicitly authorized call through the extracted native JSON handler."""
     if len(original.data) > MAX_HOSTED_IMAGE:
@@ -120,6 +125,10 @@ def extract_vision(original: Artifact, profile: str, model: str) -> tuple[dict, 
         )
     except (VisionJSONError, VisionRequestError, ValueError, TypeError, AttributeError, IndexError, KeyError, RecursionError) as exc:
         # Provider messages and malformed extraction text may contain private data.
+        # Only an explicit provider rejection or a complete response permits the
+        # next authorized model. A lost response/timeout is not a rejection.
+        if (response_bytes or isinstance(exc, VisionRequestError) and exc.status in {402, 429}):
+            raise VisionFallbackError("hosted vision returned no usable result") from exc
         raise CoreError("hosted vision did not return a usable result") from exc
     if len(response_bytes) != 1:
         raise CoreError("missing exact hosted vision response")
@@ -256,16 +265,43 @@ def screenshot(request: AcquisitionRequest, profile: str) -> tuple[DocumentPacke
     validate_image(original)
     if not request.vision_model:
         raise CoreError("semantic screenshot processing requires explicit --vision-model provider/model")
-    parsed, response = extract_vision(original, profile, request.vision_model)
-    raw = Artifact("vision_response", "vision-" + sha256(response) + ".json", "application/json", response)
+    models = vision_models(request.vision_model)
+    attempts = []
+    for model in models:
+        try:
+            parsed, response = extract_vision(original, profile, model)
+        except VisionFallbackError as exc:
+            attempts.append({"model": model, "outcome": "provider_or_response_failure"})
+            if model == models[-1]:
+                raise CoreError("authorized vision models exhausted") from exc
+            continue
+        raw = Artifact("vision_response", "vision-" + sha256(response) + ".json", "application/json", response)
+        try:
+            packets = _screenshot_packets(original, profile, parsed, raw, model)
+        except (CoreError, ValueError) as exc:
+            attempts.append({"model": model, "outcome": "invalid_extraction", "response_sha256": raw.digest})
+            if model == models[-1]:
+                raise
+            continue
+        if len(models) == 1:
+            return packets
+        attempts.append({"model": model, "outcome": "accepted", "response_sha256": raw.digest})
+        audit = _json_asset("vision_attempts", "vision-chain.json",
+                            {"authorized_models": list(models), "attempts": attempts})
+        return tuple(replace(packet, assets=(*packet.assets, audit)) for packet in packets)
+    raise CoreError("authorized vision models exhausted")
+
+
+def _screenshot_packets(original: Artifact, profile: str, parsed: dict,
+                        raw: Artifact, model: str) -> tuple[DocumentPacket, ...]:
     if profile == "tweet-screenshot":
-        return _tweet_packets(original, parsed, raw, request.vision_model)
+        return _tweet_packets(original, parsed, raw, model)
     kind = parsed.get("kind")
     if kind == "tweet":
         result = parsed.get("tweet_result")
         if not isinstance(result, dict):
             raise ValueError("tweet clipping has no extraction")
-        return _tweet_packets(original, result, raw, request.vision_model)
+        return _tweet_packets(original, result, raw, model)
     if kind not in {"book_excerpt", "quote", "text", "non_text"}:
         raise ValueError("invalid clipping classification")
     c = parsed.get("clipping") or {}
@@ -293,7 +329,7 @@ def screenshot(request: AcquisitionRequest, profile: str) -> tuple[DocumentPacke
         (body + "\n\n" + _source_image(original) + "\n").encode(),
         (original, raw, _json_asset("clipping_extraction", "clipping.json", fields)),
         "image" if kind == "non_text" else "excerpt",
-        Provenance("native-clipping", datetime.now(timezone.utc), request.vision_model),
+        Provenance("native-clipping", datetime.now(timezone.utc), model),
     ),)
 
 
