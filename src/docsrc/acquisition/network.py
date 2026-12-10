@@ -11,6 +11,8 @@ import time
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 
+from .tls import tls_context
+
 PRIVATE_URL_PARAMETERS = frozenset({
     "accesskey", "apikey", "auth", "authorization", "code", "credential", "key", "password",
     "passwd", "secret", "session", "sessionid", "sig", "signature", "token",
@@ -74,7 +76,7 @@ def failure_detail(exc: Exception) -> str:
     if isinstance(exc, HTTPError):
         return f"HTTP {exc.code}"
     if isinstance(exc, ssl.SSLCertVerificationError):
-        return "TLS certificate verification failed (check this Python interpreter's CA trust store)"
+        return "TLS certificate verification failed (check the operating system's trusted certificates)"
     if isinstance(exc, ssl.SSLError):
         return "TLS negotiation failed"
     if isinstance(exc, socket.gaierror):
@@ -114,7 +116,7 @@ def connect_public(host: str, *, port: int, timeout: float, tls: bool) -> socket
         addresses = public_addresses(host, port)
     except OSError as exc:
         raise NetworkFailure(f"{host}: {failure_detail(exc)}") from exc
-    context = ssl.create_default_context() if tls else None
+    context = tls_context() if tls else None
     deadline = time.monotonic() + timeout
     failures = []
     last_error: OSError | None = None

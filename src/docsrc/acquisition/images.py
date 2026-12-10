@@ -9,6 +9,8 @@ from pathlib import Path, PurePath
 import tempfile
 import time
 import urllib.request
+
+from .tls import tls_context
 from typing import Any
 
 from docsrc.core.commands import CoreError
@@ -66,7 +68,8 @@ def _hosted_response(req: urllib.request.Request) -> bytes:
     # credential forwarding, or implicit environment proxy.
     if req.full_url != "https://openrouter.ai/api/v1/chat/completions":
         raise CoreError("unexpected hosted vision endpoint")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
+                                         urllib.request.HTTPSHandler(context=tls_context()))
     deadline = time.monotonic() + 60
     with opener.open(req, timeout=15) as response:
         declared = response.headers.get("Content-Length")

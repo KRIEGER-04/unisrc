@@ -6,6 +6,8 @@ import re
 import time
 import urllib.error
 import urllib.request
+
+from .tls import tls_context
 from typing import Callable
 
 from .native_io import log
@@ -291,7 +293,7 @@ def request_vision_json(
 
         try:
             if load_response is None:
-                with urllib.request.urlopen(req, timeout=180) as r:
+                with urllib.request.urlopen(req, timeout=180, context=tls_context()) as r:
                     raw = r.read(MAX_RESPONSE_BYTES + 1)
             else:
                 raw = load_response(req)

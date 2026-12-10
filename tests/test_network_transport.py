@@ -25,7 +25,7 @@ class NetworkTransportTest(unittest.TestCase):
         context.wrap_socket.return_value=secure
         with patch("socket.getaddrinfo",return_value=[V6,V4]) as dns, \
                 patch("socket.socket",side_effect=[first,second]) as sockets, \
-                patch("ssl.create_default_context",return_value=context):
+                patch("docsrc.acquisition.network.tls_context",return_value=context):
             self.assertIs(connect_public(HOST,port=443,timeout=15,tls=True),secure)
         dns.assert_called_once_with(HOST,443,type=socket.SOCK_STREAM)
         self.assertEqual(sockets.call_count,2)
@@ -45,7 +45,7 @@ class NetworkTransportTest(unittest.TestCase):
         context=Mock()
         context.wrap_socket.side_effect=ssl.SSLCertVerificationError("synthetic trust failure")
         with patch("socket.getaddrinfo",return_value=[V4,V6]),patch("socket.socket",return_value=sock) as sockets, \
-                patch("ssl.create_default_context",return_value=context):
+                patch("docsrc.acquisition.network.tls_context",return_value=context):
             with self.assertRaisesRegex(NetworkFailure,"TLS certificate verification failed"):
                 connect_public(HOST,port=443,timeout=15,tls=True)
             sockets.assert_called_once()
