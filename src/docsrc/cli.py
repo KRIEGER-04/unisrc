@@ -256,6 +256,11 @@ def parser() -> argparse.ArgumentParser:
     vocab = vocabulary.add_mutually_exclusive_group()
     vocab.add_argument("--add",action="append")
     vocab.add_argument("--remove",action="append")
+    author_resolution = actions.add_parser("resolve-author",help="request an optional hosted author suggestion; never apply automatically")
+    author_resolution.add_argument("source_id")
+    author_resolution.add_argument("--version",required=True)
+    author_resolution.add_argument("--candidate",help="exact current author when a source has several")
+    author_resolution.add_argument("--model",help="override configured author model")
     edit = actions.add_parser("metadata",help="explicit version-fenced metadata correction")
     edit.add_argument("source_id")
     edit.add_argument("--version",required=True)
@@ -721,6 +726,10 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             emit({"tags":catalog.configure_vocabulary(actor,tuple(parse_cli_tags(args.add or args.remove)),remove=bool(args.remove),collection=args.collection)})
         else:
             emit({"tags":catalog.vocabulary(actor,args.collection)})
+    elif args.action == "resolve-author":
+        from .core.author_resolution import suggest_author
+        emit(suggest_author(library,actor,args.collection,args.source_id,args.version,
+                            model=args.model,candidate=args.candidate))
     elif args.action == "metadata":
         edit=MetadataEdit(args.source_id,args.version,args.request_id or uuid4().hex,title=args.title,
             authors=() if args.clear_authors else tuple(args.author) if args.author is not None else None,
