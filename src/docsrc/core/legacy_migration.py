@@ -30,7 +30,7 @@ from .collections import require_collection_writable
 from .commands import Conflict, CoreError, IntakeRequest, Actor
 from .filesystem import artifact_limit, read_regular
 from .library import packet_fingerprint
-from .models import Artifact, DocumentMetadata, DocumentPacket, SourceIdentity, Provenance, AdmissionPolicy, fingerprint, sha256
+from .models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, SourceIdentity, Provenance, AdmissionPolicy, fingerprint, sha256
 from .retention import require_identity, require_active
 
 FORMAT="DocsrcLegacyMigration/v1"
@@ -335,7 +335,7 @@ class Inventory:
             file_manifest.append({"path":str(path),"sha256":digest,"bytes":len(raw),"role":role})
             if role=="original":raw_originals.add(digest)
             return digest
-        add(note,"legacy_note")
+        add(note,"legacy_note",sha256(original_note))
         for alias in group.get("tweet_aliases",[]):
             path=alias["alias_path"]
             if path!=rel:
@@ -418,7 +418,7 @@ class Inventory:
                     candidates += [p.with_name(p.name+".md") for p in list(candidates)]
             matches=set()
             for candidate in candidates:
-                try:matches.add(_safe_file(candidate,self.roots))
+                try:matches.add(_safe_file(Path(os.path.abspath(candidate)),self.roots))
                 except (OSError,ValueError):pass
             if len(matches)!=1:
                 warnings.append("unresolved/ambiguous local link: "+target)
@@ -499,9 +499,17 @@ class Inventory:
             assets.append(Artifact("legacy_tweet_identity","identity.json","application/json",_json(match)))
         elif kind=="website" and url:
             identity=SourceIdentity("web",url.split("#",1)[0])
-        elif kind=="transcript" and url:
-            try:identity=SourceIdentity("youtube_video",video_id(url))
-            except ValueError:pass
+        elif kind=="transcript":
+            ledger_ids={str(r["source_id"])[8:] for r in group.get("ingest_files",[])
+                        if r.get("kind")=="youtube" and str(r.get("source_id") or "").startswith("youtube:")}
+            if url:
+                try:ledger_ids.add(video_id(url))
+                except ValueError:pass
+            if ledger_ids:
+                if len(ledger_ids)!=1 or not re.fullmatch(r"[A-Za-z0-9_-]{11}",next(iter(ledger_ids))):
+                    raise Conflict("legacy YouTube identity differs across note/ledger")
+                vid=next(iter(ledger_ids));identity=SourceIdentity("youtube_video",vid)
+                url="https://www.youtube.com/watch?v="+vid
         if identity is None:
             identity=SourceIdentity("file",next(iter(raw_originals))) if len(raw_originals)==1 else SourceIdentity("legacy_ingest",fingerprint({"note":rel}))
         title=supplied.title
@@ -520,6 +528,27 @@ class Inventory:
         return packet,evidence
 
 
+def failed_request(inventory: Inventory,row: dict,vision_model: str | None):
+    """Freeze a retry candidate without running the old or new extractor."""
+    from dataclasses import replace
+    from docsrc.acquisition.batch import file_request
+    from docsrc.acquisition.dispatch import validate_request, request_fingerprint
+    kind=row["kind"]
+    profile={"tweet_screenshot":"tweet-screenshot","clipping_image":"clipping",
+             "generic_image":"image","vtt":"subtitles"}.get(kind,kind)
+    path=inventory.raw_path(kind,row)
+    legacy=Artifact("legacy_registry","legacy-failure.json","application/json",_json(row))
+    if path is None:
+        request=AcquisitionRequest(row["raw_path"],profile=profile,observation_assets=(legacy,))
+    else:
+        request=file_request(path,profile,(),False,vision_model=vision_model if profile in {"tweet-screenshot","clipping"} else None)
+        if request.file.digest!=row["sha256"]:
+            raise Conflict("failed legacy input no longer matches its digest")
+        request=replace(request,observation_assets=(legacy,))
+    resolved=validate_request(request)
+    return request,request_fingerprint(request,resolved)
+
+
 def external_roots(values: list[str]) -> dict[str,Path]:
     result={}
     for value in values:
@@ -535,7 +564,8 @@ def external_roots(values: list[str]) -> dict[str,Path]:
 
 def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|None=None,
             roots: list[str]|None=None,apply: bool=False,confirm: str|None=None,
-            allow_partial: bool=False) -> dict:
+            allow_partial: bool=False, stage_failed: bool=False,
+            vision_model: str|None=None) -> dict:
     actor.require(collection,save=apply)
     if not actor.can_manage_identity:
         raise CoreError("migration requires local owner permission")
@@ -589,10 +619,23 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
         if orphan_tweets or orphan_captures or orphan_success:
             issues.append({"reason":"unmapped accepted legacy records require review",
                            "tweets":len(orphan_tweets),"live_captures":len(orphan_captures),"processed_inputs":len(orphan_success)})
+        failed_entries=[]
+        if stage_failed:
+            for row in unmapped["ingest_files"]:
+                if not row.get("error"):
+                    continue
+                try:
+                    request,request_fp=failed_request(inventory,row,vision_model)
+                    failed_entries.append({"kind":row["kind"],"sha256":row["sha256"],
+                        "request_id":"legacy-failed-"+fingerprint({"vault":str(vault),"kind":row["kind"],"sha256":row["sha256"]}),
+                        "fingerprint":request_fp,"row":row})
+                except (CoreError,ValueError,OSError,TypeError,KeyError) as exc:
+                    issues.append({"failed_input":row["sha256"],"reason":str(exc)})
         content={"format":FORMAT,"legacy_db_sha256":dbhash,"vault":str(vault),"db":str(source),
                  "raw_roots":{k:str(v) for k,v in sorted(ext.items())},
                  "target_installation":library.installation.id,"collection":collection,"allow_partial":allow_partial,
                  "entries":entries,"issues":issues,"legacy_counts":{k:len(v) for k,v in rows.items()},
+                 "stage_failed":stage_failed,"vision_model":vision_model,"failed_entries":failed_entries,
                  "unmapped":unmapped,"legacy_registry_meta":rows["tweet_registry_meta"]}
         digest=fingerprint(content)
         conflicts=[]
@@ -613,7 +656,7 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
             except CoreError as exc:
                 conflicts.append({"note":e["note"],"reason":str(exc)})
         report={**content,"digest":digest,"target_conflicts":conflicts,
-                "can_apply":not conflicts and (allow_partial or not issues),"imported":[]}
+                "can_apply":not conflicts and (allow_partial or not issues),"imported":[],"staged_failures":[]}
         if not apply:
             return report
         if digest!=confirm:
@@ -631,4 +674,13 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
             receipt=library.save(actor,IntakeRequest(e["request_id"],collection,AdmissionPolicy.AUTO_SAVE,packet))
             library._verify_version(receipt.version_id)
             report["imported"].append({"legacy_note":e["note"],**asdict(receipt)})
+        if failed_entries:
+            from .staging import Staging
+            staging=Staging(library)
+            for e in failed_entries:
+                request,request_fp=failed_request(inventory,e["row"],vision_model)
+                if request_fp!=e["fingerprint"]:
+                    raise Conflict("failed legacy input changed during migration")
+                receipt=staging.stage(actor,IntakeRequest(e["request_id"],collection,AdmissionPolicy.STAGE,request))
+                report["staged_failures"].append({"legacy_sha256":e["sha256"],**asdict(receipt)})
         return report
