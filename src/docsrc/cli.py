@@ -54,6 +54,17 @@ def parser() -> argparse.ArgumentParser:
     model_actions = model.add_subparsers(dest="model_action", required=True)
     prepare_model = model_actions.add_parser("prepare", help="download pinned Whisper weights to the private user cache")
     prepare_model.add_argument("--yes", action="store_true", help="authorize the approximately 1.61 GB model download without prompting")
+    migration = commands.add_parser("migrate-legacy",help="offline non-destructive migration of legacy ingest-source vault")
+    migration.add_argument("--vault",type=Path,required=True)
+    migration.add_argument("--db",type=Path,help="explicit legacy SQLite snapshot; default VAULT/reference/.ingest/index.sqlite")
+    migration.add_argument("--raw-root",action="append",default=[],metavar="NAME=PATH")
+    mode=migration.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--plan",action="store_true",help="read-only dry-run inventory and digest")
+    mode.add_argument("--apply",action="store_true",help="import through normal durable Save with --confirm")
+    migration.add_argument("--confirm",metavar="PLAN_DIGEST")
+    migration.add_argument("--allow-partial",action="store_true",help="explicitly skip unresolved legacy records")
+    migration.add_argument("--stage-failed",action="store_true",help="stage valid unmatched failed inputs without retrieving or extracting")
+    migration.add_argument("--vision-model",help="explicit model chain for staged screenshot/clipping retries")
     embed = commands.add_parser("tweet-embed", help="Obsidian tweet preview, Save or Stage through shared core")
     embed.add_argument("url")
     embed.add_argument("--action",choices=("preview","save","stage"),default="preview")
@@ -641,6 +652,13 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         return 0
     args.collection = select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
     actor = local_collection_actor(db,args.collection)
+    if args.command=="migrate-legacy":
+        from .core.legacy_migration import migrate
+        report=migrate(library,actor,args.collection,vault=args.vault,db_path=args.db,roots=args.raw_root,
+                       apply=args.apply,confirm=args.confirm,allow_partial=args.allow_partial,
+                       stage_failed=args.stage_failed,vision_model=args.vision_model)
+        emit(report)
+        return int(not report["can_apply"])
     if args.command=="tweet-embed":
         from .core.obsidian import local_embed
         emit(local_embed(library,actor,args.collection,args.url,action=args.action,
@@ -864,8 +882,8 @@ def main(argv: list[str] | None = None) -> int:
                 with model_download_consent(lambda: _approve_model_download(getattr(args, "download_model", False))):
                     return execute(Library(installation,db),args)
         except WriterActive:
-            if args.command=="transfer":
-                raise CoreError("stop this installation's service before collection transfer")
+            if args.command in {"transfer","migrate-legacy"}:
+                raise CoreError("stop this installation's service before offline transfer or legacy migration")
             from .server.local import route_cli
             if listed_urls is not None:
                 return route_cli(args.installation, argv, listed_urls=listed_urls)
