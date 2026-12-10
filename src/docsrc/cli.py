@@ -67,7 +67,9 @@ def parser() -> argparse.ArgumentParser:
     mode.add_argument("--plan",action="store_true",help="read-only dry-run inventory and digest")
     mode.add_argument("--apply",action="store_true",help="import through normal durable Save with --confirm")
     migration.add_argument("--confirm",metavar="PLAN_DIGEST")
-    migration.add_argument("--audit-dir",type=Path,help="new external directory for automatic apply snapshots and diff (default: private temp directory)")
+    migration.add_argument("--normalize-paths",action="store_true",help="prepare or apply explicit legacy Markdown filename cleanup before adoption")
+    migration.add_argument("--cleanup-plan",type=Path,help="approved path cleanup plan to compare an earlier baseline against")
+    migration.add_argument("--audit-dir",type=Path,help="external report directory; for --normalize-paths, create on plan and reuse on apply")
     migration.add_argument("--baseline",type=Path,help="earlier complete reference snapshot; require an exact match before applying")
     migration.add_argument("--allow-partial",action="store_true",help="explicitly skip unresolved legacy records")
     migration.add_argument("--stage-failed",action="store_true",help="stage valid unmatched failed inputs without retrieving or extracting")
@@ -661,14 +663,17 @@ def execute(library: Library, args: argparse.Namespace) -> int:
     actor = local_collection_actor(db,args.collection)
     if args.command=="migrate-legacy":
         from .core.legacy_migration import migrate
-        if not args.apply and (args.audit_dir is not None or args.baseline is not None):
-            raise ValueError("--audit-dir and --baseline require --apply; use corpus-audit snapshot for a standalone baseline")
+        if not args.apply and (args.audit_dir is not None or args.baseline is not None or args.cleanup_plan is not None):
+            raise ValueError("--audit-dir, --baseline and --cleanup-plan require --apply (except filename cleanup)")
+        if args.cleanup_plan is not None and args.baseline is None:
+            raise ValueError("--cleanup-plan requires --baseline")
         options=dict(vault=args.vault,db_path=args.db,roots=args.raw_root,
                      apply=args.apply,confirm=args.confirm,allow_partial=args.allow_partial,
                      stage_failed=args.stage_failed,vision_model=args.vision_model)
         if args.apply:
             from .core.corpus_audit import migration_guard
-            with migration_guard(args.vault,directory=args.audit_dir,baseline=args.baseline) as audit:
+            with migration_guard(args.vault,directory=args.audit_dir,baseline=args.baseline,
+                                 cleanup_plan=args.cleanup_plan) as audit:
                 report=migrate(library,actor,args.collection,**options)
             report["reference_audit"]=audit
         else:
@@ -827,6 +832,20 @@ def main(argv: list[str] | None = None) -> int:
         completion.autocomplete(command_parser)
     args = command_parser.parse_args(argv)
     try:
+        if args.command=="migrate-legacy" and args.normalize_paths:
+            if args.destination is not None or args.collection is not None or args.db is not None or args.raw_root or args.allow_partial or args.stage_failed or args.vision_model or args.cleanup_plan:
+                raise ValueError("filename cleanup operates on the legacy vault only, before adoption")
+            from .core import legacy_path_cleanup
+            if args.apply:
+                if args.audit_dir is None or not args.confirm:
+                    raise ValueError("filename cleanup apply requires --audit-dir (saved plan directory) and --confirm")
+                report=legacy_path_cleanup.apply(args.vault,directory=args.audit_dir,confirm=args.confirm,baseline=args.baseline)
+            else:
+                if args.confirm:
+                    raise ValueError("--confirm requires --apply")
+                report=legacy_path_cleanup.plan(args.vault,directory=args.audit_dir,baseline=args.baseline)
+            emit(report)
+            return int(not report.get("can_apply",report.get("ok",False)))
         if args.command == "corpus-audit":
             if args.destination is not None or args.collection is not None:
                 raise ValueError("corpus-audit is independent of installation, collection and destination")
