@@ -1,7 +1,7 @@
 """Shared native conversion boundaries, without CLI termination or library writes."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import hashlib
 import logging
@@ -65,7 +65,8 @@ def vault_rel(path: Path, root: Path) -> str:
 
 def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ARTIFACT_BYTES,
                    env: Mapping[str, str] | None = None, cwd: Path | None = None,
-                   watch_directory: Path | None = None, file_budget: int = MAX_ARTIFACT_BYTES) -> bytes:
+                   watch_directory: Path | None = None, file_budget: int = MAX_ARTIFACT_BYTES,
+                   input_path: Path | None = None) -> bytes:
     """Read at most limit bytes, enforce a wall-clock deadline, never invoke a shell."""
     deadline = min(time.monotonic() + timeout, _deadline.get())
 
@@ -87,8 +88,9 @@ def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ART
                     raise CoreError("native conversion scratch output exceeds byte budget")
 
     check_files()
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, start_new_session=True, env=env, cwd=cwd) as process:
+    with (input_path.open("rb") if input_path is not None else nullcontext(subprocess.DEVNULL)) as stdin, \
+            subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, start_new_session=True, env=env, cwd=cwd) as process:
         try:
             assert process.stdout is not None
             output = bytearray()
