@@ -2,16 +2,16 @@
 // Docsrc Twitter Embed. UI adapted from the supplied X/Twitter Post Embed
 // workflow; Docsrc alone owns all canonical notes, evidence and indexing.
 const {Plugin, PluginSettingTab, Setting, Modal, Notice, MarkdownView,
-       Platform, FileSystemAdapter, TFile, requestUrl} = require("obsidian");
+       Platform, FileSystemAdapter, TFile, requestUrl, MarkdownRenderChild} = require("obsidian");
 
 const DEFAULTS = Object.freeze({
     mode: "local", cli: "doc", installation: "", collection: "reference",
     origin: "http://127.0.0.1:8765", allowLan: false, remoteBinding: null,
     autoPasteEmbed: true, saveOnPaste: false, pasteFormat: "blockquote",
-    includeTweetDate: false, metadataAtTop: false, separatorPosition: "none",
+    metadataAtTop: false, separatorPosition: "none",
     mediaMode: "all", copyPathToClipboard: true, openAfterSave: false,
 });
-const LEGACY_KEYS = ["autoPasteEmbed","saveOnPaste","pasteFormat","includeTweetDate",
+const LEGACY_KEYS = ["autoPasteEmbed","saveOnPaste","pasteFormat",
     "metadataAtTop","separatorPosition","mediaMode","copyPathToClipboard","openAfterSave"];
 const STATUS_RE = /https?:\/\/(?:www\.)?(?:x\.com|twitter\.com|mobile\.twitter\.com)\/(?:[A-Za-z0-9_]{1,15}|i\/web)\/status\/\d{1,25}(?!\d)(?:\/[A-Za-z0-9_\/-]*)?(?:\?[^\s<>()\[\]"']*)?/gi;
 const HEX = /^[0-9a-f]{32}$/;
@@ -63,7 +63,7 @@ function safeText(value) { return String(value||"").replace(/[\r\n]/g," ").repla
 function formatEmbed(value, settings) {
     const meta=value.metadata||{};
     const author=safeText((meta.authors||[])[0]||"Unknown author");
-    const date=settings.includeTweetDate && meta.published_at ? " — "+safeText(meta.published_at) : "";
+    const date=" — "+safeText(meta.published_at||"Date unknown");
     const url=canonical(meta.source_url||("https://x.com/i/status/"+value.status_id));
     let body=String(value.markdown||"").trim();
     // Use the backend's exact rendered thread and owned links, not a second
@@ -112,6 +112,119 @@ function protectedNote(editor,file) {
         !!(file && /(?:^|\/)(?:_authors|\.docsrc)(?:\/|$)|\/[0-9a-f]{32}\/(?:document|\.version-[0-9a-f]{32})\.md$/.test(file.path));
 }
 
+// The vault index omits dot directories. Render only content-addressed
+// Docsrc media through the adapter, without copying or changing any notes.
+const MEDIA_KINDS=Object.freeze({
+    jpg:"img",jpeg:"img",png:"img",gif:"img",webp:"img",avif:"img",heic:"img",tiff:"img",
+    mp4:"video",mov:"video",webm:"video",mkv:"video",avi:"video",
+    mp3:"audio",m4a:"audio",wav:"audio",flac:"audio",aac:"audio",ogg:"audio",opus:"audio",aiff:"audio",caf:"audio"
+});
+const MEDIA_EMBED_SELECTOR=".internal-embed[src],.internal-embed[data-src]";
+function hiddenMediaTarget(raw,sourcePath) {
+    if(typeof raw!=="string"||typeof sourcePath!=="string"||raw.length>4096)return null;
+    let target;
+    try{target=decodeURIComponent(raw);}catch(_){return null;}
+    if(!target||/[\x00-\x1f\x7f\\|?#]/.test(target)||target.startsWith("/")||
+       /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target))return null;
+    const relative=target.startsWith("./")||target.startsWith("../");
+    const source=sourcePath.split("/");
+    if(!source.length||source.some(p=>!p||p==="."||p==="..")||sourcePath.includes("\\"))return null;
+    const parts=relative?source.slice(0,-1):[];
+    for(const part of target.split("/")){
+        if(part==="."||!part)continue;
+        if(part===".."){
+            if(!relative||!parts.length)return null;
+            parts.pop();
+        }else parts.push(part);
+    }
+    const dot=parts.indexOf(".docsrc");
+    if(dot<0||parts.length!==dot+4||parts[dot+1]!=="assets"||
+       !COLLECTION.test(parts[dot+2])||parts.slice(0,dot).some(p=>p.startsWith(".")))return null;
+    const match=parts[dot+3].match(/^[0-9a-f]{64}\.([a-z0-9]+)$/);
+    if(!match||!Object.prototype.hasOwnProperty.call(MEDIA_KINDS,match[1]))return null;
+    return {path:parts.join("/"),kind:MEDIA_KINDS[match[1]]};
+}
+
+async function mediaResource(adapter,target) {
+    if(Platform.isDesktopApp&&adapter instanceof FileSystemAdapter){
+        const fs=require("fs").promises,path=require("path");
+        let full=await fs.realpath(adapter.getBasePath());
+        const parts=target.path.split("/");
+        for(let i=0;i<parts.length;i++){
+            full=path.join(full,parts[i]);
+            const st=await fs.lstat(full);
+            if(st.isSymbolicLink()||(i===parts.length-1?!st.isFile():!st.isDirectory()))return null;
+        }
+    }else{
+        const info=await adapter.stat(target.path);
+        if(!info||info.type!=="file")return null;
+    }
+    return adapter.getResourcePath(target.path);
+}
+
+async function renderHiddenMedia(el,sourcePath,adapter,attempts,alive=()=>true) {
+    const raw=el.getAttribute("src")||el.getAttribute("data-src");
+    const target=hiddenMediaTarget(raw,sourcePath);
+    if(!target)return;
+    const current=el.querySelector("[data-docsrc-media]");
+    if(current?.getAttribute("data-docsrc-media")===target.path)return;
+    if(!current&&el.querySelector("img,video,audio"))return;
+    const prior=attempts.get(el);
+    if(prior?.path===target.path&&(prior.pending||prior.failed))return;
+    const attempt={path:target.path,pending:true,failed:false};
+    attempts.set(el,attempt);
+    try{
+        const url=await mediaResource(adapter,target);
+        if(!url){attempt.failed=true;return;}
+        if(!alive()||attempts.get(el)!==attempt||!el.isConnected||
+           (el.getAttribute("src")||el.getAttribute("data-src"))!==raw)return;
+        if(!el.querySelector("[data-docsrc-media]")&&el.querySelector("img,video,audio"))return;
+        const media=el.ownerDocument.createElement(target.kind);
+        media.setAttribute("data-docsrc-media",target.path);
+        media.setAttribute("src",url);
+        media.style.maxWidth="100%";
+        if(target.kind==="img"){
+            media.alt=target.path.split("/").pop();
+            media.loading="lazy";
+        }else{
+            media.controls=true;
+            media.preload="metadata";
+        }
+        el.replaceChildren(media);
+    }catch(_){
+        attempt.failed=true;
+    }finally{attempt.pending=false;}
+}
+
+// Scope observation to the rendered Markdown section or active editor
+// viewport. The lifecycle owner disconnects it when the view is removed.
+function observeHiddenMedia(container,getSourcePath,adapter,liveOnly=false) {
+    let active=true;
+    const attempts=new WeakMap();
+    const scan=()=>{
+        const sourcePath=getSourcePath();
+        if(!active||!sourcePath)return;
+        const selector=liveOnly?".is-live-preview .cm-content "+MEDIA_EMBED_SELECTOR.replace(",",",.is-live-preview .cm-content "):MEDIA_EMBED_SELECTOR;
+        const targets=Array.from(container.querySelectorAll(selector));
+        if(!liveOnly&&container.matches?.(MEDIA_EMBED_SELECTOR))targets.unshift(container);
+        for(const el of targets)void renderHiddenMedia(el,sourcePath,adapter,attempts,
+            ()=>active&&getSourcePath()===sourcePath);
+    };
+    const Observer=container.ownerDocument.defaultView.MutationObserver;
+    const observer=new Observer(scan);
+    observer.observe(container,{subtree:true,childList:true,attributes:true,attributeFilter:["src","data-src","class"]});
+    scan();
+    return ()=>{active=false;observer.disconnect();};
+}
+
+class HiddenMediaSection extends MarkdownRenderChild {
+    constructor(el,sourcePath,adapter){
+        super(el);this.sourcePath=sourcePath;this.adapter=adapter;
+    }
+    onload(){this.stop=observeHiddenMedia(this.containerEl,()=>this.sourcePath,this.adapter);}
+    onunload(){this.stop?.();}
+}
+
 class InputModal extends Modal {
     constructor(app,title,label,callback,password=false) {
         super(app);this.title=title;this.label=label;this.callback=callback;this.password=password;
@@ -151,6 +264,7 @@ class DocsrcTwitterEmbed extends Plugin {
             } catch (_) {}
         }
         this.settings={...DEFAULTS,...prefs};
+        delete this.settings.includeTweetDate;
         if (!previous && !Platform.isDesktopApp) this.settings.mode="server";
         this.pending=previous?.pending||null;
         this.token="";
@@ -168,6 +282,27 @@ class DocsrcTwitterEmbed extends Plugin {
         }});
         this.addCommand({id:"set-session-token",name:"Enter capture token for this session",callback:()=>this.askToken()});
         this.addSettingTab(new DocsrcSettings(this.app,this));
+        const adapter=this.app.vault.adapter;
+        this.registerMarkdownPostProcessor((el,ctx)=>{
+            ctx.addChild(new HiddenMediaSection(el,ctx.sourcePath,adapter));
+        });
+        const live=new Map();
+        let stopped=false;
+        const refreshViews=()=>{
+            if(stopped)return;
+            const views=new Set(this.app.workspace.getLeavesOfType("markdown").map(leaf=>leaf.view)
+                .filter(view=>view instanceof MarkdownView&&view.contentEl));
+            for(const [view,stop] of live){
+                if(!views.has(view)){stop();live.delete(view);}
+            }
+            for(const view of views){
+                if(!live.has(view))live.set(view,observeHiddenMedia(view.contentEl,()=>view.file?.path,adapter,true));
+            }
+        };
+        this.register(()=>{stopped=true;for(const stop of live.values())stop();live.clear();});
+        this.app.workspace.onLayoutReady(refreshViews);
+        this.registerEvent(this.app.workspace.on("layout-change",refreshViews));
+        this.registerEvent(this.app.workspace.on("active-leaf-change",refreshViews));
         this.registerEvent(this.app.workspace.on("editor-paste",(evt,editor,view)=>{
             if(evt.defaultPrevented||!this.settings.autoPasteEmbed||protectedNote(editor,view.file))return;
             const text=evt.clipboardData?.getData("text/plain")||"";
@@ -415,7 +550,7 @@ class DocsrcSettings extends PluginSettingTab {
                 p.settings.remoteBinding=null;await p.persist();await p.remoteConfig();new Notice("Docsrc service verified.");
             })));
         for(const [key,label] of [["autoPasteEmbed","Auto-embed pasted tweet URLs"],["saveOnPaste","Also archive on paste"],
-            ["includeTweetDate","Include date"],["metadataAtTop","Metadata above body"],
+            ["metadataAtTop","Metadata above body"],
             ["copyPathToClipboard","Copy saved note link (local vault only)"],["openAfterSave","Open saved note (local vault only)"]])
             new Setting(el).setName(label).addToggle(t=>t.setValue(!!p.settings[key]).onChange(v=>set(key,v)));
         for(const [key,label,options] of [["pasteFormat","Paste format",["blockquote","callout","plain"]],
