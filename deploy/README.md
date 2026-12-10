@@ -4,14 +4,29 @@ This guide specifies the intended installation experience; implementation and ac
 
 ## Defaults
 
-Install the CLI once from the repository checkout with an existing Python 3.12+ and uv:
+Install Docsrc directly from GitHub with uv; no local checkout or manually managed virtual environment is needed. On macOS, install uv with `brew install uv` if necessary. uv selects or provisions a compatible Python (3.12+).
 
 ```sh
-uv tool install --no-managed-python .
+uv tool install "git+https://github.com/sigbrk/docsrc.git@main"
 uv tool update-shell
+doc --version
 ```
 
-If uv is absent on macOS, install it with `brew install uv`. Open a new shell after a PATH change. The `doc` executable is available from arbitrary working directories; no manual venv activation or global pip installation. Update by pulling the desired revision and running `uv tool install --reinstall --no-managed-python .`. Use `--python /absolute/path/to/python3.12` to select a particular existing interpreter. The CLI uses the host's native TLS trust store, with explicitly configured additional CAs allowed. SQLite is included with Python. Optional native extraction tools are installed only for selected capabilities. No separate database, container runtime or persistent process is needed.
+To select a different development branch, tag or exact commit, replace `main` explicitly. During this stacked migration PR, the preview branch is `obsidian-legacy-migration`:
+
+```sh
+uv tool install --upgrade --reinstall \
+  "git+https://github.com/sigbrk/docsrc.git@obsidian-legacy-migration"
+doc --version
+```
+
+`doc --version` (or `doc -V`) reports the installed package version, requested Git ref when recorded, and exact installed commit from PEP 610 metadata. It works before initialization and without network or database access. A local checkout/wheel without Git provenance cannot report a trustworthy commit. Older builds without the flag should be explicitly reinstalled from the desired ref. If your shell still finds another executable, inspect `command -v doc`, `uv tool list`, and `uv tool dir --bin`; reopen the shell after PATH changes.
+
+Routine updates to the **same** selected source use `uv tool upgrade docsrc`; a branch switch or pinned-commit change requires the explicit install command above with the desired ref. For deterministic installation, use a full Git commit SHA instead of a moving branch. Upgrading uv itself is not upgrading Docsrc. Stop any running Docsrc service before upgrading the tool, and restart it afterwards. The install/upgrade does not initialize or migrate a vault. 
+
+Use `uv tool run --isolated --from "git+https://github.com/sigbrk/docsrc.git@obsidian-legacy-migration" doc --version` to inspect a preview build without replacing your installed tool. To choose an existing interpreter, use `--python /absolute/path/to/python3.12 --no-managed-python`. Developers can install from a checkout with `uv tool install .` or use an editable installation in a separate test environment. The checkout-free GitHub installation, explicit ref switching, and tool upgrade path are exercised by CI on macOS and Linux.
+
+The CLI uses the host's native TLS trust store, with explicitly configured additional CAs allowed. SQLite is included with Python. Optional native extraction tools are installed only for selected capabilities. No separate database, container runtime or persistent process is needed.
 
 `doc init` creates a private state directory in the platform-appropriate application state location, a SQLite registry and a Markdown library at `~/Documents/Docsrc` by default. The user may select another root using `--library`, including their Obsidian vault. Explicit installation paths support multiple independent libraries. Use one default collection (`reference`); create additional domain collections as needed in the same SQLite registry. No connectors or consumers enabled initially.
 
