@@ -14,7 +14,7 @@ from .library import Library
 from .status import status
 
 TOOLS = ("pdftotext", "pdfinfo", "pdfimages", "mutool", "pandoc", "ebook-convert",
-         "mac-ocr", "tesseract", "sips", "ffmpeg", "ffprobe", "mlx_whisper", "yt-dlp")
+         "mac-ocr", "tesseract", "sips", "ffmpeg", "ffprobe", "mlx_whisper", "yt-dlp", "codex")
 MAX_FINDINGS = 10000
 
 
@@ -28,10 +28,11 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
     findings: list[dict] = []
     counts: Counter = Counter()
 
-    def finding(code: str, path: str | None = None) -> None:
+    def finding(code: str, path: str | None = None, target: str | None = None) -> None:
         counts[code] += 1
         if len(findings) < limit:
-            findings.append({"code": code, **({"path": path} if path is not None else {})})
+            findings.append({"code": code, **({"path": path} if path is not None else {}),
+                             **({"target": target[:2048]} if target is not None else {})})
 
     # Database health is installation-wide; expose only the result, never other
     # collections' rows. All file and catalog findings are collection-scoped.
@@ -75,6 +76,8 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
                 owned[entry["path"]]=(entry["sha256"],entry["size"],True)
     except (CoreError,OSError,ValueError):
         finding("author_views_manifest_unverified")
+    available: set[str] = set()
+    verified_notes: list[tuple[str, str, int]] = []
     hashed = 0
     for path, (digest, size, current) in owned.items():
         relative = PurePosixPath(path)
@@ -89,14 +92,18 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
                 finding("unsafe_artifact", path)
             elif mode.st_size != size:
                 finding("artifact_size_mismatch", path)
-            elif deep or current:
-                verify(file, digest, size)
-                hashed += 1
+            else:
+                if deep or current:
+                    verify(file, digest, size)
+                    hashed += 1
+                    if path.endswith(".md"):
+                        verified_notes.append((path,digest,size))
+                available.add(path)
         except (CoreError, OSError):
             finding("artifact_missing_or_unverified", path)
 
     # Untracked objects are review candidates, never deletion instructions.
-    # This intentionally does not interpret arbitrary user Markdown links.
+    # Scan paths, not the contents of untracked user files.
     def scan(base: PurePosixPath) -> None:
         directory = root.joinpath(*base.parts)
         if not os.path.lexists(directory):
@@ -121,9 +128,22 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
                 path = os.path.relpath(os.path.join(parent, name), root)
                 if path not in owned:
                     finding("untracked_file", path)
+                    try:
+                        if stat.S_ISREG((root/path).lstat().st_mode):
+                            available.add(path)
+                    except OSError:
+                        pass
 
     for base in scope:
         scan(base)
+    from .link_audit import audit_links
+    for path,digest,size in verified_notes:
+        try:
+            body=verify(managed_path(root,path),digest,size).decode("utf-8")
+            for code,target in audit_links(body,path,available):
+                finding(code,path,target)
+        except (CoreError,OSError,UnicodeError):
+            finding("link_audit_unverified_note",path)
     duplicate_groups = db.execute("""
         SELECT count(*) FROM (
             SELECT a.sha256 FROM artifacts a JOIN sources s ON s.current_version_id=a.version_id
