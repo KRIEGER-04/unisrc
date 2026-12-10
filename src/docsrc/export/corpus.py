@@ -234,7 +234,7 @@ def sx_passages(text, size=3200):
     if current: yield current
 
 
-def sx_rank(rows,query,budget=None):
+def sx_rank(rows,query,budget=None,*,hybrid=False):
     """Local BM25 lexical passage ranking. No QMD/LLM invocation or embeddings."""
     import math
     from collections import Counter
@@ -245,21 +245,39 @@ def sx_rank(rows,query,budget=None):
     size=min(3200,max(240,(budget-120)*2)) if budget else 3200
     for e in rows:
         title=sx_terms(e['title'])
-        for i,body in enumerate(sx_passages(e['body'],size),1):
+        ranges=e.get('section_ranges') if hybrid else None
+        if ranges:
+            chunks=((part,relevant) for start,end,relevant in ranges for part in sx_passages(e['body'][start:end],size))
+        else:
+            chunks=((part,False) for part in sx_passages(e['body'],size))
+        for i,(body,relevant) in enumerate(chunks,1):
             n+=1
             counts=sx_terms(body); length=sum(counts.values())
             hits={t:counts[t] for t in terms if counts[t]}
             df.update(hits.keys()); total+=length
-            if hits or terms.intersection(title): passages.append((e,i,body,hits,length,title))
+            semantic=hybrid and e.get('semantic_match')
+            if hits or terms.intersection(title) or semantic:
+                passages.append((e,i,body,hits,length,title,relevant))
     # Include nonmatching passages in corpus length/DF statistics.
     average=total/max(n,1) or 1
     ranked=[]
-    for e,i,body,hits,length,title in passages:
+    for e,i,body,hits,length,title,relevant in passages:
         score=sum(math.log(1+(n-df[t]+.5)/(df[t]+.5)) *
                   (f*2.2/(f+1.2*(.25+.75*length/average))) for t,f in hits.items())
         score+=.4*sum(1 for t in terms if title[t])
+        if hybrid:
+            score+=float(bool(e.get('topic_match')))+.5*float(bool(e.get('summary_match')))+2*float(relevant)
         ranked.append(dict(e,body=body,passage=i,score=score))
-    return sorted(ranked,key=lambda e:(-e['score'],e['path'],e['passage']))
+    ranked.sort(key=lambda e:(-e['score'],e['path'],e['passage']))
+    if hybrid:
+        # Give each candidate source a chance before additional excerpts from
+        # an already represented source consume the entire token budget.
+        seen=set(); first=[]; rest=[]
+        for e in ranked:
+            (rest if e['path'] in seen else first).append(e)
+            seen.add(e['path'])
+        return first+rest
+    return ranked
 
 
 def sx_render_entry(e,args):
@@ -278,19 +296,19 @@ def sx_render_entry(e,args):
     if not args.author and e.get('coverage'): lines.append('**Coverage:** '+e['coverage'])
     if not args.no_citations:
         if e['url']: lines.append('**Source:** '+e['url'])
-        if not args.author:
+        if not args.author or e.get('semantic_evidence'):
             if e['kind']!='tweet' or args.query or args.raw or e.get('version_id'): lines.append('**Note:** '+e['path'])
             if e.get('version_id'): lines.append('**Version:** '+e['version_id'])
     if 'passage' in e: lines.append(f"**Excerpt:** passage {e['passage']} (not the complete note)")
     return '\n\n'.join(lines)+'\n\n'+e['body'].strip()+'\n\n---\n\n'
 
 
-def assemble_export(rows: list[dict], args, previous: dict[str, str]):
+def assemble_export(rows: list[dict], args, previous: dict[str, str], *, semantic_coverage=None,hybrid=False):
     current={e['path']:e['fingerprint'] for e in rows}
     removed=sorted(set(previous)-set(current))
     rows=[e for e in rows if previous.get(e['path'])!=e['fingerprint']]
     chronological=bool(args.author) or args.timeline
-    if args.query: rows=sx_rank(rows,args.query,args.tokens)
+    if args.query: rows=sx_rank(rows,args.query,args.tokens,hybrid=hybrid)
     elif args.author: rows.sort(key=lambda e:(e.get('publication_order', e['date'] or '9999'),e['path']))
     elif chronological: rows.sort(key=lambda e:(e['date'] or '9999',e['path']))
     else: rows.sort(key=lambda e:(SX_KINDS.index(e['kind']),e['date'] or '9999',e['path']))
@@ -298,6 +316,12 @@ def assemble_export(rows: list[dict], args, previous: dict[str, str]):
     if args.timeline: title+=' — timeline'
     if args.query: title+=' — relevant excerpts'
     header=title+'\n\n'
+    if semantic_coverage is not None:
+        header+=f"Semantic index: {semantic_coverage['indexed']}/{semantic_coverage['sources']} scoped sources indexed; {semantic_coverage['unindexed']} unindexed.\n\n"
+        if semantic_coverage['searchable_summaries']!=semantic_coverage['indexed']:
+            header+="Warning: some summary search entries are missing; reconcile the library.\n\n"
+        if hybrid:
+            header+="Retrieval combines topics, summary search and source text; excerpts are original source text.\n\n"
     if args.new_since: header+='Changes since checkpoint `'+args.new_since+'`.\n\n'
     if removed:
         header+='## Removed or no longer matching the selected scope\n\n'+'\n'.join('- '+p for p in removed)+'\n\n'

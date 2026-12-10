@@ -41,7 +41,8 @@ def filters(parser: argparse.ArgumentParser) -> None:
 
 
 def selection(args: argparse.Namespace) -> Selection:
-    return Selection(tuple(args.author),tuple(parse_cli_tags(args.tag)),tuple(args.kind),args.since,args.until)
+    return Selection(tuple(args.author),tuple(parse_cli_tags(args.tag)),tuple(args.kind),args.since,args.until,
+                     tuple(getattr(args,"topic",())))
 
 
 def parser() -> argparse.ArgumentParser:
@@ -288,6 +289,7 @@ def parser() -> argparse.ArgumentParser:
     search = commands.add_parser("search",help="search the rebuildable keyword/metadata index")
     filters(search)
     search.add_argument("query",nargs="?")
+    search.add_argument("--topic",action="append",default=[],help="exact topic ID, path, label or alias; includes descendants; repeat for AND")
     search.add_argument("--limit",type=int,default=50)
     search.add_argument("--offset",type=int,default=0)
     actions.add_parser("authors",help="author/year counts")
@@ -332,6 +334,7 @@ def parser() -> argparse.ArgumentParser:
     filters(export)
     export.add_argument("--timeline",action="store_true")
     export.add_argument("--query")
+    export.add_argument("--topic",action="append",default=[],help="exact topic ID, path, label or alias; includes descendants; repeat for AND")
     export.add_argument("--tokens",type=int)
     export.add_argument("--raw",action="store_true")
     export.add_argument("--no-citations",action="store_true")

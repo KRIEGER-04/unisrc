@@ -224,6 +224,11 @@ def _sqlite_copy(db: sqlite3.Connection, path: Path) -> None:
             target.execute("""INSERT INTO library_keywords(rowid,title,authors,tags,body)
                 SELECT c.rowid,k.title,k.authors,k.tags,k.body
                 FROM library_catalog c JOIN checkpoint_keywords k ON k.source_id=c.source_id""")
+            # Semantic summaries are authoritative in semantic_classifications.
+            # Rebuild their disposable FTS projection after rowid renumbering.
+            target.execute("DELETE FROM semantic_summary_keywords")
+            target.execute("""INSERT INTO semantic_summary_keywords(rowid,summary,collection,source_id,version_id)
+                SELECT rowid,summary,collection,source_id,version_id FROM semantic_classifications""")
         target.execute("DROP TABLE checkpoint_keywords")
         _check_registry(target)
     for suffix in ("-wal","-shm","-journal"):

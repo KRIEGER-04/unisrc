@@ -77,6 +77,37 @@ class Taxonomy:
                     hits[topic.id] = max(hits.get(topic.id, 0), size)
         return tuple(sorted(hits, key=lambda key: (-hits[key], self.by_id[key].path)))
 
+
+    def exact(self, value: str) -> tuple[str, ...]:
+        """Strict filter resolution: stable ID, full path, label or exact alias."""
+        value = _text(value, 512)
+        if value in self.by_id:
+            return (value,)
+        path = value.casefold().removeprefix("#").removeprefix("topic/")
+        if path in self.by_path:
+            return (self.by_path[path].id,)
+        words = _terms(path)
+        return tuple(t.id for t in sorted(self.by_id.values(), key=lambda t:t.path)
+                     if words and any(_terms(name)==words for name in (t.label,t.path,*t.aliases)))
+
+    def query_topics(self, value: str) -> tuple[str, ...]:
+        """High-recall phrase matches plus conservative multiword definition matches."""
+        exact = self.exact(value) if len(value.encode())<=512 else ()
+        if exact:
+            return exact
+        matches = list(self.resolve(value))
+        stop = {"a","an","and","about","are","as","at","be","by","did","do","does","for",
+                "from","how","in","is","it","of","on","or","say","says","the","this","to",
+                "was","were","what","when","where","which","who","why","with"}
+        terms = {w for w in _terms(value) if w not in stop and len(w)>=2}
+        if len(terms)>=2:
+            for t in sorted(self.by_id.values(),key=lambda t:t.path):
+                if t.id not in matches:
+                    common=terms.intersection(_terms(t.description))
+                    if len(common)>=max(2,(len(terms)+1)//2):
+                        matches.append(t.id)
+        return tuple(matches)
+
     def descendants(self, topic_id: str) -> tuple[str, ...]:
         topic = self.by_id[topic_id]
         return tuple(t.id for t in sorted(self.by_id.values(), key=lambda t: t.path)

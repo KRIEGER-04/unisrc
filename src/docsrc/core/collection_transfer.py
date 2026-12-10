@@ -67,7 +67,7 @@ SCOPE = {
 }
 EXCLUDED = {
     "installation", "service_credentials", "collection_transfers", "consumer_credentials",
-    "library_catalog", "library_authors", "library_tags", "library_keywords",
+    "library_catalog", "library_authors", "library_tags", "library_keywords", "semantic_summary_keywords",
 }
 
 

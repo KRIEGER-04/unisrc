@@ -17,7 +17,7 @@ Optional per-collection library organization, independent of admission classific
 2b. Registry/publication (implemented core, qualification pending): registered visible projection at the original note path; adjacent hidden exact accepted snapshot; durable publish/restore intents and explicit recovery; no source-version or delivery event creation. New accepted revisions and withdrawal restore the original note before the ordinary lifecycle; deletion confirmation includes both owned files. Catalog and exports distinguish visible path from accepted artifact hash, author views retain stable links, and transfer/checkpoint/doctor/prune inventory recognizes both files. Status distinguishes stale and unpublished projections. Legacy link-repair maintenance currently requires restored projections. Deployment still requires the operator-approved safe v13 upgrade and end-to-end qualification.
 3a. Indexing (implemented CLI foundation): explicitly authorized text-only OpenAI or OpenRouter API calls, bounded batches that discover topics and summarize together, exact current-version selection, validation and atomic addition of new topics and assignments. No model tools or direct vault access. Incremental runs select only unindexed current versions, record reported usage/cost, never retry an uncertain call, and publish native tags separately. The invoking CLI performs inference without the writer lock, using the existing local CLI/socket for prepare/complete/publish. Oversized sources are processed in resumable contiguous sections; only fully covered sources receive document-level tags and a final synthesis. A Codex CLI adapter is deferred until it can be isolated from the private vault and host files. No live provider qualification yet.
 3b. Taxonomy consolidation (implemented): one explicitly authorized taxonomy-only model job proposes conservative equivalent-topic merges; proposals are stored for digest-confirmed review, preserve surviving stable IDs and aliases, and atomically remap both document and section memberships. No rereading source text, no reclassification, and no downstream deliveries. Stale proposals cannot apply. Remaining indexing: selective reclassification and reuse across metadata-only source revisions. Automatic incremental scheduling is opt-in and persisted per collection (3c). Do not trigger indexing on enrichment.
-4. Retrieval: extend doc get/search with author, topic, date and collection filters, descendant expansion, taxonomy aliases/definitions, summary and full-text search union, deduplicated verified source export with citations and truthful indexing coverage/omissions. Preserve lexical fallback. Remote get/search via scoped read-only authorization and the existing named destination identity fence; no capture-token escalation. No mandatory query-time inference.
+4a. Local retrieval (implemented): exact topic ID/path/label/alias filters with descendant expansion, native topic tags, deterministic taxonomy phrase/definition matching, FTS5 summary and source-text union, deduplicated candidate sources with per-signal match flags. Once a scope is indexed, query exports read only candidate files; original source excerpts are ranked with semantic section matches prioritized and a source-diversity first pass. Report coverage before topic filters, verify accepted bytes and preserve source-version citations. With no semantic indexing, preserve lexical export fallback. No query-time inference. Owner HTTP search accepts topic filters. Remote corpus export, read-only named destination authorization and dashboard controls remain outstanding.
 5. Views: extend the existing generated-file manifest mechanism; author-specific views/authors/<author>/topics/ and collection views/topics/ contain linked summaries, dates and counts. Optional on-demand cited LLM dossier synthesis keyed by source version set and generation. Regenerate navigation deterministically, mark syntheses stale after additions, remove revoked-source material. Avoid rewriting unaffected pages.
 6. Dashboard: index and research section, per-collection and per-author progress (indexed/pending/failed/outdated), taxonomy, configured model, token/cost data when reported, build/pause/retry/refresh, corpus export and dossier generation.
 
@@ -72,6 +72,20 @@ native tags are published without another inference.
 
 Use index discard-proposal PROPOSAL_ID --confirm DIGEST for a rejected or
 stale proposal. The current taxonomy revision fences every application.
+
+## Semantic retrieval
+
+    doc --collection finance search "dollar liquidity stress" --author @haremfinacer
+    doc --collection finance get --author @haremfinacer --topic monetary/dollar-liquidity --tokens 40000
+    doc --collection finance get --author @haremfinacer --query "dollar liquidity stress" --tokens 40000
+
+Topic filters match a stable ID, exact path, label or alias and include descendants.
+Repeat --topic for an AND intersection. Natural-language queries union topic
+membership, summary FTS and accepted source-text FTS; no model is called.
+Search returns native semantic tags, summaries, signal flags and coverage.
+Query exports contain original text, not generated summaries. Coverage is measured
+before topic filters so unindexed sources are not hidden. Estimated token budgets
+may omit candidates/passages; query exports do not advance checkpoints.
 
 ## Acceptance
 

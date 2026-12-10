@@ -128,6 +128,7 @@ class ConnectorControlInput(Strict):
 
 class SearchInput(Strict):
     query: str | None=Field(default=None,max_length=4096)
+    topics: list[str]=Field(default_factory=list,max_length=32)
     author: list[str]=Field(default_factory=list,max_length=32)
     tags: list[str]=Field(default_factory=list,max_length=32)
     kind: list[str]=Field(default_factory=list,max_length=32)
@@ -588,7 +589,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/library/search" and post:
             m=self._model(SearchInput)
-            self._json(200,Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until),collection,
+            self._json(200,Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
                                                query=m.query,limit=m.limit,offset=m.offset))
             return
         if path=="/api/v2/library/withdrawn" and not post:

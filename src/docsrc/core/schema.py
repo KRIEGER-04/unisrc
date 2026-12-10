@@ -221,6 +221,28 @@ CREATE TABLE IF NOT EXISTS semantic_classifications (
     FOREIGN KEY (source_id,version_id) REFERENCES versions(source_id,id) ON DELETE CASCADE,
     FOREIGN KEY (collection,job_id) REFERENCES semantic_jobs(collection,id)
 );
+
+-- Rebuildable full-text summary projection, never a source/delivery artifact.
+CREATE VIRTUAL TABLE IF NOT EXISTS semantic_summary_keywords USING fts5(
+    summary, collection UNINDEXED, source_id UNINDEXED, version_id UNINDEXED,
+    tokenize='unicode61 remove_diacritics 0'
+);
+CREATE TRIGGER IF NOT EXISTS semantic_summary_insert AFTER INSERT ON semantic_classifications
+BEGIN
+    INSERT INTO semantic_summary_keywords(rowid,summary,collection,source_id,version_id)
+    VALUES (NEW.rowid,NEW.summary,NEW.collection,NEW.source_id,NEW.version_id);
+END;
+CREATE TRIGGER IF NOT EXISTS semantic_summary_delete AFTER DELETE ON semantic_classifications
+BEGIN
+    DELETE FROM semantic_summary_keywords WHERE rowid=OLD.rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS semantic_summary_update AFTER UPDATE ON semantic_classifications
+BEGIN
+    DELETE FROM semantic_summary_keywords WHERE rowid=OLD.rowid;
+    INSERT INTO semantic_summary_keywords(rowid,summary,collection,source_id,version_id)
+    VALUES (NEW.rowid,NEW.summary,NEW.collection,NEW.source_id,NEW.version_id);
+END;
+
 CREATE TABLE IF NOT EXISTS semantic_topic_assignments (
     collection TEXT NOT NULL,
     source_id TEXT NOT NULL,

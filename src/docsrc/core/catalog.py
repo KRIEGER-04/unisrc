@@ -81,17 +81,19 @@ class Selection:
     kind: tuple[str, ...] = ()
     since: str | None = None
     until: str | None = None
+    topics: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if any(k not in KINDS for k in self.kind):
             raise ValueError("unknown library kind")
-        for values in (self.author, self.tags):
+        for values in (self.author, self.tags, self.topics):
             if len(values) > 32 or any(not isinstance(v,str) or not v.strip() or len(v.encode()) > 512
                                        or any(ord(c) < 32 for c in v) for v in values):
                 raise ValueError("invalid library filter")
         object.__setattr__(self,"author",tuple(sorted(set(sx_key(v) for v in self.author if sx_key(v)))))
         object.__setattr__(self,"tags",tuple(sorted(set(normalize_user_tag(v) for v in self.tags if normalize_user_tag(v)))))
         object.__setattr__(self,"kind",tuple(sorted(set(self.kind))))
+        object.__setattr__(self,"topics",tuple(sorted(set(v.strip() for v in self.topics))))
         for name in ("since","until"):
             value = getattr(self,name)
             if value is not None:
@@ -173,25 +175,27 @@ class Catalog:
             WHERE s.collection=? AND s.visibility='active' AND s.current_version_id IS NOT NULL AND (c.source_id IS NULL OR f.rowid IS NULL)""",
             (collection,)).fetchone()[0]
 
-    def rows(self, actor: Actor, selection: Selection, collection: str = "reference",
-             *, query: str | None = None, limit: int = 100, offset: int = 0,
-             semantic_unindexed: bool = False) -> list[dict]:
-        actor.require(collection)
-        if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
-            raise ValueError("invalid library page")
+    def _scope(self, selection: Selection, collection: str, *, coverage: bool = False):
         conditions=["s.collection=?","s.visibility='active'"]
         args: list[Any]=[collection]
-        if semantic_unindexed:
-            conditions.append("""NOT EXISTS (SELECT 1 FROM semantic_classifications sc
-                WHERE sc.collection=s.collection AND sc.source_id=s.id AND sc.version_id=v.id)""")
         if selection.author:
             conditions.append("EXISTS (SELECT 1 FROM library_authors u WHERE u.source_id=s.id AND u.author_key IN ("+
                               ",".join("?" for _ in selection.author)+"))")
             args.extend(selection.author)
         for tag in selection.tags:
-            conditions.append("""EXISTS (SELECT 1 FROM library_tags t WHERE t.source_id=s.id AND
-                                (t.tag=? OR substr(t.tag,1,?)=?))""")
+            generated = tag=="topic" or tag.startswith("topic/")
+            if coverage and generated:
+                continue
+            manual="""EXISTS (SELECT 1 FROM library_tags t WHERE t.source_id=s.id AND
+                                (t.tag=? OR substr(t.tag,1,?)=?))"""
             args.extend((tag,len(tag)+1,tag+"/"))
+            if generated:
+                manual="""("""+manual+""" OR EXISTS (SELECT 1 FROM semantic_topic_assignments a
+                    JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
+                    WHERE a.collection=s.collection AND a.source_id=s.id AND sc.version_id=v.id
+                    AND ('topic/'||t.path=? OR substr('topic/'||t.path,1,?)=?)))"""
+                args.extend((tag,len(tag)+1,tag+"/"))
+            conditions.append(manual)
         if selection.kind:
             conditions.append("c.kind IN ("+",".join("?" for _ in selection.kind)+")")
             args.extend(selection.kind)
@@ -201,30 +205,112 @@ class Catalog:
         if selection.until:
             conditions.append("c.date_start<=?")
             args.append(selection.until)
-        join=""
+        return conditions,args
+
+    def semantic_coverage(self, actor: Actor, selection: Selection, collection: str = "reference") -> dict:
+        """Coverage before semantic topic filters, which otherwise hide unindexed sources."""
+        actor.require(collection)
+        conditions,args=self._scope(selection,collection,coverage=True)
+        row=self.db.execute("""SELECT count(*) AS sources,count(sc.source_id) AS indexed,
+            count(sk.rowid) AS searchable_summaries,
+            coalesce(sum(sc.source_id IS NULL AND EXISTS (
+                SELECT 1 FROM semantic_sections p JOIN semantic_jobs j
+                ON (p.collection,p.job_id)=(j.collection,j.id)
+                WHERE p.collection=s.collection AND p.source_id=s.id AND p.version_id=v.id
+                AND p.mode='section' AND j.state='succeeded')),0) AS partial
+            FROM sources s JOIN versions v ON v.id=s.current_version_id
+            JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
+            LEFT JOIN semantic_classifications sc ON (sc.collection,sc.source_id,sc.version_id)=(s.collection,s.id,v.id)
+            LEFT JOIN semantic_summary_keywords sk ON sk.rowid=sc.rowid AND sk.collection=sc.collection
+                AND sk.source_id=sc.source_id AND sk.version_id=sc.version_id
+            WHERE """+" AND ".join(conditions),args).fetchone()
+        return {**dict(row),"unindexed":row["sources"]-row["indexed"]}
+
+    def rows(self, actor: Actor, selection: Selection, collection: str = "reference",
+             *, query: str | None = None, limit: int = 100, offset: int = 0,
+             semantic_unindexed: bool = False) -> list[dict]:
+        actor.require(collection)
+        if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
+            raise ValueError("invalid library page")
+        conditions,args=self._scope(selection,collection)
+        if semantic_unindexed:
+            conditions.append("sc.source_id IS NULL")
+        from .semantic_registry import SemanticRegistry
+        taxonomy=None
+        if selection.topics or query is not None:
+            _,taxonomy=SemanticRegistry(self.db).taxonomy(actor,collection)
+        for value in selection.topics:
+            ids=taxonomy.exact(value)
+            if len(ids)!=1:
+                raise CoreError("unknown or ambiguous topic filter: "+value)
+            conditions.append("""EXISTS (SELECT 1 FROM semantic_topic_assignments a
+                WHERE a.collection=s.collection AND a.source_id=s.id AND sc.version_id=v.id
+                AND a.topic_id IN (SELECT value FROM json_each(?)))""")
+            args.append(json.dumps(taxonomy.descendants(ids[0])))
+        prefix=""
+        leading=[]
+        joins=""
         order="v.accepted_at DESC,s.id"
-        score="NULL AS score"
+        signals="NULL AS score,0 AS topic_match,0 AS summary_match,0 AS lexical_match"
         if query is not None:
             if not isinstance(query,str) or len(query.encode())>4096:
                 raise ValueError("invalid search query")
             terms=tuple(sx_terms(query))
             if not 1<=len(terms)<=32:
                 raise ValueError("query needs 1–32 searchable terms")
-            join=" JOIN library_keywords ON library_keywords.rowid=c.rowid"
-            conditions.append("library_keywords MATCH ?")
-            args.append(" OR ".join('"'+t+'"' for t in terms))
-            score="bm25(library_keywords,4,2,2,1) AS score"
-            order="score,s.id"
-        sql="""SELECT s.id AS source_id,s.namespace,s.external_id,v.id AS version_id,
+            match=" OR ".join('"'+t+'"' for t in terms)
+            ids=sorted({child for tid in taxonomy.query_topics(query) for child in taxonomy.descendants(tid)})
+            # Separate materialized hit sets allow the FTS virtual tables to
+            # use MATCH and BM25 directly, without an unsupported outer OR.
+            # Source identity/scope and current-version joins are checked
+            # before the union, and again in the final scoped selection.
+            prefix="""WITH lexical AS MATERIALIZED (
+                SELECT c.source_id,bm25(library_keywords,4,2,2,1) AS rank
+                FROM library_keywords JOIN library_catalog c ON c.rowid=library_keywords.rowid
+                JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
+                WHERE library_keywords MATCH ? AND s.collection=? AND s.visibility='active'
+            ), summaries AS MATERIALIZED (
+                SELECT sc.source_id,bm25(semantic_summary_keywords) AS rank
+                FROM semantic_summary_keywords JOIN semantic_classifications sc
+                    ON sc.rowid=semantic_summary_keywords.rowid
+                    AND sc.collection=semantic_summary_keywords.collection
+                    AND sc.source_id=semantic_summary_keywords.source_id
+                    AND sc.version_id=semantic_summary_keywords.version_id
+                JOIN sources s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.source_id,sc.version_id)
+                WHERE semantic_summary_keywords MATCH ? AND sc.collection=? AND s.visibility='active'
+            ), topics AS MATERIALIZED (
+                SELECT DISTINCT a.source_id FROM semantic_topic_assignments a
+                JOIN semantic_classifications sc ON (sc.collection,sc.source_id)=(a.collection,a.source_id)
+                JOIN sources s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.source_id,sc.version_id)
+                WHERE a.collection=? AND s.visibility='active' AND a.topic_id IN (SELECT value FROM json_each(?))
+            ) """
+            leading=[match,collection,match,collection,collection,json.dumps(ids)]
+            joins=""" LEFT JOIN lexical l ON l.source_id=s.id
+                LEFT JOIN summaries m ON m.source_id=s.id LEFT JOIN topics t ON t.source_id=s.id"""
+            signals="""coalesce(l.rank,0)+coalesce(m.rank,0) AS score,
+                (t.source_id IS NOT NULL) AS topic_match,(m.source_id IS NOT NULL) AS summary_match,
+                (l.source_id IS NOT NULL) AS lexical_match"""
+            conditions.append("(l.source_id IS NOT NULL OR m.source_id IS NOT NULL OR t.source_id IS NOT NULL)")
+            # Multiple independent signals outrank isolated hits. Preserve
+            # ordinary FTS BM25 ordering when no semantic metadata matches.
+            order="(2*topic_match+summary_match+lexical_match) DESC,score,s.id"
+        sql=prefix+"""SELECT s.id AS source_id,s.namespace,s.external_id,v.id AS version_id,
                   v.coverage,v.metadata,v.accepted_at,c.kind,c.date_key,c.year,a.path AS markdown_path,
-                  a.sha256 AS markdown_sha256,coalesce(p.path,a.path) AS visible_markdown_path,"""+score+"""
+                  a.sha256 AS markdown_sha256,coalesce(p.path,a.path) AS visible_markdown_path,
+                  sc.summary AS semantic_summary,
+                  (SELECT json_group_array(path) FROM (SELECT 'topic/'||st.path AS path
+                    FROM semantic_topic_assignments sta JOIN semantic_topics st
+                    ON (st.collection,st.id)=(sta.collection,sta.topic_id)
+                    WHERE sta.collection=s.collection AND sta.source_id=s.id AND sc.version_id=v.id
+                    ORDER BY st.path)) AS semantic_tags,"""+signals+"""
                FROM sources s JOIN versions v ON v.id=s.current_version_id
                JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
                JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
-               LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id,p.version_id)=(s.collection,s.id,v.id)"""+join+"""
+               LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id,p.version_id)=(s.collection,s.id,v.id)
+               LEFT JOIN semantic_classifications sc ON (sc.collection,sc.source_id,sc.version_id)=(s.collection,s.id,v.id)"""+joins+"""
                WHERE """+" AND ".join(conditions)+" ORDER BY "+order+" LIMIT ? OFFSET ?"
-        return [{**dict(r),"metadata":json.loads(r["metadata"])}
-                for r in self.db.execute(sql,(*args,limit,offset))]
+        return [{**dict(r),"metadata":json.loads(r["metadata"]),"semantic_tags":json.loads(r["semantic_tags"])}
+                for r in self.db.execute(sql,(*leading,*args,limit,offset))]
 
     def search(self, actor: Actor, selection: Selection = Selection(), collection: str = "reference",
                *, query: str | None = None, limit: int = 50, offset: int = 0) -> dict:
@@ -234,7 +320,8 @@ class Catalog:
         for row in rows[:limit]:
             self.library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
         return {"items":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None,
-                "unindexed":self.missing_count(actor,collection)}
+                "unindexed":self.missing_count(actor,collection),
+                "semantic_coverage":self.semantic_coverage(actor,selection,collection)}
 
     def rebuild(self, actor: Actor, collection: str = "reference") -> dict:
         actor.require(collection,save=True)
@@ -259,6 +346,11 @@ class Catalog:
             with self.db:
                 write_projection(self.db,projection)
             result["indexed"]+=1
+        with self.db:
+            self.db.execute("DELETE FROM semantic_summary_keywords WHERE collection=?",(collection,))
+            self.db.execute("""INSERT INTO semantic_summary_keywords(rowid,summary,collection,source_id,version_id)
+                SELECT rowid,summary,collection,source_id,version_id FROM semantic_classifications
+                WHERE collection=?""",(collection,))
         refresh_enabled(self.library,collection)
         return result
 
@@ -273,9 +365,16 @@ class Catalog:
 
     def tags(self, actor: Actor, collection: str = "reference") -> dict:
         actor.require(collection)
-        rows=self.db.execute("""SELECT t.tag,count(*) AS sources FROM library_tags t JOIN library_catalog c ON c.source_id=t.source_id
-                                JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
-                                WHERE s.collection=? AND s.visibility='active' GROUP BY t.tag ORDER BY t.tag""",(collection,))
+        rows=self.db.execute("""WITH tags AS (
+            SELECT t.source_id,t.tag FROM library_tags t JOIN library_catalog c ON c.source_id=t.source_id
+                JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
+                WHERE s.collection=? AND s.visibility='active'
+            UNION SELECT a.source_id,'topic/'||t.path FROM semantic_topic_assignments a
+                JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
+                JOIN semantic_classifications sc ON (sc.collection,sc.source_id)=(a.collection,a.source_id)
+                JOIN sources s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.source_id,sc.version_id)
+                WHERE s.collection=? AND s.visibility='active'
+        ) SELECT tag,count(*) AS sources FROM tags GROUP BY tag ORDER BY tag""",(collection,collection))
         return {"items":[dict(row) for row in rows],"unindexed":self.missing_count(actor,collection)}
 
     def vocabulary(self, actor: Actor, collection: str = "reference") -> tuple[str, ...]:
