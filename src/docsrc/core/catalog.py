@@ -26,6 +26,9 @@ KINDS = SX_KINDS
 def classify_packet(packet: DocumentPacket, namespace: str) -> str:
     if namespace in {"tweet_status", "tweet_screenshot"}:
         return "tweet"
+    legacy_kind=packet.provenance.producer.removeprefix("legacy-ingest-")
+    if packet.provenance.producer.startswith("legacy-ingest-") and legacy_kind in {"website","document","book","clipping","image","transcript"}:
+        return legacy_kind
     if namespace in {"web", "reddit_post"}:
         return "website"
     if namespace in {"pubmed", "doi"}:
