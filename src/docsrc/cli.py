@@ -285,7 +285,9 @@ def parser() -> argparse.ArgumentParser:
     search.add_argument("--offset",type=int,default=0)
     actions.add_parser("authors",help="author/year counts")
     views = actions.add_parser("views", help="enable and rebuild author/year Markdown projections")
-    views.add_argument("--disable", action="store_true", help="remove only verified generated pages and disable automatic refresh")
+    view_mode=views.add_mutually_exclusive_group()
+    view_mode.add_argument("--disable", action="store_true", help="remove only verified generated pages and disable automatic refresh")
+    view_mode.add_argument("--archive-conflicts",type=Path,help="archive recognized generated sync-conflict copies outside the vault")
     actions.add_parser("tags",help="tag counts")
     audit_screenshots = actions.add_parser("audit-screenshots", help="audit screenshot dates and split candidates")
     audit_screenshots.add_argument("--author")
@@ -800,8 +802,11 @@ def execute(library: Library, args: argparse.Namespace) -> int:
     elif args.action == "authors":
         emit(Catalog(library).authors(actor,args.collection))
     elif args.action == "views":
-        from .core.author_views import refresh, disable
-        emit(disable(library,args.collection) if args.disable else refresh(library,args.collection,enable=True))
+        from .core.author_views import refresh, disable, archive_conflicts
+        if args.archive_conflicts is not None:
+            emit(archive_conflicts(library,args.collection,args.archive_conflicts))
+        else:
+            emit(disable(library,args.collection) if args.disable else refresh(library,args.collection,enable=True))
     elif args.action == "tags":
         emit(Catalog(library).tags(actor,args.collection))
     elif args.action == "audit-screenshots":
