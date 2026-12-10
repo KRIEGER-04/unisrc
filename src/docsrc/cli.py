@@ -258,6 +258,12 @@ def parser() -> argparse.ArgumentParser:
     audit = commands.add_parser("doctor", help="read-only dependency, registry and managed-file audit")
     audit.add_argument("--deep", action="store_true", help="hash all retained originals, observations and historical versions")
     audit.add_argument("--all", action="store_true", help="report up to 10000 findings instead of the first 100")
+    cleanup = commands.add_parser("cleanup-legacy", help="offline post-adoption archive and recoverable legacy book link repair")
+    cleanup.add_argument("--archive",type=Path,required=True,help="private external archive directory")
+    cleanup_mode=cleanup.add_mutually_exclusive_group(required=True)
+    cleanup_mode.add_argument("--plan",action="store_true",help="report exact archive, repair and legacy acknowledgement changes")
+    cleanup_mode.add_argument("--apply",action="store_true",help="apply exactly the reviewed digest")
+    cleanup.add_argument("--confirm",metavar="PLAN_DIGEST")
     ops=commands.add_parser("operations",help="inspect durable pending operations")
     ops.add_argument("--recover",action="store_true",help="recover existing file intents and cleanup, never start retrieval")
     withdraw_command=commands.add_parser("withdraw",help="block normal reads/exports while retaining managed bytes")
@@ -746,6 +752,10 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         from .core.status import status
         emit(status(library,actor,args.collection))
         return 0
+    if args.command == "cleanup-legacy":
+        from .core.legacy_cleanup import cleanup
+        emit(cleanup(library,actor,args.collection,archive=args.archive,apply=args.apply,confirm=args.confirm))
+        return 0
     if args.command == "doctor":
         from .core.doctor import doctor
         result = doctor(library, actor, args.collection, deep=args.deep, all_findings=args.all)
@@ -954,8 +964,8 @@ def main(argv: list[str] | None = None) -> int:
                 with model_download_consent(lambda: _approve_model_download(getattr(args, "download_model", False))):
                     return execute(Library(installation,db),args)
         except WriterActive:
-            if args.command in {"transfer","migrate-legacy","backup"}:
-                raise CoreError("stop this installation's service before offline transfer, legacy migration or checkpoint")
+            if args.command in {"transfer","migrate-legacy","backup","cleanup-legacy"}:
+                raise CoreError("stop this installation's service before offline transfer, legacy migration, cleanup or checkpoint")
             from .server.local import route_cli
             if listed_urls is not None:
                 return route_cli(args.installation, argv, listed_urls=listed_urls)
