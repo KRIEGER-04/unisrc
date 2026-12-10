@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 from collections import Counter
+import json
 import os
 from pathlib import PurePosixPath
+import re
 import shutil
 import stat
 
 from .catalog import Catalog
 from .commands import Actor, CoreError
-from .filesystem import managed_path, verify
+from .filesystem import managed_path, read_regular, verify
 from .library import Library
 from .status import status
 
@@ -38,6 +40,42 @@ def _untracked_metadata(path: PurePosixPath, info: os.stat_result) -> str | None
                 or (len(path.parts) >= 5 and path.parts[1:3] == ("documents", "assets"))):
             return "legacy_generated_marker"
     return None
+
+
+def _legacy_views(library: Library, collection: str) -> dict[str, tuple[str, int]]:
+    """Only the exact derived pages inventoried during verified adoption.
+
+    A newly placed or edited page is not silently treated as disposable.
+    Checkpoint restores without the historical inventory are conservative.
+    """
+    if collection != "reference":
+        return {}
+    report = library.installation.state / "legacy-adoption-reference.json"
+    if not os.path.lexists(report):
+        return {}
+    data = json.loads(read_regular(report, 256 * 1024**2))
+    if not isinstance(data, dict):
+        raise ValueError("invalid adoption report")
+    if "reference_inventory" not in data:
+        return {}
+    if data.get("format") != "DocsrcLegacyMigration/v1" or data.get("collection") != collection:
+        raise ValueError("invalid adoption report scope")
+    views = {}
+    for entry in data["reference_inventory"]["retained"]:
+        if entry.get("classification") != "legacy_generated_view" or entry.get("kind") != "file":
+            continue
+        path = entry["path"]
+        rel = PurePosixPath(path)
+        if (rel.as_posix() != path or ".." in rel.parts or rel.suffix.lower() != ".md"
+                or not (rel.parts[:2] == ("reference", "views")
+                        or rel.parts[:3] == ("reference", "tweets", "authors"))):
+            continue
+        digest, size = entry["sha256"], entry["bytes"]
+        if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or type(size) is not int or size < 0 or path in views):
+            raise ValueError("invalid legacy view manifest entry")
+        views[path] = (digest, size)
+    return views
 
 
 def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = False,
@@ -125,8 +163,14 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
         except (CoreError, OSError):
             finding("artifact_missing_or_unverified", path)
 
+    try:
+        legacy_views = _legacy_views(library, collection)
+    except (CoreError, OSError, ValueError, KeyError, TypeError):
+        finding("legacy_adoption_inventory_unverified")
+        legacy_views = {}
+
     # Untracked objects are review candidates, never deletion instructions.
-    # Scan paths, not the contents of untracked user files.
+    # Read only known legacy derived files to verify their classification.
     def scan(base: PurePosixPath) -> None:
         directory = root.joinpath(*base.parts)
         if not os.path.lexists(directory):
@@ -158,6 +202,17 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
                     reason = _untracked_metadata(PurePosixPath(path), info)
                     if reason is not None:
                         ignored[reason] += 1
+                        continue
+                    if path in legacy_views and stat.S_ISREG(info.st_mode):
+                        try:
+                            verify(managed_path(root, path), *legacy_views[path])
+                        except (CoreError, OSError, ValueError):
+                            finding("legacy_view_changed_or_unverified", path)
+                        else:
+                            ignored["legacy_generated_view"] += 1
+                            available.add(path)
+                            continue
+                        available.add(path)
                         continue
                     if stat.S_ISLNK(info.st_mode):
                         finding("untracked_symlink", path)
