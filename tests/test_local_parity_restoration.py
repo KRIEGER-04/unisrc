@@ -95,6 +95,65 @@ class LocalParityRestorationTest(unittest.TestCase):
                              {old,alice.read_bytes()})
             self.assertEqual(doctor(lib,LOCAL_OWNER,"reference",deep=True)["finding_counts"],{"untracked_file":1})
 
+    def test_prune_verifies_survivors_and_references_without_an_archive(self):
+        import hashlib
+        from docsrc.core.author_views import inventory
+        from docsrc.core.commands import Conflict
+        from docsrc.core.prune import prune
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            original=Artifact("original","book.pdf","application/pdf",b"original bytes")
+            first=self.save(lib,"book","Old book.",(original,),identity="stable")
+            old=self.notes/first.markdown_path
+            old_bytes=old.read_bytes()
+            second=self.save(lib,"book-revision","New book.",(original,),identity="stable")
+            self.assertEqual(first.source_id,second.source_id)
+            self.assertNotEqual(first.version_id,second.version_id)
+            copy=old.with_name(old.stem+" 2.md")
+            copy.write_bytes(old_bytes)
+            divergent=old.with_name(old.stem+" 3.md")
+            divergent.write_text("edited conflict")
+            raw=self.notes/"reference/books/raw"
+            raw.mkdir(parents=True)
+            duplicate=raw/"duplicate.pdf"
+            linked=raw/"linked.pdf"
+            unique=raw/"unique.pdf"
+            duplicate.write_bytes(original.data)
+            linked.write_bytes(original.data)
+            unique.write_bytes(b"unique source evidence")
+            (self.notes/"Personal.md").write_text("[[reference/books/raw/linked.pdf]]")
+            refresh(lib,"reference",enable=True)
+            view=next(self.notes/e["path"] for e in inventory(lib,"reference")["files"])
+            view_copy=view.with_name(view.stem+" 2.md")
+            view_copy.write_bytes(view.read_bytes())
+            legacy=self.notes/"reference/views/authors/alice.md"
+            legacy.parent.mkdir(parents=True)
+            legacy_data=b"# Old generated index\n"
+            legacy.write_bytes(legacy_data)
+            (self.state/"legacy-adoption-reference.json").write_text(json.dumps({
+                "format":"DocsrcLegacyMigration/v1","collection":"reference",
+                "reference_inventory":{"retained":[{"path":legacy.relative_to(self.notes).as_posix(),
+                    "classification":"legacy_generated_view","kind":"file",
+                    "sha256":hashlib.sha256(legacy_data).hexdigest(),"bytes":len(legacy_data)}]}}))
+            expected={p.relative_to(self.notes).as_posix() for p in (copy,duplicate,legacy,view_copy)}
+            plan=prune(lib,LOCAL_OWNER,"reference")
+            self.assertEqual({e["path"] for e in plan["remove"]},expected,plan)
+            self.assertEqual({e["path"] for e in plan["retained"]},
+                             {p.relative_to(self.notes).as_posix() for p in (linked,unique,divergent)})
+            self.assertTrue(copy.exists())
+            (self.notes/"New reference.md").write_text("[["+copy.relative_to(self.notes).as_posix()+"]]")
+            with self.assertRaises(Conflict):
+                prune(lib,LOCAL_OWNER,"reference",confirm=plan["digest"])
+            self.assertTrue(copy.exists())
+            (self.notes/"New reference.md").unlink()
+            result=prune(lib,LOCAL_OWNER,"reference",confirm=plan["digest"])
+            self.assertTrue(result["applied"])
+            self.assertTrue(all(not (self.notes/path).exists() for path in expected))
+            self.assertTrue(all(p.exists() for p in (linked,unique,divergent,old,view)))
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.source_id,version_id=first.version_id),old_bytes)
+            self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],2)
+            self.assertEqual(prune(lib,LOCAL_OWNER,"reference")["summary"]["remove_files"],0)
+
     def test_author_views_and_external_asset_link(self):
         asset=Artifact("media","photo.png","image/png",b"fixture image")
         body=f"Unique annual tweet body.\n\n![[docsrc-asset:{asset.digest}]]\n"
