@@ -307,7 +307,7 @@ def write_json(path: Path, value: dict, vault: Path) -> Path:
 
 @contextmanager
 def migration_guard(vault: Path, *, directory: Path | None = None,
-                    baseline: Path | None = None):
+                    baseline: Path | None = None, cleanup_plan: Path | None = None):
     """Require unchanged complete reference contents across migration apply.
 
     An explicit earlier snapshot can also fence the apply. The after snapshot
@@ -320,7 +320,8 @@ def migration_guard(vault: Path, *, directory: Path | None = None,
     before_path = write_json(folder / "before.json", before, vault)
     info = {"directory": str(folder), "before": str(before_path), "ok": False}
     if baseline is not None:
-        check = compare(load(baseline), before)
+        check = compare(load(baseline), before,
+                        cleanup_plan=load_cleanup(cleanup_plan) if cleanup_plan is not None else None)
         write_json(folder / "baseline-diff.json", check, vault)
         if not check["ok"]:
             raise AuditError("reference differs from the supplied baseline; inspect " + str(folder))
