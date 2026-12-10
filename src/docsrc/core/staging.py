@@ -266,6 +266,32 @@ class Staging:
                             (*args, binding, command.admission.value, candidate_id))
         return self._receipt(self._row(command.collection, candidate_id), command.request_id)
 
+    def retain_failed(self, actor: Actor, collection: str, request_id: str,
+                      request: AcquisitionRequest) -> StageReceipt | None:
+        """Reuse the private review lifecycle for definite pre-save failures."""
+        actor.require(collection,save=True)
+        profile=validate_request(request)
+        from docsrc.acquisition.dispatch import request_fingerprint
+        binding=fingerprint({"input":request_fingerprint(request,profile),
+                             "admission":AdmissionPolicy.AUTO_SAVE.value,"resave_of":None})
+        # Do not infer failure from an exception alone: the reservation must
+        # exist, and no receipt or multi-output group may have started.
+        args=(actor.id,collection,request_id)
+        prior=self.db.execute("SELECT binding,vision_attempted FROM acquisition_requests WHERE actor=? AND collection=? AND id=?",args).fetchone()
+        if prior is None or any(self.db.execute(f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?",args).fetchone()
+                                 for table in ("requests","acquisition_groups")):
+            return None
+        # Validate the exact input against the reservation's original binding.
+        if prior["binding"]!=binding:
+            return None
+        retry_id="retry-"+fingerprint({"actor":actor.id,"collection":collection,"request":request_id})
+        receipt=self.stage(actor,IntakeRequest(retry_id,collection,AdmissionPolicy.STAGE,request))
+        with self.db:
+            self.db.execute("""UPDATE stage_candidates SET retrieval='failed',revision=revision+1,updated_at=?
+                WHERE id=? AND collection=? AND state='inbox' AND retrieval='unacquired'""",
+                (_now(),receipt.candidate_id,collection))
+        return self._receipt(self._row(collection,receipt.candidate_id),retry_id)
+
     def _summary(self, row, *, preview: bool = False) -> dict:
         result = {"candidate_id": row["id"], "state": row["state"], "retrieval": row["retrieval"],
                   "revision": row["revision"], "created_at": row["created_at"], "updated_at": row["updated_at"]}
