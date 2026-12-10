@@ -80,7 +80,8 @@ def parser() -> argparse.ArgumentParser:
     migration.add_argument("--cleanup-plan",type=Path,help="approved path cleanup plan to compare an earlier baseline against")
     migration.add_argument("--audit-dir",type=Path,help="external report directory; for --normalize-paths, create on plan and reuse on apply")
     migration.add_argument("--baseline",type=Path,help="earlier complete reference snapshot; require an exact match before applying")
-    migration.add_argument("--allow-partial",action="store_true",help="explicitly skip unresolved legacy records")
+    migration.add_argument("--allow-partial",action="store_true",help="explicitly skip unresolved legacy records (copy import only)")
+    migration.add_argument("--reconcile-stale",action="store_true",help="in-place adoption: retain notes with missing originals, archive deleted-note rows, preserve separate representations of one original")
     migration.add_argument("--stage-failed",action="store_true",help="stage valid unmatched failed inputs without retrieving or extracting")
     migration.add_argument("--vision-model",help="explicit model chain for staged screenshot/clipping retries")
     embed = commands.add_parser("tweet-embed", help="Obsidian tweet preview, Save or Stage through shared core")
@@ -687,7 +688,8 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             raise ValueError("--cleanup-plan requires --baseline")
         options=dict(vault=args.vault,db_path=args.db,roots=args.raw_root,
                      apply=args.apply,confirm=args.confirm,allow_partial=args.allow_partial,
-                     stage_failed=args.stage_failed,vision_model=args.vision_model,in_place=args.in_place)
+                     stage_failed=args.stage_failed,vision_model=args.vision_model,in_place=args.in_place,
+                     reconcile_stale=args.reconcile_stale)
         if args.apply:
             from .core.corpus_audit import migration_guard
             with migration_guard(args.vault,directory=args.audit_dir,baseline=args.baseline,
@@ -851,7 +853,7 @@ def main(argv: list[str] | None = None) -> int:
     args = command_parser.parse_args(argv)
     try:
         if args.command=="migrate-legacy" and args.normalize_paths:
-            if args.destination is not None or args.collection is not None or args.db is not None or args.raw_root or args.allow_partial or args.stage_failed or args.vision_model or args.cleanup_plan:
+            if args.destination is not None or args.collection is not None or args.db is not None or args.raw_root or args.allow_partial or args.reconcile_stale or args.stage_failed or args.vision_model or args.cleanup_plan:
                 raise ValueError("filename cleanup operates on the legacy vault only, before adoption")
             from .core import legacy_path_cleanup
             if args.apply:
