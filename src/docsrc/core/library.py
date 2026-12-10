@@ -469,6 +469,9 @@ class Library:
             raise IntegrityError(f"replacement blocked by changed prior note; preserved at {old['displaced']}") from exc
 
     def _finish(self, op: str, plan: dict[str, Any]) -> None:
+        from .author_views import invalidate, refresh_enabled
+        if not plan["duplicate"]:
+            invalidate(self,plan["collection"])
         work = self.installation.work / op
         checked_dir(work)
         previous = plan["previous"]
@@ -592,6 +595,8 @@ class Library:
                                  entry["sha256"], entry["size"]))
             self.db.execute("DELETE FROM save_intents WHERE id=?", (op,))
         self._cleanup(op)
+        if not plan["duplicate"]:
+            refresh_enabled(self,plan["collection"])
 
     def _cleanup(self, op: str) -> None:
         row = self.db.execute("SELECT * FROM replacement_cleanup WHERE operation_id=?", (op,)).fetchone()
