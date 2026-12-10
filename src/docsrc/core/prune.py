@@ -145,7 +145,7 @@ def prune(library, actor, collection, *, confirm=None, discard_generated_conflic
         current_views={e["path"]:e for e in check_inventory(library,collection)}
         # Do not remove old generated views until their new replacements
         # have been generated and the complete manifest is intact.
-        if len(current_views)==len(views["files"]) and current_views:
+        if len(current_views)==len(views["files"]) and current_views and not os.path.lexists(root/collection/".ingest"):
             legacy={_norm(p):(d,n) for p,(d,n) in _legacy_views(library,collection).items()}
     proposed={}
     retained=[]
