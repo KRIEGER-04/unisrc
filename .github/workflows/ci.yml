@@ -53,6 +53,7 @@ jobs:
           "$UV_TOOL_DIR/docsrc/bin/python" -m unittest discover -s tests -p 'test_tls.py' -v
           "$UV_TOOL_DIR/docsrc/bin/python" -m unittest discover -s tests -p 'test_completion.py' -v
           "$UV_TOOL_DIR/docsrc/bin/python" -m unittest discover -s tests -p 'test_legacy_path_cleanup.py' -v
+          "$UV_TOOL_DIR/docsrc/bin/python" -m unittest discover -s tests -p 'test_checkpoint.py' -v
   uv-git-install:
     strategy:
       fail-fast: false
@@ -98,6 +99,8 @@ jobs:
           doc --installation "$RUNNER_TEMP/upgrade-state" init --library "$RUNNER_TEMP/upgrade-library"
           printf 'Persistent install fixture\n' > "$RUNNER_TEMP/install-fixture.txt"
           doc --installation "$RUNNER_TEMP/upgrade-state" add "$RUNNER_TEMP/install-fixture.txt"
+          doc --installation "$RUNNER_TEMP/upgrade-state" backup
+          doc backup verify --vault "$RUNNER_TEMP/upgrade-library"
       - name: Replace old pinned install, then upgrade the explicitly selected Git source
         shell: bash
         run: |
