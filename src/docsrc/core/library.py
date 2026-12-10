@@ -396,6 +396,9 @@ class Library:
             canonical = packet.identity
             base = f"{request.collection}/{canonical.namespace}/{source_id}"
 
+        if not duplicate:
+            from .author_views import check_inventory
+            check_inventory(self,request.collection)
         manifest: list[dict[str, Any]] = []
         observation_manifest: list[dict[str, Any]] = []
         contents: list[bytes | None] = []
