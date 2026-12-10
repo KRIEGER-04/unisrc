@@ -61,6 +61,7 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
         raise Conflict("request ID already binds a supplied packet")
     from docsrc.acquisition.identity_hint import acquisition_identity
     hint = acquisition_identity(request)
+    existing = None
     if command.resave_of is not None and (multiple or hint is None):
         raise CoreError("explicit re-save requires a single known identity or finalized packet")
     if hint is not None:
@@ -99,6 +100,19 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
                                              cached["version_id"], SourceIdentity(cached["observed_namespace"],
                                                                                 cached["observed_external_id"]),
                                              observation_assets=request.observation_assets)
+    # A legacy-adopted native identity is already saved, even though it
+    # predates the acquisition cache. Reuse the verified current version
+    # for default same-identity retrieval only; explicit processing options
+    # and reprocess requests continue through the native producer.
+    if (existing is not None and not multiple and not request.reprocess
+            and command.resave_of is None and hint.namespace=="tweet_status"
+            and not request.tags and not request.evidence and request.tweet_media=="all"
+            and request.tweet_thread and request.tweet_image_max_bytes==25*1024*1024
+            and request.tweet_video_max_bytes==25*1024*1024 and request.vision_model is None
+            and db.execute("SELECT 1 FROM artifacts WHERE version_id=? AND role='legacy_representation'",
+                           (existing["current_version_id"],)).fetchone()):
+        return library.reuse_acquisition(actor,command.collection,command.request_id,binding,
+                                         existing["current_version_id"],hint,observation_assets=request.observation_assets)
     if request.vision_model is not None:
         with db:
             db.execute("UPDATE acquisition_requests SET vision_attempted=1 WHERE actor=? AND collection=? AND id=?", args)
