@@ -1028,7 +1028,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise CoreError("stop this installation's service before offline transfer, legacy migration, cleanup or checkpoint")
             from .server.local import DESCRIPTOR, route_cli
             if not os.path.lexists(args.installation.expanduser()/DESCRIPTOR):
-                raise CoreError("another local command owns the writer; retry after it finishes (metadata reads remain available)")
+                raise CoreError("another local command owns the writer; retry after it finishes (metadata reads remain available); no local fallback")
             if listed_urls is not None:
                 return route_cli(args.installation, argv, listed_urls=listed_urls)
             return route_cli(args.installation,argv)
