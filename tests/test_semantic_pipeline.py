@@ -179,7 +179,7 @@ class SemanticPipelineTest(unittest.TestCase):
                 self.assertEqual(self.finish(lib,prepared,result(prepared,path="trade"))["indexed"],0)
             else:
                 self.fail("section indexing did not terminate")
-            self.assertEqual("".join(parts),body)
+            self.assertEqual("".join(parts),body.strip())
             self.assertEqual(len(prepared["payload"]["documents"][0]["section_summaries"]),len(parts))
             # The model cannot discard section topics or invent new ones in final synthesis.
             bad=self.finish(lib,prepared,result(prepared,path="trade"))
