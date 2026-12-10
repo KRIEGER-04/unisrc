@@ -18,7 +18,7 @@ from docsrc.acquisition.model_download import model_download_consent
 from docsrc.core.collections import local_installation_actor
 from docsrc.connectors.scheduler import Scheduler
 from docsrc.core.filesystem import fsync_dir,write_new
-from docsrc.core.installation import open_installation
+from docsrc.core.installation import open_installation, require_migration_ready
 from docsrc.core.library import Library
 from .auth import Credentials,Sessions
 from .local import DESCRIPTOR,SOCKET,LocalServer,private_file
@@ -51,6 +51,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         return auto_download_models and shutil.which("mlx_whisper") is not None
 
     with model_download_consent(approve_model), open_installation(state) as (installation,db):
+        require_migration_ready(installation)
         lib=Library(installation,db)
         # Only explicitly enabled connectors are due. No new provider work
         # occurs merely because an installation exists.
