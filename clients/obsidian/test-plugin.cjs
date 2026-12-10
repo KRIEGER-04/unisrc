@@ -95,9 +95,9 @@ test("adapter renders existing hidden media without writing; missing and unsafe 
         assert.equal(fs.readFileSync(full,"utf8"),"fixture");
         // Obsidian may omit src and expose only the unresolved placeholder.
         assert.deepEqual(serial(f.targetFromElement({getAttribute:()=>null,
-            textContent:'“./'+asset+'” could not be found.'},"Note.md")),target);
+            textContent:'“./'+asset+'” could not be found.'},"Note.md")),serial(target));
         assert.deepEqual(serial(f.targetFromElement({getAttribute:k=>k==="data-href"?"../"+asset:null},
-            "Folder/Note.md")),target);
+            "Folder/Note.md")),serial(target));
         delete attrs.src;
         delete attrs["data-docsrc-target"];
         el.textContent='“./'+asset+'” could not be found.';
