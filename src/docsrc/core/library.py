@@ -1,7 +1,7 @@
 """Source-independent registration, exact version access and durable recovery."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
 import os
@@ -25,6 +25,26 @@ from .catalog import classify_packet, make_projection, write_projection
 from .retention import require_active, require_identity, require_request, require_no_deletion, identity_digest
 
 MARKDOWN_ROLE = "markdown"
+
+
+def legacy_owned_path(collection: str, path: str) -> bool:
+    """A migrated collection file, never private legacy state or user notes."""
+    rel=PurePosixPath(path)
+    return (collection=="reference" and not rel.is_absolute() and rel.as_posix()==path
+            and len(rel.parts)>=3 and rel.parts[0]==collection and ".." not in rel.parts
+            and not any(x.startswith(".") for x in rel.parts[1:-1])
+            and not any(ord(c)<32 or ord(c)==127 or c=="\\" for c in path)
+            and rel.parts[1] not in {"views","_authors"}
+            and rel.parts[:3]!=("reference","tweets","authors"))
+
+
+@dataclass(frozen=True)
+class AdoptedPaths:
+    """Trusted local migration only. No HTTP or acquisition producer sets this."""
+    markdown_path: str
+    markdown: bytes
+    # Each exact logical artifact is assigned its already-existing file.
+    assets: dict[tuple[str,str],str]
 
 
 def _json(value: object) -> str:
@@ -269,6 +289,19 @@ class Library:
             raise CoreError("unknown observation artifact")
         return verify(self._path(row["path"]), row["sha256"], row["size"])
 
+    def _adopt_asset(self, collection: str, asset: Artifact, path: str) -> tuple[str,bool]:
+        if not legacy_owned_path(collection,path):
+            raise Conflict("legacy attachment is outside the adopted collection")
+        owners=self.db.execute("""SELECT a.role,a.sha256,a.size,s.collection
+            FROM artifacts a JOIN versions v ON v.id=a.version_id JOIN sources s ON s.id=v.source_id
+            WHERE a.path=? UNION ALL SELECT role,sha256,size,collection FROM observation_artifacts
+            WHERE path=?""",(path,path)).fetchall()
+        if any(r["role"]==MARKDOWN_ROLE or r["collection"]!=collection or
+               (r["sha256"],r["size"])!=(asset.digest,len(asset.data)) for r in owners):
+            raise Conflict("adopted artifact has conflicting or mutable ownership: "+path)
+        verify(self._path(path),asset.digest,len(asset.data))
+        return path,True
+
     def _asset(self, collection: str, asset: Artifact) -> tuple[str, bool]:
         # A shared object has a collection-scoped digest path. Its logical name
         # and media type belong to each version's artifact manifest.
@@ -280,6 +313,18 @@ class Library:
                WHERE a.path=? UNION ALL SELECT sha256,size,collection FROM observation_artifacts
                WHERE path=?""", (path, path),
         ).fetchall()
+        # Previously adopted immutable assets stay at their exact legacy
+        # paths, including when a later metadata edit or provider refresh
+        # retains the same original. Never reuse canonical Markdown as an
+        # attachment or adopt an unregistered path by hash alone.
+        if not owners:
+            reused=self.db.execute("""SELECT DISTINCT a.path FROM artifacts a JOIN versions v ON v.id=a.version_id
+                JOIN sources s ON s.id=v.source_id WHERE s.collection=? AND a.role<>'markdown'
+                AND a.sha256=? AND a.size=? AND a.media_type=? ORDER BY a.path""",
+                (collection,digest,size,asset.media_type)).fetchall()
+            for row in reused:
+                if legacy_owned_path(collection,row["path"]):
+                    return self._adopt_asset(collection,asset,row["path"])
         target = self._path(path, create=True)
         if owners:
             if any(row["sha256"] != digest or row["size"] != size or row["collection"] != collection
@@ -291,7 +336,8 @@ class Library:
             raise Conflict("refusing to adopt an untracked asset")
         return path, False
 
-    def save(self, actor: Actor, request: IntakeRequest, *, acquisition_binding: str | None = None) -> Receipt:
+    def save(self, actor: Actor, request: IntakeRequest, *, acquisition_binding: str | None = None,
+             adoption: AdoptedPaths | None = None) -> Receipt:
         actor.require(request.collection, save=True)
         if request.resave_of is not None and not actor.can_delete:
             raise CoreError("explicit re-save is not authorized")
@@ -301,6 +347,18 @@ class Library:
         self.require_promotion_fence(request.collection, actor_id=actor.id, request_id=request.request_id)
         packet = request.input
         content_key = packet_fingerprint(packet)
+        adoption_binding=None
+        if adoption is not None:
+            if (not actor.can_manage_identity or actor.id!="local-owner" or request.resave_of is not None
+                    or acquisition_binding is not None or not packet.provenance.producer.startswith("legacy-ingest-")
+                    or not legacy_owned_path(request.collection,adoption.markdown_path)
+                    or PurePosixPath(adoption.markdown_path).suffix.lower()!=".md"
+                    or not adoption.markdown or packet.observation_assets):
+                raise CoreError("in-place adoption requires an authorized local legacy packet")
+            if set(adoption.assets)-{(a.role,a.name) for a in packet.assets} or adoption.markdown_path in adoption.assets.values():
+                raise Conflict("invalid adopted asset mapping")
+            adoption_binding={"markdown_path":adoption.markdown_path,"sha256":sha256(adoption.markdown),
+                              "assets":[[role,name,path] for (role,name),path in sorted(adoption.assets.items())]}
         observed_identity = asdict(packet.identity)
         provenance = {
             "producer": packet.provenance.producer,
@@ -310,7 +368,8 @@ class Library:
         binding = fingerprint({"content": content_key, "identity": observed_identity,
                                "observation_assets": [a.manifest() for a in sorted(packet.observation_assets, key=lambda a: (a.role, a.name))],
                                "admission": request.admission.value, "resave_of": request.resave_of,
-                               "producer": provenance["producer"], "detail": provenance["detail"]})
+                               "producer": provenance["producer"], "detail": provenance["detail"],
+                               **({"adoption":adoption_binding} if adoption_binding is not None else {})})
         args = (actor.id, request.collection, request.request_id)
         require_request(self.db,*args)
         if self.db.execute("SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone() or self.db.execute(
@@ -335,6 +394,8 @@ class Library:
         require_identity(self.db,request.collection,packet.identity,resave_of=request.resave_of)
         source = self._source(request.collection, packet.identity)
         source, tweet_match, match_reason = choose_source(self, request.collection, packet, source)
+        if adoption is not None and source is not None:
+            raise Conflict("in-place adoption cannot replace a registered identity")
         if request.resave_of is not None and source is not None:
             raise Conflict("explicit re-save requires a new canonical source; existing match needs reconciliation")
         promote_from = None
@@ -342,6 +403,7 @@ class Library:
         version_id, op = uuid4().hex, uuid4().hex
         previous = None
         duplicate = False
+        markdown_path = None
         if source:
             source_id = source["id"]
             require_active(self.db,source_id,request.collection)
@@ -385,6 +447,7 @@ class Library:
                     "SELECT * FROM artifacts WHERE version_id=? AND role='markdown'", (current,)
                 ).fetchone()
                 base = str(PurePosixPath(old["path"]).parent)
+                markdown_path = old["path"]
                 previous = {"version_id": current, "path": old["path"], "sha256": old["sha256"],
                             "size": old["size"], "history": f"{base}/.version-{current}.md",
                             "displaced": f"{base}/.replace-{op}.md"}
@@ -395,6 +458,15 @@ class Library:
             source_id = uuid4().hex
             canonical = packet.identity
             base = f"{request.collection}/{canonical.namespace}/{source_id}"
+            if adoption is not None:
+                markdown_path=adoption.markdown_path
+                base=str(PurePosixPath(markdown_path).parent)
+                if self.db.execute("SELECT 1 FROM artifacts WHERE path=? UNION ALL SELECT 1 FROM observation_artifacts WHERE path=?",
+                                   (markdown_path,markdown_path)).fetchone():
+                    raise Conflict("legacy canonical note already has an owner")
+                verify(self._path(markdown_path),sha256(adoption.markdown),len(adoption.markdown))
+        if markdown_path is None:
+            markdown_path=f"{base}/document.md"
 
         if not duplicate:
             from .author_views import check_inventory
@@ -405,27 +477,32 @@ class Library:
 
         def prepare(assets: tuple[Artifact, ...], entries: list[dict[str, Any]]) -> None:
             for asset in sorted(assets, key=lambda a: (a.role, a.name)):
-                path, reused = self._asset(request.collection, asset)
+                existing=adoption.assets.get((asset.role,asset.name)) if adoption is not None else None
+                path,reused=(self._adopt_asset(request.collection,asset,existing) if existing is not None
+                             else self._asset(request.collection,asset))
                 entries.append({"role": asset.role, "name": asset.name, "media_type": asset.media_type,
                                 "path": path, "relative_to_note": posixpath.relpath(path, base or "."),
-                                "sha256": asset.digest, "size": len(asset.data)})
+                                "sha256": asset.digest, "size": len(asset.data),
+                                **({"adopt_existing":True} if legacy_owned_path(request.collection,path) else {})})
                 contents.append(None if reused else asset.data)
 
         if not duplicate:
             prepare(packet.assets, manifest)
-            markdown = _note(packet, canonical, source_id, version_id, manifest)
+            markdown = adoption.markdown if adoption is not None else _note(packet, canonical, source_id, version_id, manifest)
             manifest.append({"role": MARKDOWN_ROLE, "name": "document.md", "media_type": "text/markdown",
-                             "path": f"{base}/document.md", "sha256": sha256(markdown),
-                             "size": len(markdown)})
-            contents.append(markdown)
+                             "path": markdown_path, "sha256": sha256(markdown),
+                             "size": len(markdown), **({"adopt_existing":True} if adoption is not None else {})})
+            contents.append(None if adoption is not None else markdown)
         prepare(packet.observation_assets, observation_manifest)
         work = self.installation.work / op
         work.mkdir(mode=0o700)
         fsync_dir(work.parent)
         for index, (entry, content) in enumerate(zip([*manifest, *observation_manifest], contents, strict=True)):
             target = self._path(entry["path"], create=True)
-            if entry["role"] == MARKDOWN_ROLE and previous is None and os.path.lexists(target):
+            if entry["role"] == MARKDOWN_ROLE and previous is None and os.path.lexists(target) and not entry.get("adopt_existing"):
                 raise Conflict("refusing to adopt an untracked note")
+            if entry.get("adopt_existing"):
+                verify(target,entry["sha256"],entry["size"])
             if content is not None:
                 write_new(work / str(index), content)
         kind = classify_packet(packet, canonical.namespace)
@@ -485,7 +562,13 @@ class Library:
                 # Validate prepared replacement before displacing the current file.
                 verify(work / str(index), entry["sha256"], entry["size"])
                 self._archive_previous(previous)
-            if not os.path.lexists(target):
+            if entry.get("adopt_existing"):
+                # A legacy file is never created or replaced by adoption
+                # recovery. A vanished or modified original blocks recovery.
+                if not legacy_owned_path(plan["collection"],entry["path"]):
+                    raise IntegrityError("invalid adopted file in durable save intent")
+                verify(target,entry["sha256"],entry["size"])
+            elif not os.path.lexists(target):
                 prepared = verify(work / str(index), entry["sha256"], entry["size"])
                 try:
                     write_new(target, prepared)
