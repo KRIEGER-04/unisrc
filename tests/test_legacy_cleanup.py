@@ -124,6 +124,13 @@ class CleanupTest(unittest.TestCase):
                 cp=checkpoint.create(lib)
                 self.assertTrue(cp["restore_ready"])
                 self.assertTrue(checkpoint.verify_checkpoint(vault)[0]["ok"])
+                report,manifest=checkpoint.verify_checkpoint(vault)
+                self.assertEqual(len(manifest["legacy_link_acknowledgements"]),1)
+                restored=root/"restored-state"
+                checkpoint.restore(vault,restored,confirm=report["digest"])
+                from docsrc.core.legacy_cleanup import acknowledgements
+                with open_installation(restored) as (ri,rdb):
+                    self.assertEqual(acknowledgements(Library(ri,rdb)),acknowledgements(lib))
 
 if __name__=="__main__":
     unittest.main()
