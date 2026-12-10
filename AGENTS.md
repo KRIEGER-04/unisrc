@@ -34,3 +34,7 @@ Operator requires manual author acquisition via normal add/stage with inferred a
 ## CLI naming
 
 The public executable is `doc` (Python package/repository remain `docsrc`). Canonical commands: `doc add INPUT`, `doc stage INPUT`, `doc get` (Markdown/corpus), `doc search`, `doc serve`. Keep administrative `transfer export` and `connectors export`; the shared internal Save lifecycle, status values and HTTP routes are unchanged. No `docsrc` executable, top-level `save`/`export`, or `library search` compatibility aliases. Update docs, fixtures and downstream CLI consumers together.
+
+## Extraction parity is a release gate
+
+The operator explicitly requires a verbatim lift of working extraction subroutines, with API/interface adapters only. Compare against pre-extraction commit `a2d349f3b108ebef7d8ef288346df3901fe66913`, not the current tools facade that imports the extracted code. Run `tests/check_extraction_parity.py` (fetch that original commit if using a shallow checkout). Preserve native request headers, retry behavior, text/formatting, author attribution, and wikilink syntax. Generated targets must be relative to the containing Markdown file. Record and test every intentional policy/budget difference; do not substitute a reduced algorithm or suppress provider/native errors. No legacy runtime path. See docs/EXTRACTION-AUDIT.md; passing offline tests is not proof of live-provider parity.

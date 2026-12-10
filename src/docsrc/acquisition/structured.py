@@ -234,8 +234,7 @@ def structured_document(original: Artifact, *, book: bool = False,
             if not original.data.startswith(b"%PDF-"):
                 raise ValueError("invalid PDF signature")
             pages = extract_pdf_pages(raw, preserve_layout=preserve_layout, minimum_text=1)
-            # Escape extracted literal text, but reflow the raw prose first so
-            # the existing line/paragraph heuristics operate on the real text.
+            # Preserve the original PDF renderer's prose/layout and punctuation.
             by_page, assets, reason = _pdf_images(raw, scratch)
             notes.append(reason)
             outline = read_pdf_outline(raw)
