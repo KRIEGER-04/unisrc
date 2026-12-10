@@ -97,16 +97,23 @@ def extract_vision(original: Artifact, profile: str, model: str) -> tuple[dict, 
     """One explicitly authorized call through the extracted native JSON handler."""
     if len(original.data) > MAX_HOSTED_IMAGE:
         raise CoreError("image exceeds hosted vision input budget")
+    prompt = tweet_vision_prompt(None) if profile == "tweet-screenshot" else mixed_vision_prompt()
+    if model=="codex" or model.startswith("codex:"):
+        from .codex_provider import request_codex, CodexUnavailable, CodexInvalidResponse
+        try:
+            return request_codex(prompt+_TIMELINE_RULE,model,image=original.data,
+                                 suffix=PurePath(original.name).suffix.lower())
+        except (CodexUnavailable,CodexInvalidResponse) as exc:
+            raise VisionFallbackError("Codex unavailable or returned unusable JSON") from exc
     key = os.environ.get("OPENROUTER_API_KEY")
     if not key:
-        raise CoreError("hosted vision requires an operator-configured OPENROUTER_API_KEY")
+        raise VisionFallbackError("hosted vision requires an operator-configured OPENROUTER_API_KEY")
     with tempfile.TemporaryDirectory(prefix="docsrc-vision-") as folder, conversion_budget(60):
         path = Path(folder) / ("image" + PurePath(original.name).suffix.lower())
         path.write_bytes(original.data)
         raw, mime = image_for_api(path)
     if len(raw) > MAX_HOSTED_IMAGE:
         raise CoreError("converted image exceeds hosted vision input budget")
-    prompt = tweet_vision_prompt(None) if profile == "tweet-screenshot" else mixed_vision_prompt()
     response_bytes: list[bytes] = []
     def load(req: urllib.request.Request) -> bytes:
         data = _hosted_response(req)
