@@ -349,6 +349,7 @@ def plan(vault: Path, *, directory: Path|None=None, baseline: Path|None=None) ->
     issues=[]
     moves=[]
     renames={}
+    preserved_backup_paths=[]
     entries=before["entries"]
     occupied=defaultdict(set)
     for path in entries:
@@ -359,6 +360,12 @@ def plan(vault: Path, *, directory: Path|None=None, baseline: Path|None=None) ->
         p=PurePosixPath(rel)
         name=audit.clean_filename(p.name)
         if name==p.name:
+            continue
+        # Historical backup paths are evidence, not live note paths. Keep
+        # every original path and byte in the audit; do not make a backup
+        # filename a blocker for cleanup of the active corpus.
+        if p.parts[:2]==(".ingest","backups"):
+            preserved_backup_paths.append("reference/"+rel)
             continue
         # Legacy note names are the editable corpus. Raw sources, captures,
         # symbolic links and directory trees are immutable migration evidence;
@@ -434,6 +441,7 @@ def plan(vault: Path, *, directory: Path|None=None, baseline: Path|None=None) ->
     content={"format":audit.CLEANUP_FORMAT,"vault":str(vault),"directory":str(folder),
              "before_digest":before["digest"],"renames":moves,"edits":edits,
              "rename_backups":backups,"registry_updates":db_counts,
+             "preserved_backup_paths":preserved_backup_paths,
              "issues":issues,"can_apply":not issues}
     result={**content,"digest":audit._digest(content)}
     if result["can_apply"]:
