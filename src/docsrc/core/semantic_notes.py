@@ -122,13 +122,14 @@ def _cleanup(library: Library, intent, plan: dict) -> None:
     # The registry already points to the new exact bytes. Never remove a
     # changed displaced file or a newly edited immutable snapshot.
     _verify(library, plan["new"])
-    for entry in ({"path": plan["displaced"], "sha256": plan["old"]["sha256"],
-                   "size": plan["old"]["size"]},):
-        path = library._path(entry["path"])
-        if os.path.lexists(path):
-            _verify(library, entry)
-            path.unlink()
-            fsync_dir(path.parent)
+    if plan["mode"] == "publish":
+        _verify(library, {**plan["accepted"], "path": plan["hidden"]})
+    entry = {**plan["old"], "path": plan["displaced"]}
+    path = library._path(entry["path"])
+    if os.path.lexists(path):
+        _verify(library, entry)
+        path.unlink()
+        fsync_dir(path.parent)
     if plan["mode"] == "restore":
         entry = {**plan["accepted"], "path": plan["hidden"]}
         path = library._path(entry["path"])

@@ -52,6 +52,13 @@ class SemanticTest(unittest.TestCase):
         self.assertTrue(enriched.endswith(b'---\r\nBody\r\n'))
         self.assertTrue(render_enrichment(b'Body\n', self.result, self.taxonomy).endswith(b'---\nBody\n'))
 
+    def test_bom_prefixed_legacy_frontmatter(self):
+        raw = b'\xef\xbb\xbf---\ntags: ["manual"]\n---\nBody\n'
+        enriched = render_enrichment(raw, self.result, self.taxonomy)
+        self.assertTrue(enriched.startswith(b'\xef\xbb\xbf---\ntags: ["manual", '))
+        self.assertTrue(enriched.endswith(b'---\nBody\n'))
+        self.assertEqual(enriched.count(b'\xef\xbb\xbf'), 1)
+
     def test_unsupported_tags_fail_closed(self):
         for raw in (b'---\ntags: *alias\n---\nBody', b'---\ntags: ["x"]\ntags: ["y"]\n---\nBody',
                     b'---\ntags:\n', b'---\n"tags": ["x"]\n---\nBody'):

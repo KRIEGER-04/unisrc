@@ -154,9 +154,20 @@ def _owned_files(db: sqlite3.Connection, collection: str) -> tuple[list[dict], l
             raise IntegrityError("conflicting transfer artifact ownership")
         entries[key] = entry
 
-    for table in ("artifacts", "observation_artifacts", "semantic_note_projections"):
+    for table in ("artifacts", "observation_artifacts"):
         for row in _rows(db, table, collection):
             add("library", row["path"], row["sha256"], row["size"])
+    for row in _rows(db, "semantic_note_projections", collection):
+        visible = PurePosixPath(row["path"])
+        accepted = db.execute("""SELECT a.path FROM sources s JOIN artifacts a ON a.version_id=s.current_version_id
+            WHERE s.collection=? AND s.id=? AND s.visibility='active'
+            AND a.version_id=? AND a.role='markdown' AND a.name='document.md'""",
+            (collection,row["source_id"],row["version_id"])).fetchone()
+        if (("library",row["path"]) in entries or not visible.parts or visible.parts[0]!=collection
+                or visible.name.startswith(".") or visible.suffix.lower()!=".md" or accepted is None
+                or accepted["path"]!=visible.with_name(".version-"+row["version_id"]+".md").as_posix()):
+            raise IntegrityError("invalid semantic projection ownership in collection")
+        add("library",row["path"],row["sha256"],row["size"])
     # Refuse a corrupt registry claiming another collection's file even if
     # the selected collection's path prefix looks correct.
     for row in db.execute("""SELECT a.path FROM artifacts a JOIN versions v ON v.id=a.version_id
