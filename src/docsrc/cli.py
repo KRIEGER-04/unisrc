@@ -20,7 +20,7 @@ from .core.collections import create_collection, list_collections, local_collect
 from .core.commands import Actor, CoreError, IntegrityError, IntakeRequest, ReviewCommand, WriterActive
 from .core.staging import Staging
 from .core.deletion import plan_delete, delete, withdraw, withdrawn
-from .core.installation import default_state, initialize, open_installation
+from .core.installation import default_state, initialize, open_installation, open_read_snapshot
 from .core.library import Library
 from .core.models import AcquisitionRequest, AdmissionPolicy, Artifact, SourceIdentity, fingerprint
 from .core.filesystem import read_regular
@@ -582,6 +582,53 @@ def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> 
     return 0
 
 
+def metadata_read_command(args: argparse.Namespace) -> bool:
+    """Explicit allowlist: no acquisition, recovery, export or artifact reads."""
+    return (
+        args.command=="collections" and args.collection_action=="list"
+        or args.command=="status"
+        or args.command=="operations" and not args.recover
+        or args.command=="auth" and args.auth_action=="list"
+        or args.command=="config" and args.config_action=="show"
+        or args.command=="consumers" and args.consumer_action=="list"
+        or args.command=="connectors" and args.connector_action in {"list","catalogue","export"}
+        or args.command=="review" and args.review_action=="capacity"
+        or args.command=="library" and (args.action in {"list","withdrawn","authors","tags","versions"}
+            or args.action=="tag-vocabulary" and not (args.add or args.remove))
+    )
+
+
+def execute_metadata_read(library: Library, args: argparse.Namespace) -> int:
+    """Pure metadata path, also used while another process owns the writer."""
+    if not metadata_read_command(args) or args.destination is not None:
+        raise CoreError("command is not a local registry metadata read")
+    if args.command in {"collections","status","operations","auth","config","consumers","connectors"}:
+        # These branches of execute already terminate before library.recover().
+        return execute(library,args)
+    from .core.installation import require_migration_ready
+    require_migration_ready(library.installation)
+    args.collection=select_collection(local_installation_actor(library.db).collections,args.collection,
+                                      library=library.installation.library,cwd=Path.cwd())
+    actor=local_collection_actor(library.db,args.collection)
+    if args.command=="review":
+        emit(Staging(library).capacity(actor,args.collection))
+    elif args.action=="list":
+        emit(library.list(actor,args.collection))
+    elif args.action=="withdrawn":
+        emit(withdrawn(library,actor,args.collection))
+    elif args.action=="authors":
+        emit(Catalog(library).authors(actor,args.collection))
+    elif args.action=="tags":
+        emit(Catalog(library).tags(actor,args.collection))
+    elif args.action=="versions":
+        emit(library.versions(actor,args.source_id,args.collection))
+    elif args.action=="tag-vocabulary":
+        emit({"tags":Catalog(library).vocabulary(actor,args.collection)})
+    else:
+        raise CoreError("unsupported metadata read")
+    return 0
+
+
 def execute(library: Library, args: argparse.Namespace) -> int:
     installation, db = library.installation,library.db
     if args.command not in {"migrate-legacy", "status", "doctor"}:
@@ -964,6 +1011,9 @@ def main(argv: list[str] | None = None) -> int:
             emit({"installation_id": installation.id, "state": str(installation.state),
                   "library": str(installation.library)})
             return 0
+        if metadata_read_command(args):
+            with open_read_snapshot(args.installation) as (installation,db):
+                return execute_metadata_read(Library(installation,db),args)
         try:
             with open_installation(args.installation) as (installation, db):
                 with model_download_consent(lambda: _approve_model_download(getattr(args, "download_model", False))):
@@ -971,7 +1021,9 @@ def main(argv: list[str] | None = None) -> int:
         except WriterActive:
             if args.command in {"transfer","migrate-legacy","backup","cleanup-legacy"}:
                 raise CoreError("stop this installation's service before offline transfer, legacy migration, cleanup or checkpoint")
-            from .server.local import route_cli
+            from .server.local import DESCRIPTOR, route_cli
+            if not os.path.lexists(args.installation.expanduser()/DESCRIPTOR):
+                raise CoreError("another local command owns the writer; retry after it finishes (metadata reads remain available)")
             if listed_urls is not None:
                 return route_cli(args.installation, argv, listed_urls=listed_urls)
             return route_cli(args.installation,argv)
