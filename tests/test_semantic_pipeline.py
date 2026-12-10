@@ -139,6 +139,96 @@ class SemanticPipelineTest(unittest.TestCase):
             retry=self.prepare(lib,budget=4000)
             self.assertEqual([d["version_id"] for d in retry["payload"]["documents"]],[replacement.version_id])
 
+    def test_long_source_sections_resume_and_publish_union_only_after_final(self):
+        from docsrc.core.semantic_sections import progress
+        body = ("# Funding\n\n" + "Dollar funding constraints. "*180 +
+                "\n\n# Trade\n\n" + "Trade supply chains. "*200 +
+                "\n\n# Industry\n\n" + "Industrial capacity. "*180)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            receipt=self.save(lib,"long",body)
+            raw=(self.vault/receipt.markdown_path).read_bytes()
+            first=self.prepare(lib,budget=4000)
+            self.assertEqual(first["section"]["mode"],"section")
+            self.assertEqual(first["section"]["start"],0)
+            self.assertLess(first["section"]["end"],len(body))
+            completed=self.finish(lib,first,result(first,additions=[topic("monetary","Monetary"),
+                topic("monetary/liquidity","Liquidity")]))
+            self.assertEqual(completed["indexed"],0)
+            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["partial_sources"],1)
+            self.assertEqual(pipeline.publish_pending(lib,LOCAL_OWNER,"reference")["published"],0)
+            self.assertEqual((self.vault/receipt.markdown_path).read_bytes(),raw)
+        # A restart resumes the next exact range, not the completed first call.
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            reg=SemanticRegistry(db)
+            next_part=self.prepare(lib,budget=4000)
+            self.assertEqual(next_part["section"]["start"],first["section"]["end"])
+            # A failed attempt has not advanced the durable coverage.
+            reg.fail(LOCAL_OWNER,"reference",next_part["batch"]["id"],"provider_error")
+            retry=self.prepare(lib,budget=4000)
+            self.assertEqual(retry["section"],next_part["section"])
+            self.finish(lib,retry,result(retry,path="trade",additions=[topic("trade","Trade")]))
+            parts=[first["payload"]["documents"][0]["text"],retry["payload"]["documents"][0]["text"]]
+            for _ in range(30):
+                prepared=self.prepare(lib,budget=4000)
+                self.assertIsNotNone(prepared["batch"])
+                if prepared["section"]["mode"]=="final":
+                    break
+                parts.append(prepared["payload"]["documents"][0]["text"])
+                self.assertEqual(self.finish(lib,prepared,result(prepared,path="trade"))["indexed"],0)
+            else:
+                self.fail("section indexing did not terminate")
+            self.assertEqual("".join(parts),body)
+            self.assertEqual(len(prepared["payload"]["documents"][0]["section_summaries"]),len(parts))
+            # The model cannot discard section topics or invent new ones in final synthesis.
+            bad=self.finish(lib,prepared,result(prepared,path="trade"))
+            self.assertEqual(bad["state"],"failed")
+            self.assertIsNone(reg.classification(LOCAL_OWNER,"reference",receipt.source_id))
+            final=self.prepare(lib,budget=4000)
+            done=self.finish(lib,final,{"new_topics":[],"documents":[
+                {"version_id":receipt.version_id,"topics":[],"summary":"Funding, trade and industry."}]})
+            self.assertEqual(done["indexed"],1)
+            _,taxonomy=reg.taxonomy(LOCAL_OWNER,"reference")
+            self.assertEqual(set(reg.classification(LOCAL_OWNER,"reference",receipt.source_id).topic_ids),
+                {taxonomy.by_path["monetary/liquidity"].id,taxonomy.by_path["trade"].id})
+            self.assertEqual(reg.status(LOCAL_OWNER,"reference")["partial_sources"],0)
+            self.assertEqual(pipeline.publish_pending(lib,LOCAL_OWNER,"reference")["published"],1)
+            self.assertIn(b"topic/monetary/liquidity",(self.vault/receipt.markdown_path).read_bytes())
+            self.assertIn(b"topic/trade",(self.vault/receipt.markdown_path).read_bytes())
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),raw)
+            self.assertIsNone(self.prepare(lib,budget=4000)["batch"])
+            self.assertEqual(len(progress(db,"reference",receipt.source_id,receipt.version_id)),len(parts))
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_partial_section_memberships_merge_and_source_revision_clears_ranges(self):
+        from docsrc.core.semantic import Taxonomy
+        from docsrc.core.semantic_sections import progress, memberships
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            receipt=self.save(lib,"long","Dollar funding. "*2500)
+            p=self.prepare(lib,budget=4000)
+            self.assertEqual(p["section"]["mode"],"section")
+            self.finish(lib,p,result(p,additions=[topic("monetary","Monetary"),topic("monetary/liquidity","Liquidity")]))
+            reg=SemanticRegistry(db)
+            revision,taxonomy=reg.taxonomy(LOCAL_OWNER,"reference")
+            child=taxonomy.by_path["monetary/liquidity"]
+            root=taxonomy.by_path["monetary"]
+            with self.assertRaises(Conflict):
+                reg.replace_taxonomy(LOCAL_OWNER,"reference",revision,Taxonomy((root,)))
+            reg.replace_taxonomy(LOCAL_OWNER,"reference",revision,Taxonomy((root,)),merges={child.id:root.id})
+            self.assertEqual(memberships(db,"reference",receipt.source_id,receipt.version_id),(root.id,))
+            next_part=self.prepare(lib,budget=4000)
+            replacement=self.save(lib,"long","Revised source.",request="revised")
+            self.assertEqual(progress(db,"reference",receipt.source_id,receipt.version_id),[])
+            self.assertEqual(memberships(db,"reference",receipt.source_id,receipt.version_id),())
+            with self.assertRaises(Conflict):
+                self.finish(lib,next_part,result(next_part,path="monetary"))
+            prepared=self.prepare(lib,budget=4000)
+            self.assertIsNone(prepared["section"])
+            self.assertEqual(prepared["payload"]["documents"][0]["version_id"],replacement.version_id)
+
     def test_cli_inference_does_not_hold_writer_and_publishes(self):
         with open_installation(self.state) as (i,db):
             first=self.save(Library(i,db),"first","Funding.")
