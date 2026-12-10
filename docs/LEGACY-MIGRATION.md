@@ -21,7 +21,15 @@ doc corpus-audit compare "$AUDIT/before.json" "$AUDIT/after.json" \
 
 Comparison reports exact additions, removals (including renamed paths) and modifications (including type, permission, link-target and same-size content changes). A clean comparison returns exit code 0; a discrepancy or incomplete audit returns nonzero. Pass `--allow-additions` only when you intentionally permit new paths: it still fails on any removed or modified baseline entry and reports all additions. Alternatively, `doc corpus-audit verify "$AUDIT/before.json"` creates an after snapshot and diff in a new private temporary directory. Omit `--output` on snapshot to create a private temporary directory automatically. The reports must live outside the vault, are never overwritten, and can be retained outside temporary storage for later verification. Temporary directories are not durable backups.
 
-The same standard-library script can be run directly from the checkout with `python3 src/docsrc/core/corpus_audit.py snapshot ...` (or `compare` / `verify`), even before updating the installed CLI.
+No checkout is required. If the installed CLI is older, use the preview build without replacing it:
+
+```sh
+uv tool run --isolated \
+  --from "git+https://github.com/sigbrk/docsrc.git@obsidian-legacy-migration" \
+  doc corpus-audit snapshot --vault "$VAULT" --output "$AUDIT/before.json"
+```
+
+Or install that branch using the [GitHub uv tool workflow](../README.md#currently-available-u1u2-foundation) and check `doc --version`. The standard-library script is also available at `src/docsrc/core/corpus_audit.py` for developers with a checkout.
 
 Every CLI `migrate-legacy --apply` automatically takes a fresh complete before/after inventory, attempts the post-check even if migration fails, and refuses to report successful migration if the original reference tree changed or the scan was incomplete. It prints the external audit directory on stderr and records paths in the successful migration result. Use `--baseline "$AUDIT/before.json"` to fence apply against your earlier manually captured state and `--audit-dir "$AUDIT/apply"` to choose a **new** external report directory rather than the automatic temporary one. Strict comparison is intentional for the current non-destructive copy importer. The requested vault-root in-place upgrade remains a separate migration change: do not interpret this audit feature as support for modifying existing canonical paths.
 
