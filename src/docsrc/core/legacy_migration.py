@@ -28,7 +28,7 @@ from docsrc.acquisition.tweet_identity import (live_status_id, normalize_twitter
     validated_screenshot_timestamp, tweet_note_match_timestamp)
 from .catalog import date_bounds
 from .collections import require_collection_writable
-from .commands import Conflict, CoreError, IntakeRequest, Actor
+from .commands import Conflict, CoreError, IntegrityError, IntakeRequest, Actor
 from .filesystem import artifact_limit, read_regular
 from .library import AdoptedPaths, legacy_owned_path, packet_fingerprint
 from .representation import LEGACY_FORMAT, LEGACY_ROLE
@@ -164,9 +164,21 @@ def snapshot(source: Path):
             db.close()
 
 
+class MissingLegacyEvidence(Conflict):
+    """An exact expected original is genuinely absent, not corrupt."""
+    def __init__(self,path: Path,digest: str):
+        self.path=str(path)
+        self.sha256=digest
+        super().__init__("missing legacy evidence: "+repr(self.path)+"; sha256="+digest+
+                         "; no exact copy in inventoried vault raw/assets/backups")
+
+
 class Inventory:
-    def __init__(self,vault: Path,rows: dict,external: dict[str,Path],reference_snapshot=None):
+    def __init__(self,vault: Path,rows: dict,external: dict[str,Path],reference_snapshot=None,
+                 *,reconcile_stale=False):
         self.vault=vault
+        self.reconcile_stale=reconcile_stale
+        self.shared_file_representations={}
         self.reference_snapshot=reference_snapshot
         self.actual_paths=defaultdict(list)
         self.evidence_by_hash=defaultdict(list)
@@ -377,8 +389,7 @@ class Inventory:
             choices=sorted(set(candidates),key=lambda x: (x.startswith("reference/.ingest/"),
                        Path(x).suffix.casefold()!=original.suffix.casefold(),x))
             if not choices:
-                raise Conflict("missing legacy evidence: "+repr(str(original))+"; sha256="+expected+
-                               "; no exact copy in inventoried vault raw/assets/backups") from exc
+                raise MissingLegacyEvidence(original,expected) from exc
             result=_safe_file(self.vault/choices[0],self.roots)
             if sha256(read_regular(result,artifact_limit()))!=expected:
                 raise Conflict("recovered evidence changed after inventory: "+str(result))
@@ -387,6 +398,29 @@ class Inventory:
                 if item not in recovered:
                     recovered.append(item)
             return result
+
+    def read_evidence(self,path):
+        # iCloud hydration can change inode timestamps during the first
+        # access to an external original. Retry bounded, stable reads, never
+        # accept a partial read or waive a later exact-hash check.
+        external=not _under(path,self.vault)
+        for attempt in range(3 if external else 1):
+            try:
+                return read_regular(_safe_file(path,self.roots),artifact_limit())
+            except IntegrityError as exc:
+                if not external or attempt==2:
+                    raise IntegrityError("cannot stably read legacy evidence "+repr(str(path))+": "+str(exc)) from exc
+
+    def missing_note(self,rel):
+        # Only a known source path absent both in the approved inventory and
+        # on disk is a stale note. Unsafe paths, symlinks and unreadable files
+        # are not deletions.
+        if not self.reconcile_stale or not legacy_owned_path("reference",rel):
+            return False
+        if rel[len("reference/"):] in self.reference_snapshot["entries"]:
+            return False
+        path=self.vault/_relative(rel)
+        return not os.path.lexists(path) and not any(p.is_symlink() for p in (path,*path.parents))
 
     def logical_raw(self,kind,name,rel,expected=None,recovered=None):
         if name=="vault":
@@ -466,14 +500,31 @@ class Inventory:
         raw_originals=set()
         file_manifest=[]
         recovered=[]
+        missing=[]
+        def record_missing(exc,role):
+            if not self.reconcile_stale or role not in {"original","legacy_capture","media"}:
+                raise exc
+            item={"recorded_path":exc.path,"sha256":exc.sha256,"role":role}
+            if item not in missing:
+                missing.append(item)
+                warnings.append("archived missing "+role+": "+exc.path)
+            # Preserve the old ledger's deduplication identity, but never
+            # manufacture a byte artifact or claim the original was verified.
+            if role=="original":
+                raw_originals.add(exc.sha256)
+
         def add(path,role,expected=None):
-            path=self.evidence_file(path,expected,recovered)
+            try:
+                path=self.evidence_file(path,expected,recovered)
+            except MissingLegacyEvidence as exc:
+                record_missing(exc,role)
+                return None
             if path in by_path:
                 digest=by_path[path]
                 if expected and digest!=expected:
                     raise Conflict("legacy file hash differs from registry: "+str(path))
                 return digest
-            raw=read_regular(path,artifact_limit())
+            raw=self.read_evidence(path)
             digest=sha256(raw)
             if expected and (not DIGEST.fullmatch(expected) or digest!=expected):
                 raise Conflict("legacy file hash differs from registry: "+str(path))
@@ -499,20 +550,31 @@ class Inventory:
                 try:add(self.note_file(path),"legacy_alias")
                 except (OSError,ValueError,CoreError) as exc:warnings.append("alias note unavailable: "+path)
         for row in group.get("ingest_files",[]):
-            path=self.raw_path(row["kind"],row,recovered)
+            try:
+                path=self.raw_path(row["kind"],row,recovered)
+            except MissingLegacyEvidence as exc:
+                record_missing(exc,"original")
+                path=None
             if path is not None:
                 add(path,"original",row["sha256"])
-                if row["kind"] in {"tweet_screenshot","clipping_image"}:
-                    cache=self.vault/"reference"/".ingest"/"cache"/("tweets" if row["kind"]=="tweet_screenshot" else "clippings")/(row["sha256"]+".json")
-                    if cache.exists():add(cache,"legacy_extraction")
+            # Preserve cached extraction even if the original screenshot
+            # was deleted. Cached content is not a replacement original.
+            if row["kind"] in {"tweet_screenshot","clipping_image"}:
+                cache=self.vault/"reference"/".ingest"/"cache"/("tweets" if row["kind"]=="tweet_screenshot" else "clippings")/(row["sha256"]+".json")
+                if cache.exists():add(cache,"legacy_extraction")
         for row in group.get("raw_source_index",[]):
             try:
                 path=self.logical_raw(row["category"],row["root_name"],row["relpath"],row["sha256"],recovered)
                 add(path,"original",row["sha256"])
-            except (OSError,CoreError,ValueError):
+            except MissingLegacyEvidence as exc:
+                if self.reconcile_stale:
+                    record_missing(exc,"original")
+                else:
+                    warnings.append("secondary raw index path unavailable: "+row["root_name"]+":"+row["relpath"])
+            except (OSError,CoreError,ValueError) as exc:
                 # A secondary inventory path is not necessarily the retained
                 # original (it may have been moved). Report rather than guess.
-                warnings.append("secondary raw index path unavailable: "+row["root_name"]+":"+row["relpath"])
+                warnings.append("secondary raw index path unavailable: "+row["root_name"]+":"+row["relpath"]+": "+str(exc))
         for table in ("tweet_sources","tweet_source_links","tweet_evidence"):
             for row in group.get(table,[]):
                 if not row.get("source_path"):
@@ -533,9 +595,14 @@ class Inventory:
                 raise Conflict("invalid or mismatched legacy live capture reference")
             captures["reference/tweets/raw/"+name]=match[2]
         for relcap,digest in sorted(captures.items()):
-            path=self.evidence_file(self.vault/_relative(relcap),digest,recovered)
-            add(path,"legacy_capture",digest)
-            payload=json.loads(read_regular(path,artifact_limit()))
+            try:
+                path=self.evidence_file(self.vault/_relative(relcap),digest,recovered)
+            except MissingLegacyEvidence as exc:
+                record_missing(exc,"legacy_capture")
+                continue
+            if add(path,"legacy_capture",digest) is None:
+                continue
+            payload=json.loads(self.read_evidence(path))
             if not isinstance(payload,dict) or payload.get("schema_version")!=1 or not isinstance(payload.get("normalized"),dict):
                 raise ValueError("invalid legacy live capture object")
             capid=str(payload.get("status_id"))
@@ -693,6 +760,12 @@ class Inventory:
                 url="https://www.youtube.com/watch?v="+vid
         if identity is None:
             identity=SourceIdentity("file",next(iter(raw_originals))) if len(raw_originals)==1 else SourceIdentity("legacy_ingest",fingerprint({"note":rel}))
+        shared_identity=self.shared_file_representations.get(rel)
+        if shared_identity is not None:
+            if asdict(identity)!=shared_identity:
+                raise Conflict("shared file identity changed during reconciliation")
+            identity=SourceIdentity("legacy_ingest",fingerprint({"note":rel}))
+            warnings.append("retained additional legacy representation of file "+shared_identity["external_id"])
         title=supplied.title
         if not meta.get("title"):
             heading=re.search(r"(?m)^# ([^\n]+)$",body)
@@ -701,7 +774,9 @@ class Inventory:
                                   published_at=date if date_bounds(date)[0] else None,tags=tuple(dict.fromkeys(tags)))
         evidence={"format":FORMAT,"legacy_note":rel,"legacy_kind":kind,"rows":group,
                   "files":sorted(file_manifest,key=lambda r:r["path"]),"warnings":sorted(set(warnings)),
-                  **({"recovered_evidence":sorted(recovered,key=_json)} if recovered else {})}
+                  **({"recovered_evidence":sorted(recovered,key=_json)} if recovered else {}),
+                  **({"missing_evidence":sorted(missing,key=_json)} if missing else {}),
+                  **({"shared_file_identity":shared_identity} if shared_identity else {})}
         assets.append(Artifact("legacy_registry","legacy-evidence.json","application/json",_json(evidence)))
         packet=DocumentPacket(identity,metadata,body.encode("utf-8"),tuple(assets),
                               "transcript" if kind=="transcript" else "image" if kind=="image" else "excerpt" if kind=="clipping" else "partial",
@@ -843,7 +918,7 @@ def _archive_registry(library,source: Path,dbhash: str):
 def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|None=None,
             roots: list[str]|None=None,apply: bool=False,confirm: str|None=None,
             allow_partial: bool=False, stage_failed: bool=False,
-            vision_model: str|None=None,in_place: bool=False) -> dict:
+            vision_model: str|None=None,in_place: bool=False,reconcile_stale: bool=False) -> dict:
     actor.require(collection,save=apply)
     if not actor.can_manage_identity:
         raise CoreError("migration requires local owner permission")
@@ -864,6 +939,8 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
         raise CoreError("external raw roots must not overlap Docsrc infrastructure")
     if in_place and allow_partial:
         raise CoreError("in-place adoption requires a complete plan; partial copy imports are separate")
+    if reconcile_stale and not in_place:
+        raise CoreError("--reconcile-stale requires --in-place")
     if apply and not confirm:
         raise ValueError("--apply requires the exact dry-run digest")
     if not apply and confirm:
@@ -874,41 +951,84 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
         if author_inventory(library,collection) is not None:
             raise Conflict("disable generated Docsrc author views before in-place adoption")
     with snapshot(source) as (dbhash,rows):
-        inventory=Inventory(vault,rows,ext,reference_before)
+        inventory=Inventory(vault,rows,ext,reference_before,reconcile_stale=reconcile_stale)
         entries=[]
         issues=list(inventory.issues)
         seen=defaultdict(list)
         covered_by_note={}
         covered=defaultdict(set)
+        reconciliation={"missing_notes":[],"shared_file_identities":[],"missing_evidence":[],
+                        "archived_unmapped_accepted":{}}
+        def prepare_entry(rel):
+            packet,evidence,adoption=inventory.prepare(rel,in_place=in_place)
+            identity=asdict(packet.identity)
+            key=("adopt-" if in_place else "legacy-")+fingerprint({"vault":str(vault),"note":rel})
+            entry={"note":rel,"identity":identity,"request_id":key,"fingerprint":packet_fingerprint(packet),
+                   "files":evidence["files"],"warnings":evidence["warnings"],"kind":inventory.kinds[rel],
+                   "assets":len(packet.assets),
+                   **({"adoption":_adoption_manifest(adoption)} if in_place else {})}
+            for field in ("recovered_evidence","missing_evidence","shared_file_identity"):
+                if field in evidence:
+                    entry[field]=evidence[field]
+            if in_place:
+                if reference_before["entries"].get(rel[len("reference/"):],{}).get("sha256")!=sha256(adoption.markdown):
+                    raise Conflict("canonical note differs from full corpus snapshot")
+                for file in evidence["files"]:
+                    fp=Path(file["path"])
+                    if _under(fp,vault/"reference"):
+                        original=reference_before["entries"].get(fp.relative_to(vault/"reference").as_posix())
+                        if not original or (original.get("sha256"),original.get("bytes"))!=(file["sha256"],file["bytes"]):
+                            raise Conflict("evidence differs from full corpus snapshot: "+str(fp))
+            covered_by_note[rel]={table:{_json(r) for r in values}
+                                  for table,values in evidence["rows"].items()}
+            return entry
+
         for rel in sorted(inventory.kinds):
             try:
-                packet,evidence,adoption=inventory.prepare(rel,in_place=in_place)
-                identity=asdict(packet.identity)
-                key=("adopt-" if in_place else "legacy-")+fingerprint({"vault":str(vault),"note":rel})
-                entry={"note":rel,"identity":identity,"request_id":key,"fingerprint":packet_fingerprint(packet),
-                       "files":evidence["files"],"warnings":evidence["warnings"],"kind":inventory.kinds[rel],
-                       **({"recovered_evidence":evidence["recovered_evidence"]} if evidence.get("recovered_evidence") else {}),
-                       "assets":len(packet.assets),
-                       **({"adoption":_adoption_manifest(adoption)} if in_place else {})}
-                if in_place:
-                    if reference_before["entries"].get(rel[len("reference/"):],{}).get("sha256")!=sha256(adoption.markdown):
-                        raise Conflict("canonical note differs from full corpus snapshot")
-                    for file in evidence["files"]:
-                        fp=Path(file["path"])
-                        if _under(fp,vault/"reference"):
-                            original=reference_before["entries"].get(fp.relative_to(vault/"reference").as_posix())
-                            if not original or (original.get("sha256"),original.get("bytes"))!=(file["sha256"],file["bytes"]):
-                                raise Conflict("evidence differs from full corpus snapshot: "+str(fp))
+                if inventory.missing_note(rel):
+                    reconciliation["missing_notes"].append({"note":rel,
+                        "archived_rows":{k:len(v) for k,v in inventory.groups.get(rel,{}).items()}})
+                    continue
+                entry=prepare_entry(rel)
                 entries.append(entry)
+                identity=entry["identity"]
                 seen[(identity["namespace"],identity["external_id"])].append(rel)
-                covered_by_note[rel]={table:{_json(r) for r in values}
-                                      for table,values in evidence["rows"].items()}
             except (CoreError,ValueError,OSError,TypeError,KeyError,UnicodeError) as exc:
                 issues.append({"note":rel,"reason":str(exc)})
-        duplicates={rel for values in seen.values() if len(values)>1 for rel in values}
-        for rel in sorted(duplicates):
-            issues.append({"note":rel,"reason":"several unaliased legacy notes claim the same native identity; review before import"})
-        entries=[e for e in entries if e["note"] not in duplicates]
+        by_note={e["note"]:e for e in entries}
+        duplicates=set()
+        for (namespace,external_id),values in sorted(seen.items()):
+            if len(values)<2:
+                continue
+            if reconcile_stale and namespace=="file" and DIGEST.fullmatch(external_id):
+                # Keep one native digest owner, preferring the document
+                # representation over a book reclassification. Every other
+                # note keeps its exact path and becomes a distinct legacy
+                # representation of the same recorded file.
+                ordered=sorted(values,key=lambda rel:(inventory.kinds[rel]!="document",rel))
+                identity={"namespace":namespace,"external_id":external_id}
+                reconciliation["shared_file_identities"].append({"identity":identity,
+                    "primary":ordered[0],"additional":ordered[1:]})
+                for rel in ordered[1:]:
+                    inventory.shared_file_representations[rel]=identity
+                    try:
+                        by_note[rel]=prepare_entry(rel)
+                    except (CoreError,ValueError,OSError,TypeError,KeyError,UnicodeError) as exc:
+                        issues.append({"note":rel,"reason":str(exc)})
+                        duplicates.add(rel)
+            else:
+                duplicates.update(values)
+                for rel in sorted(values):
+                    issues.append({"note":rel,"reason":"several unaliased legacy notes claim the same native identity; review before import"})
+        entries=[by_note[rel] for rel in sorted(by_note) if rel not in duplicates]
+        final_seen=set()
+        for e in entries:
+            key=(e["identity"]["namespace"],e["identity"]["external_id"])
+            if key in final_seen:
+                issues.append({"note":e["note"],"reason":"reconciled identity collision"})
+            final_seen.add(key)
+            reconciliation["missing_evidence"].extend({"note":e["note"],**item}
+                                                       for item in e.get("missing_evidence",[]))
         for entry in entries:
             for table,values in covered_by_note[entry["note"]].items():
                 covered[table].update(values)
@@ -920,8 +1040,15 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
         orphan_captures=unmapped["tweet_live_captures"]
         orphan_success=[r for r in unmapped["ingest_files"] if r.get("processed_at") and not r.get("error")]
         if orphan_tweets or orphan_captures or orphan_success:
-            issues.append({"reason":"unmapped accepted legacy records require review",
-                           "tweets":len(orphan_tweets),"live_captures":len(orphan_captures),"processed_inputs":len(orphan_success)})
+            counts={"tweets":len(orphan_tweets),"live_captures":len(orphan_captures),
+                    "processed_inputs":len(orphan_success)}
+            if reconcile_stale:
+                # Exact rows remain in the report and the independently
+                # verified private archive of the old database. Do not
+                # create new notes for already-deleted sources.
+                reconciliation["archived_unmapped_accepted"]=counts
+            else:
+                issues.append({"reason":"unmapped accepted legacy records require review",**counts})
         failed_entries=[]
         if stage_failed:
             for row in unmapped["ingest_files"]:
@@ -947,6 +1074,7 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
         content={"format":FORMAT,"legacy_db_sha256":dbhash,"vault":str(vault),"db":str(source),
                  "mode":"in_place" if in_place else "copy",
                  **({"reference_inventory":ref_inventory} if in_place else {}),
+                 **({"reconcile_stale":True,"reconciliation":reconciliation} if reconcile_stale else {}),
                  "raw_roots":{k:str(v) for k,v in sorted(ext.items())},
                  "target_installation":library.installation.id,"collection":collection,"allow_partial":allow_partial,
                  "entries":entries,"issues":issues,"legacy_counts":{k:len(v) for k,v in rows.items()},
@@ -1056,7 +1184,8 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
             target=library.installation.state/"legacy-adoption-reference.json"
             payload=_json({"format":FORMAT,"migration_digest":digest,"collection":collection,
                            "reference_inventory":ref_inventory,"verification":report["verification"],
-                           "legacy_database_archive":report["legacy_database_archive"]})
+                           "legacy_database_archive":report["legacy_database_archive"],
+                           **({"reconciliation":reconciliation} if reconcile_stale else {})})
             if os.path.lexists(target):
                 if read_regular(target,None)!=payload:
                     raise Conflict("existing adoption inventory differs from confirmed migration")
