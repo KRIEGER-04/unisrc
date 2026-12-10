@@ -17,14 +17,29 @@ Implementation is in development.
 
 ### Currently available (U1/U2 foundation)
 
-Install once as a user-wide CLI with an existing Python 3.12+ and uv. On macOS, `brew install uv` provides the installer if needed. From the checkout, run:
+Install Docsrc directly from GitHub with uv; no local checkout or manually managed virtual environment is needed. On macOS, install uv with `brew install uv` if necessary. uv selects or provisions a compatible Python (3.12+).
 
 ```sh
-uv tool install --no-managed-python .
+uv tool install "git+https://github.com/sigbrk/docsrc.git@main"
 uv tool update-shell
+doc --version
 ```
 
-Open a new shell if PATH was updated; `doc --help` should work from any directory. No manual venv creation or activation, and no changes to system Python packages. The installer maintains the tool's private dependencies behind the scenes. To update after pulling a new revision, run `uv tool install --reinstall --no-managed-python .` from the checkout. For a specific installed interpreter, add `--python /absolute/path/to/python3.12`. Developers may still use `pip install -e .` inside their test environment. The unified CLI now supports a private installation, saving UTF-8 Markdown/text, PDF text layers, WebVTT, supplied HTML, public websites and explicit bookmarks, deterministic local batches, verified Markdown reads, and registry status:
+To select a different development branch, tag or exact commit, replace `main` explicitly. During this stacked migration PR, the preview branch is `obsidian-legacy-migration`:
+
+```sh
+uv tool install --upgrade --reinstall \
+  "git+https://github.com/sigbrk/docsrc.git@obsidian-legacy-migration"
+doc --version
+```
+
+`doc --version` (or `doc -V`) reports the installed package version, requested Git ref when recorded, and exact installed commit from PEP 610 metadata. It works before initialization and without network or database access. A local checkout/wheel without Git provenance cannot report a trustworthy commit. Older builds without the flag should be explicitly reinstalled from the desired ref. If your shell still finds another executable, inspect `command -v doc`, `uv tool list`, and `uv tool dir --bin`; reopen the shell after PATH changes.
+
+Routine updates to the **same** selected source use `uv tool upgrade docsrc`; a branch switch or pinned-commit change requires the explicit install command above with the desired ref. For deterministic installation, use a full Git commit SHA instead of a moving branch. Upgrading uv itself is not upgrading Docsrc. Stop any running Docsrc service before upgrading the tool, and restart it afterwards. The install/upgrade does not initialize or migrate a vault. 
+
+Use `uv tool run --isolated --from "git+https://github.com/sigbrk/docsrc.git@obsidian-legacy-migration" doc --version` to inspect a preview build without replacing your installed tool. To choose an existing interpreter, use `--python /absolute/path/to/python3.12 --no-managed-python`. Developers can install from a checkout with `uv tool install .` or use an editable installation in a separate test environment. The checkout-free GitHub installation, explicit ref switching, and tool upgrade path are exercised by CI on macOS and Linux.
+
+The unified CLI now supports a private installation, saving UTF-8 Markdown/text, PDF text layers, WebVTT, supplied HTML, public websites and explicit bookmarks, deterministic local batches, verified Markdown reads, and registry status:
 
 ```sh
 doc --installation /path/to/private-state init --library /path/to/library
