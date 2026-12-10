@@ -50,6 +50,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--destination", help="named remote capture destination; never falls back to the local registry").completer = completion.destinations
     p.add_argument("--collection", help="domain collection; otherwise infer from the library working directory or sole collection").completer = completion.collections
     commands = p.add_subparsers(dest="command", required=True)
+    model = commands.add_parser("model", help="prepare the default local Whisper model")
+    model_actions = model.add_subparsers(dest="model_action", required=True)
+    prepare_model = model_actions.add_parser("prepare", help="download pinned Whisper weights to the private user cache")
+    prepare_model.add_argument("--yes", action="store_true", help="authorize the approximately 1.61 GB model download without prompting")
     shell = commands.add_parser("completion", help="print shell registration for tab completion")
     shell.add_argument("shell", choices=("zsh", "bash"))
     destinations = commands.add_parser("destinations",help="manage named remote capture destinations")
@@ -150,6 +154,7 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--vision-model", help="authorize one hosted call per listed OpenRouter model (provider/model or up to three comma-separated models)")
     save.add_argument("--language", help="YouTube caption language or local Whisper language (auto by default)")
     save.add_argument("--transcription-model", help="name of the locally configured Whisper model")
+    save.add_argument("--download-model", action="store_true", help="authorize first-use default Whisper model download without prompting")
     save.add_argument("--continuous-context", action="store_true", help="condition Whisper windows on previous text")
     save.add_argument("--caption-file", type=Path, help="explicitly supplied WebVTT for one YouTube URL; no retrieval").completer = completion.files
     save.add_argument("--caption-kind", choices=("creator", "automatic"), help="provenance of a supplied WebVTT track")
@@ -194,6 +199,7 @@ def parser() -> argparse.ArgumentParser:
     inspect.add_argument("--page-markers", action="store_true")
     inspect.add_argument("--language")
     inspect.add_argument("--transcription-model")
+    inspect.add_argument("--download-model", action="store_true")
     inspect.add_argument("--continuous-context", action="store_true")
     commands.add_parser("status", help="inspect registry counts and pending recovery without executing it")
     ops=commands.add_parser("operations",help="inspect durable pending operations")
@@ -641,6 +647,16 @@ def execute(library: Library, args: argparse.Namespace) -> int:
     return 0
 
 
+def _approve_model_download(yes: bool = False) -> bool:
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        return False
+    print("Download the default local Whisper model (about 1.61 GB) from Hugging Face? [y/N] ",
+          end="", file=sys.stderr, flush=True)
+    return sys.stdin.readline().strip().lower() in {"y", "yes"}
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     command_parser = parser()
@@ -659,6 +675,18 @@ def main(argv: list[str] | None = None) -> int:
                 args.inputs.extend(listed_urls)
             if not args.inputs:
                 command_parser.error("select at least one input or a nonempty --from-file URL list")
+        from .acquisition.model_download import model_download_consent
+        if args.command == "model":
+            if args.destination is not None or args.collection is not None:
+                raise CoreError("model preparation selects no library, collection or remote destination")
+            from .acquisition.model_download import DEFAULT_MODEL, ensure_default_model
+            with model_download_consent(lambda: _approve_model_download(args.yes)):
+                path = ensure_default_model()
+            emit({"model": DEFAULT_MODEL, "path": str(path)})
+            return 0
+        if getattr(args, "download_model", False) and (args.destination is not None
+                or args.command == "stage" or args.profile not in {"audio", "video"}):
+            raise CoreError("--download-model requires explicit local audio or video acquisition")
         if args.command == "completion":
             if args.destination is not None or args.collection is not None:
                 raise CoreError("completion does not select a destination or collection")
@@ -677,10 +705,11 @@ def main(argv: list[str] | None = None) -> int:
             serve(args.installation,args.port,lan=args.lan,authentication=args.auth)
             return 0
         if args.command == "inspect":
-            packet = produce(file_request(args.input.expanduser().absolute(), args.profile, (), False,
-                                          preserve_layout=args.preserve_layout, page_markers=args.page_markers,
-                                          language=args.language, transcription_model=args.transcription_model,
-                                          continuous_context=args.continuous_context))
+            with model_download_consent(lambda: _approve_model_download(args.download_model)):
+                packet = produce(file_request(args.input.expanduser().absolute(), args.profile, (), False,
+                                              preserve_layout=args.preserve_layout, page_markers=args.page_markers,
+                                              language=args.language, transcription_model=args.transcription_model,
+                                              continuous_context=args.continuous_context))
             if isinstance(packet, tuple):
                 raise CoreError("inspect is for single local document or image representations")
             structure = next((json.loads(a.data) for a in packet.assets if a.role == "structure"), None)
@@ -701,8 +730,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         try:
             with open_installation(args.installation) as (installation, db):
-                return execute(Library(installation,db),args)
+                with model_download_consent(lambda: _approve_model_download(getattr(args, "download_model", False))):
+                    return execute(Library(installation,db),args)
         except WriterActive:
+            if getattr(args, "download_model", False):
+                raise CoreError("service active; run doc model prepare --yes on this host, then retry without --download-model")
             if args.command=="transfer":
                 raise CoreError("stop this installation's service before collection transfer")
             from .server.local import route_cli
