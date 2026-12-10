@@ -212,6 +212,10 @@ class MigrationTest(unittest.TestCase):
         baseline=write_json(self.root/"baseline.json",before,self.vault)
         cmd=[sys.executable,"-m","docsrc","--installation",str(self.state),"migrate-legacy",
              "--vault",str(self.vault),"--in-place"]
+        from docsrc.core.installation import require_migration_ready
+        with open_installation(self.state) as (i,db):
+            with self.assertRaises(Conflict):
+                require_migration_ready(i)
         run=subprocess.run(cmd+["--plan"],capture_output=True,text=True)
         self.assertEqual(run.returncode,0,run.stderr)
         plan=json.loads(run.stdout)
