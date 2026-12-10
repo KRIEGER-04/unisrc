@@ -553,8 +553,8 @@ class Library:
 
     def _finish(self, op: str, plan: dict[str, Any]) -> None:
         from .author_views import invalidate, refresh_enabled
-        if not plan["duplicate"]:
-            invalidate(self,plan["collection"])
+        if not plan["duplicate"] and plan["previous"] is not None:
+            invalidate(self,plan["collection"],source_id=plan["source_id"])
         work = self.installation.work / op
         checked_dir(work)
         previous = plan["previous"]
