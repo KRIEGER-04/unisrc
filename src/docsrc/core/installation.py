@@ -124,6 +124,15 @@ class Installation:
             raise Conflict("library belongs to another installation")
 
 
+def require_migration_ready(installation: Installation) -> None:
+    """Fence ordinary CLI/service activity until vault adoption is verified."""
+    pending = installation.state / "legacy-adoption-pending.json"
+    complete = installation.state / "legacy-adoption-reference.json"
+    legacy = installation.library / "reference/.ingest/index.sqlite"
+    if os.path.lexists(pending) or (os.path.lexists(legacy) and not os.path.lexists(complete)):
+        raise Conflict("legacy vault adoption is incomplete; use migrate-legacy --in-place")
+
+
 def marker_bytes(id: str) -> bytes:
     return (json.dumps({"installation_id": id}, sort_keys=True) + "\n").encode()
 
