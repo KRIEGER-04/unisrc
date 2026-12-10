@@ -54,6 +54,14 @@ def parser() -> argparse.ArgumentParser:
     model_actions = model.add_subparsers(dest="model_action", required=True)
     prepare_model = model_actions.add_parser("prepare", help="download pinned Whisper weights to the private user cache")
     prepare_model.add_argument("--yes", action="store_true", help="authorize the approximately 1.61 GB model download without prompting")
+    embed = commands.add_parser("tweet-embed", help="Obsidian tweet preview, Save or Stage through shared core")
+    embed.add_argument("url")
+    embed.add_argument("--action",choices=("preview","save","stage"),default="preview")
+    embed.add_argument("--request-id")
+    embed.add_argument("--expect-installation")
+    embed.add_argument("--media",choices=("none","images","all"),default="all")
+    embed.add_argument("--vault",type=Path)
+    embed.add_argument("--note")
     config = commands.add_parser("config", help="manage private collection-local source preferences")
     config_actions = config.add_subparsers(dest="config_action", required=True)
     config_actions.add_parser("show")
@@ -633,6 +641,12 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         return 0
     args.collection = select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
     actor = local_collection_actor(db,args.collection)
+    if args.command=="tweet-embed":
+        from .core.obsidian import local_embed
+        emit(local_embed(library,actor,args.collection,args.url,action=args.action,
+                         request_id=args.request_id,expected_installation=args.expect_installation,
+                         media=args.media,vault=args.vault,note=args.note))
+        return 0
     if args.command=="config":
         from .core import source_preferences as prefs
         if args.config_action=="show":
