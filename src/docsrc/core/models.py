@@ -26,9 +26,10 @@ def vision_models(value: str) -> tuple[str, ...]:
     """An explicit ordered chain authorizes at most one call per listed model."""
     models = tuple(value.split(","))
     if (not 1 <= len(models) <= 3 or len(set(models)) != len(models)
-            or any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.:+-]{1,120}", model)
+            or any(not (re.fullmatch(r"[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.:+-]{1,120}", model)
+                        or re.fullmatch(r"codex(?::[A-Za-z0-9_.-]{1,120})?",model))
                    for model in models)):
-        raise ValueError("vision model must be provider/model or up to three distinct comma-separated models")
+        raise ValueError("select provider/model, codex[:MODEL], or up to three distinct comma-separated choices")
     return models
 
 
