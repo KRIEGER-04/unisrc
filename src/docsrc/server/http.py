@@ -43,6 +43,11 @@ class Strict(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
 
 
+class TweetPreviewInput(Strict):
+    locator: str=Field(max_length=2048)
+    media: str=Field(default="all",pattern=r"^(none|images|all)$")
+
+
 class ReviewInput(Strict):
     request_id: str=Field(max_length=128)
     revision: int=Field(ge=1)
@@ -395,6 +400,15 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/api/v2/capabilities" and not post:
             self._json(200,{**capabilities(actor,capture_only=principal.role=="capture"),"installation_id":lib.installation.id,"principal_id":actor.id,
                             "authentication":app.authentication})
+            return
+        if path=="/api/v2/tweet-preview" and post:
+            collection=select_collection(actor.collections)
+            actor.require(collection)
+            if not (actor.can_save or actor.can_stage):
+                raise AuthorizationError("tweet preview requires capture permission")
+            model=self._model(TweetPreviewInput)
+            from docsrc.core.obsidian import public_preview
+            self._json(200,public_preview(model.locator,media=model.media))
             return
         if path in {"/api/v2/captures","/api/v2/images"} and post:
             body=self._body(MAX_IMAGE_REQUEST if path.endswith("/images") else MAX_REQUEST)
