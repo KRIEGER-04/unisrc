@@ -115,6 +115,12 @@ jobs:
             echo "tool upgrade unexpectedly switched the pinned source" >&2
             exit 1
           fi
+          # Isolated uv execution must bypass the still-installed old tool.
+          uv tool run --isolated --from "$source_url@$DOCSRC_TEST_SHA" doc --version | grep -F "$DOCSRC_TEST_SHA"
+          if doc corpus-audit --help >/dev/null 2>&1; then
+            echo "isolated execution unexpectedly replaced installed tool" >&2
+            exit 1
+          fi
           uv tool install --upgrade --reinstall --python 3.12 "$source_url@$DOCSRC_TEST_SHA"
           doc --version | grep -F "$DOCSRC_TEST_SHA"
           uv tool upgrade docsrc --reinstall
@@ -122,9 +128,9 @@ jobs:
           doc --installation "$RUNNER_TEMP/upgrade-state" get | grep -F 'Persistent install fixture'
           # The moving named ref is separate from the reproducible commit test.
           uv tool install --upgrade --reinstall --python 3.12 "$source_url@$DOCSRC_TEST_REF"
-          doc --version | grep -F "git $DOCSRC_TEST_REF @"
+          doc --version | grep -F "git $DOCSRC_TEST_REF @" | grep -E ' @ [0-9a-f]{40}\)$'
           uv tool upgrade docsrc
-          doc --version | grep -F "git $DOCSRC_TEST_REF @"
+          doc --version | grep -F "git $DOCSRC_TEST_REF @" | grep -E ' @ [0-9a-f]{40}\)$'
           doc corpus-audit --help
           doc --installation "$RUNNER_TEMP/upgrade-state" get | grep -F 'Persistent install fixture'
   firefox:
