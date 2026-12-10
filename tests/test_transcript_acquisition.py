@@ -181,6 +181,29 @@ class TranscriptIntakeTest(unittest.TestCase):
             row = Library(i, db).list(LOCAL_OWNER)[0]
             self.assertEqual(row["external_id"], VIDEO)
 
+    def test_default_model_download_is_consent_gated_and_reusable(self):
+        from docsrc.acquisition import model_download
+        cache = self.root / "private-models" / "default"
+        def fake_download(folder):
+            (folder / "config.json").write_text('{"model_type":"whisper"}')
+            (folder / "weights.safetensors").write_bytes(b"fixture")
+        with patch.dict(os.environ, {"DOCSRC_WHISPER_MODEL": "", "DOCSRC_WHISPER_MODEL_ID": ""}), \
+             patch.object(model_download, "default_model_path", return_value=cache), \
+             patch.object(model_download, "WEIGHT_BYTES", 1), \
+             patch.object(model_download, "_download_model", side_effect=fake_download) as download:
+            with self.assertRaisesRegex(CoreError, "model not installed"):
+                transcripts.local_model()
+            download.assert_not_called()
+            with model_download.model_download_consent(lambda: False):
+                with self.assertRaises(CoreError):
+                    transcripts.local_model()
+            download.assert_not_called()
+            with model_download.model_download_consent(lambda: True):
+                first = transcripts.local_model()
+            self.assertEqual(first.name, model_download.DEFAULT_MODEL)
+            self.assertEqual(transcripts.local_model(), first)
+            download.assert_called_once()
+
     def test_local_transcription_requires_explicit_profile_and_configured_model(self):
         asset = Artifact("original", "recording.wav", "audio/wav", wav_bytes())
         with open_installation(self.state) as (i, db):
