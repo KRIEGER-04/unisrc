@@ -120,6 +120,23 @@ class PathCleanupTest(unittest.TestCase):
         self.assertFalse(incomplete["ok"])
         self.assertEqual(len(incomplete["incomplete_renames"]),1)
 
+    def test_historical_backup_names_are_preserved_not_blockers(self):
+        backup="reference/.ingest/backups/tweets/migration-example/notes/"+OLD
+        self.write(backup,b"historical backup bytes")
+        baseline=audit.snapshot(self.vault)
+        folder=self.root/"backup-plan"
+        plan=cleanup.plan(self.vault,directory=folder)
+        self.assertTrue(plan["can_apply"],plan["issues"])
+        self.assertEqual(plan["preserved_backup_paths"],[backup])
+        self.assertEqual(plan["renames"],[{"from":OLD[10:],"to":NEW[10:]}])
+        self.assertTrue(cleanup.apply(self.vault,directory=folder,confirm=plan["digest"])["ok"])
+        self.assertEqual((self.vault/backup).read_bytes(),b"historical backup bytes")
+        self.assertTrue(audit.compare(baseline,audit.snapshot(self.vault),cleanup_plan=plan)["ok"])
+        self.write(backup,b"modified backup bytes")
+        diff=audit.compare(baseline,audit.snapshot(self.vault),cleanup_plan=plan,allow_additions=True)
+        self.assertFalse(diff["ok"])
+        self.assertEqual([e["path"] for e in diff["modified"]],[backup[10:]])
+
     def test_collision_and_non_note_names_are_blockers(self):
         self.write(str(Path(NEW).with_name(Path(NEW).name.upper())),b"collision")
         self.write("reference/tweets/raw/bad\nname.png",b"raw source")
