@@ -100,6 +100,20 @@ def download_caption(url: str, caption: tuple[str, str], directory: Path,
     return expected
 
 
+def download_audio(url: str, directory: Path, max_bytes: int, *, runner: Callable = run) -> Path:
+    """Explicit fallback: acquire one audio-only stream without video or transcoding."""
+    flags = [arg for arg in YTDLP if arg != "--skip-download"]
+    runner([*flags, "--format", "bestaudio[ext=m4a]/bestaudio[ext=webm]",
+            "--max-filesize", str(max_bytes), "--no-part", "--no-progress",
+            "--output", str(directory / "%(id)s.%(ext)s"), "--", canonical_video_url(url)],
+           capture=True)
+    sid = video_id(url)
+    files = [p for p in directory.iterdir() if p.name in {sid + ".m4a", sid + ".webm"}]
+    if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
+        raise CoreError("no unique bounded YouTube audio stream downloaded")
+    return files[0]
+
+
 def transcribe_file(source: Path, directory: Path, *, model: str,
                     language: str | None = None, continuous_context: bool = False,
                     output_format: str = "json", runner: Callable = run) -> Path:
