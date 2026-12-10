@@ -18,6 +18,28 @@ TOOLS = ("pdftotext", "pdfinfo", "pdfimages", "mutool", "pandoc", "ebook-convert
 MAX_FINDINGS = 10000
 
 
+def _untracked_metadata(path: PurePosixPath, info: os.stat_result) -> str | None:
+    """Classify only known regular bookkeeping files, never managed artifacts.
+
+    Do not blanket-ignore hidden files, raw folders, Git-ignored files or
+    legacy directories: these can contain real, unregistered source data.
+    """
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    if path.name in {".DS_Store", "._.DS_Store", "Thumbs.db", "desktop.ini"}:
+        return "filesystem_metadata"
+    if path.name in {".gitkeep", ".keep"} and info.st_size == 0:
+        return "empty_directory_marker"
+    if path.name == ".ingest-generated" and path.parts[0] == "reference":
+        # Legacy book sidecars and document asset directories use this exact
+        # marker. Other hidden files and the contents of these folders remain
+        # subject to the ordinary audit.
+        if ((len(path.parts) >= 4 and path.parts[1] == "books")
+                or (len(path.parts) >= 5 and path.parts[1:3] == ("documents", "assets"))):
+            return "legacy_generated_marker"
+    return None
+
+
 def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = False,
            all_findings: bool = False) -> dict:
     health = status(library, actor, collection)
@@ -27,6 +49,7 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
     limit = MAX_FINDINGS if all_findings else 100
     findings: list[dict] = []
     counts: Counter = Counter()
+    ignored: Counter = Counter()
 
     def finding(code: str, path: str | None = None, target: str | None = None) -> None:
         counts[code] += 1
@@ -127,12 +150,21 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
             for name in files:
                 path = os.path.relpath(os.path.join(parent, name), root)
                 if path not in owned:
-                    finding("untracked_file", path)
                     try:
-                        if stat.S_ISREG((root/path).lstat().st_mode):
-                            available.add(path)
+                        info = (root/path).lstat()
                     except OSError:
-                        pass
+                        finding("untracked_file", path)
+                        continue
+                    reason = _untracked_metadata(PurePosixPath(path), info)
+                    if reason is not None:
+                        ignored[reason] += 1
+                        continue
+                    if stat.S_ISLNK(info.st_mode):
+                        finding("untracked_symlink", path)
+                    else:
+                        finding("untracked_file", path)
+                        if stat.S_ISREG(info.st_mode):
+                            available.add(path)
 
     for base in scope:
         scan(base)
@@ -155,6 +187,7 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
             "registered_files": len(owned), "hashed_files": hashed,
             "dependencies": {tool: shutil.which(tool) is not None for tool in TOOLS},
             "duplicate_original_review_groups": duplicate_groups,
+            "ignored_untracked_counts": dict(ignored),
             "finding_counts": dict(counts), "findings": findings,
             "omitted_findings": sum(counts.values())-len(findings),
             "ok": not counts}
