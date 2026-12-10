@@ -5,6 +5,9 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
 import re
+import os
+import posixpath
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from docsrc.acquisition.render import markdown_text
@@ -31,6 +34,7 @@ class ExportOptions:
     no_citations: bool = False
     new_since: str | None = None
     checkpoint: str | None = None
+    output_path: Path | None = None
 
     @property
     def author(self) -> tuple[str,...]:
@@ -107,7 +111,14 @@ def prepare_export(library: Library, actor: Actor, options: ExportOptions,
         total+=len(raw)
         if total>MAX_EXPORT_BYTES:
             raise CoreError("export selection exceeds byte budget; narrow the filters")
-        body=strip_markdown_frontmatter(raw.decode("utf-8")).strip()
+        if options.output_path is not None:
+            from docsrc.core.links import resolve_asset_links
+            from docsrc.core.representation import logical_body
+            assets=[a for a in library._artifacts(row["version_id"]) if a["role"]!="markdown"]
+            new={a["sha256"]:Path(os.path.relpath(library.installation.library/a["path"],options.output_path.parent)).as_posix() for a in assets}
+            body=resolve_asset_links(logical_body(library,row["version_id"],raw,row["markdown_path"]),new).strip()
+        else:
+            body=strip_markdown_frontmatter(raw.decode("utf-8-sig").replace("\r\n","\n")).strip()
         if row["kind"]=="tweet" and not options.raw:
             body=clean_tweet_body(body)
         meta=row["metadata"]

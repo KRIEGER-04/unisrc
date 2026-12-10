@@ -22,7 +22,7 @@ DESCRIPTOR = "service.json"
 SOCKET = "service.sock"
 MAX_COMMAND = 128*1024
 MAX_REPLY = 192*1024**2
-LOCAL_COMMANDS = {"consumers","collections","add","stage","library","review","get","search","status","withdraw","delete","auth","operations","connectors","poll"}
+LOCAL_COMMANDS = {"tweet-embed","config","consumers","collections","add","stage","library","review","get","search","status","doctor","withdraw","delete","auth","operations","connectors","poll"}
 
 
 def _read_exact(sock: socket.socket, n: int) -> bytes:
@@ -58,7 +58,7 @@ def private_file(path: Path, *, socket_file: bool=False) -> None:
         raise CoreError("unsafe local service endpoint")
 
 
-def route_cli(state: Path, argv: list[str]) -> int:
+def route_cli(state: Path, argv: list[str], *, listed_urls: list[str] | None = None) -> int:
     """Called only after an actual writer-lock conflict. Never fall back."""
     state=normalized_root(state)
     try:
@@ -74,8 +74,11 @@ def route_cli(state: Path, argv: list[str]) -> int:
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
             sock.settimeout(5)
             sock.connect(str(state/SOCKET))
-            send_frame(sock,{"service_id":info["service_id"],"nonce":info["nonce"],
-                             "argv":argv,"cwd":str(Path.cwd())},MAX_COMMAND)
+            payload = {"service_id":info["service_id"],"nonce":info["nonce"],
+                       "argv":argv,"cwd":str(Path.cwd())}
+            if listed_urls is not None:
+                payload["listed_urls"] = listed_urls
+            send_frame(sock,payload,MAX_COMMAND)
             sock.settimeout(3600)
             result=recv_frame(sock,MAX_REPLY)
         if result["service_id"]!=info["service_id"] or result["installation_id"]!=info["installation_id"]:
@@ -100,7 +103,9 @@ class LocalHandler(socketserver.BaseRequestHandler):
         self.request.settimeout(5)
         try:
             request=recv_frame(self.request,MAX_COMMAND)
-            if (not isinstance(request,dict) or set(request)!={"service_id","nonce","argv","cwd"}
+            required = {"service_id","nonce","argv","cwd"}
+            if (not isinstance(request,dict) or not required <= set(request)
+                    or set(request) - required - {"listed_urls"}
                     or request["service_id"]!=app.service_id or not isinstance(request["nonce"],str)
                     or not secrets.compare_digest(request["nonce"],app.nonce)):
                 return
@@ -118,6 +123,13 @@ class LocalHandler(socketserver.BaseRequestHandler):
                 args=parser().parse_args(argv)
                 if args.command not in LOCAL_COMMANDS or normalized_root(args.installation)!=app.library.installation.state:
                     raise CoreError("command not available through this installation service")
+                if "listed_urls" in request:
+                    from docsrc.acquisition.batch import validate_url_list
+                    if args.command not in {"add", "stage"} or not args.from_file or args.destination is not None:
+                        raise CoreError("unexpected URL-list snapshot")
+                    args.inputs.extend(validate_url_list(request["listed_urls"]))
+                elif args.command in {"add", "stage"} and args.from_file:
+                    raise CoreError("URL-list inputs must be expanded by the invoking CLI")
                 status=execute(app.library,args)
             except SystemExit:
                 status=2

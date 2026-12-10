@@ -8,6 +8,7 @@ from __future__ import annotations
 import posixpath
 from pathlib import PurePosixPath
 import re
+from urllib.parse import quote
 
 from .commands import CoreError
 
@@ -26,14 +27,16 @@ def resolve_asset_links(body: str, paths: dict[str,str]) -> str:
         if match[1] not in paths:
             raise CoreError("Markdown references an unowned artifact")
         return paths[match[1]]
-    body = _MARKDOWN.sub(path,body)
+    body = _MARKDOWN.sub(lambda match:quote(path(match),safe="/.-_~"),body)
     return _WIKI.sub(lambda match: wiki_path(path(match)),body)
 
 
 def restore_asset_links(body: str, paths: dict[str,str]) -> str:
     """Inverse only links to artifacts owned by the registered version."""
+    encoded={quote(path,safe="/.-_~"):digest for path,digest in paths.items()}
+    encoded.update(paths)
     body = re.sub(r"(?<=\]\()([^)\n]+)(?=\))",
-                  lambda m:"docsrc-asset:"+paths[m[1]] if m[1] in paths else m[1],body)
+                  lambda m:"docsrc-asset:"+encoded[m[1]] if m[1] in encoded else m[1],body)
     wiki = {wiki_path(path):digest for path,digest in paths.items()}
     return re.sub(r"(?<=\[\[)([^\]\|\n]+)(?=\||\]\])",
                   lambda m:"docsrc-asset:"+wiki[m[1]] if m[1] in wiki else m[1],body)

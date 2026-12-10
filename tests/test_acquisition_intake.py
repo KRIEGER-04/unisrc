@@ -185,6 +185,37 @@ class AcquisitionIntakeTest(unittest.TestCase):
                 acquire(lib, LOCAL_OWNER, cmd("docx", file(b"PK\x03\x04", "paper.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")))
             self.assertEqual(lib.list(LOCAL_OWNER), [])
 
+    def test_url_lists_and_stdin_use_ordinary_batch(self) -> None:
+        listing = self.root / "urls.txt"
+        listing.write_text("# comment\nhttps://example.org/one\n\n", encoding="utf-8")
+        argv = [sys.executable, "-m", "docsrc", "--installation", str(self.state), "add",
+                "--bookmark", "--from-file", str(listing), "--from-file", "-", "--request-id", "url-list"]
+        def run_list():
+            return subprocess.run(argv, input=b"https://example.org/two\n", capture_output=True, check=False)
+        first = run_list()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        report = json.loads(first.stdout)
+        self.assertEqual(report["counts"]["saved"], 2)
+        self.assertEqual([x["input"] for x in report["items"]],
+                         ["https://example.org/one", "https://example.org/two"])
+        replay = run_list()
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(json.loads(replay.stdout), report)
+        listing.write_text("https://example.org/three\n/tmp/local.txt\n", encoding="utf-8")
+        self.assertNotEqual(run_list().returncode, 0)
+        with open_installation(self.state) as (i, db):
+            self.assertEqual(len(Library(i, db).list(LOCAL_OWNER)), 2)
+
+    def test_oversized_local_input_reports_limit_and_keeps_source(self) -> None:
+        from docsrc.acquisition.batch import file_request
+        from docsrc.core.filesystem import MAX_ARTIFACT_BYTES
+        oversized = self.root / "oversized.txt"
+        with oversized.open("wb") as stream:
+            stream.truncate(MAX_ARTIFACT_BYTES + 1)
+        with self.assertRaisesRegex(CoreError, "25 MiB artifact limit"):
+            file_request(oversized, "auto", (), False)
+        self.assertEqual(oversized.stat().st_size, MAX_ARTIFACT_BYTES + 1)
+
     def test_cli_batch_and_excluded_paths(self) -> None:
         folder = self.root / "inputs"
         folder.mkdir()

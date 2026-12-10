@@ -98,7 +98,7 @@ class ImageCapture(Strict):
     content_base64: str=Field(max_length=11*1024**2)
     handling_intent: Literal["retain","stage"]="stage"
     profile: Literal["image","tweet-screenshot","clipping"]="image"
-    vision_model: str | None=Field(default=None,max_length=150)
+    vision_model: str | None=Field(default=None,max_length=557)
 
 
 def _uuid(value: str) -> str:
@@ -149,7 +149,7 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
             "inputs":["text","explicit_bookmark","browser_snapshot"],
             "acquisition_policies":["none","server_if_allowed"],"retrieval_profiles":profiles[2:],
             "processing_states":["queued","leased","registered","needs_review","needs_reconciliation","failed","dismissed","blocked_clinical"],
-            "stage":True,"assessment":"SourceAssessment/v1","dashboard_path":"/",
+            "stage":True,"tweet_preview":True,"assessment":"SourceAssessment/v1","dashboard_path":"/",
             "limits":{"selection_bytes":65536,"snapshot_bytes":1048576,"request_bytes":MAX_REQUEST,
                       "metadata_fields":20,"image_bytes":MAX_IMAGE}}
 
@@ -243,7 +243,10 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         if has_content:
             p=_packet(item,locator,scope,tags,observed,artifact)
             extras.extend(p.assets)
-        value=AcquisitionRequest(locator,profile="auto",tags=tags,observation_assets=tuple(extras))
+        tweet_media=item.metadata.get("tweet_media","all")
+        if "tweet_media" in item.metadata and (item.profile_hint!="tweet" or tweet_media not in {"none","images","all"}):
+            raise ValueError("invalid tweet media policy")
+        value=AcquisitionRequest(locator,profile="auto",tags=tags,observation_assets=tuple(extras),tweet_media=tweet_media)
         # Do not grant hosted model access or arbitrary provider profiles
         # through a browser capture. Shared URL dispatch owns retrieval.
         if resolve_profile(value) not in {"website","tweet","youtube"}:

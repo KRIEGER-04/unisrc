@@ -12,7 +12,7 @@ import sqlite3
 import sys
 from uuid import uuid4
 
-from .acquisition.batch import discover, file_request
+from .acquisition.batch import discover, file_request, load_url_lists
 from .acquisition.dispatch import IMPLEMENTED, UnsupportedProfile, produce, url_profile
 from . import completion
 from .core.intake import acquire
@@ -20,7 +20,7 @@ from .core.collections import create_collection, list_collections, local_collect
 from .core.commands import Actor, CoreError, IntegrityError, IntakeRequest, ReviewCommand, WriterActive
 from .core.staging import Staging
 from .core.deletion import plan_delete, delete, withdraw, withdrawn
-from .core.installation import default_state, initialize, open_installation
+from .core.installation import default_state, initialize, open_installation, open_read_snapshot
 from .core.library import Library
 from .core.models import AcquisitionRequest, AdmissionPolicy, Artifact, SourceIdentity, fingerprint
 from .core.filesystem import read_regular
@@ -46,10 +46,63 @@ def selection(args: argparse.Namespace) -> Selection:
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="doc")
+    from .version import PrintVersion
+    p.add_argument("-V", "--version", action=PrintVersion, default=argparse.SUPPRESS,
+                   help="show installed package version and exact Git revision when available")
     p.add_argument("--installation", type=Path, default=default_state(), help="private state directory").completer = completion.directories
     p.add_argument("--destination", help="named remote capture destination; never falls back to the local registry").completer = completion.destinations
     p.add_argument("--collection", help="domain collection; otherwise infer from the library working directory or sole collection").completer = completion.collections
     commands = p.add_subparsers(dest="command", required=True)
+    model = commands.add_parser("model", help="prepare the default local Whisper model")
+    model_actions = model.add_subparsers(dest="model_action", required=True)
+    prepare_model = model_actions.add_parser("prepare", help="download pinned Whisper weights to the private user cache")
+    prepare_model.add_argument("--yes", action="store_true", help="authorize the approximately 1.61 GB model download without prompting")
+    from .core.corpus_audit import configure as configure_corpus_audit
+    configure_corpus_audit(commands.add_parser("corpus-audit", help="read-only full reference tree snapshots and integrity comparison"))
+    backup = commands.add_parser("backup", help="save a verified registry checkpoint into the existing vault")
+    backup_actions = backup.add_subparsers(dest="backup_action")
+    backup_verify = backup_actions.add_parser("verify", help="verify a saved checkpoint against its corpus without a live registry")
+    backup_restore = backup_actions.add_parser("restore", help="restore a verified checkpoint into a new private installation")
+    for action in (backup_verify,backup_restore):
+        action.add_argument("--vault",type=Path,required=True)
+        action.add_argument("--private-state",type=Path,help="separate backup containing any required private staging payloads")
+    backup_restore.add_argument("--confirm",required=True,metavar="CHECKPOINT_DIGEST")
+    migration = commands.add_parser("migrate-legacy",help="offline non-destructive migration of legacy ingest-source vault")
+    migration.add_argument("--vault",type=Path,required=True)
+    migration.add_argument("--db",type=Path,help="explicit legacy SQLite snapshot; default VAULT/reference/.ingest/index.sqlite")
+    migration.add_argument("--raw-root",action="append",default=[],metavar="NAME=PATH")
+    mode=migration.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--plan",action="store_true",help="read-only dry-run inventory and digest")
+    mode.add_argument("--apply",action="store_true",help="import through normal durable Save with --confirm")
+    migration.add_argument("--confirm",metavar="PLAN_DIGEST")
+    migration.add_argument("--normalize-paths",action="store_true",help="prepare or apply explicit legacy Markdown filename cleanup before adoption")
+    migration.add_argument("--in-place",action="store_true",help="register existing files at their exact vault paths (library must be the vault root)")
+    migration.add_argument("--cleanup-plan",type=Path,help="approved path cleanup plan to compare an earlier baseline against")
+    migration.add_argument("--audit-dir",type=Path,help="external report directory; for --normalize-paths, create on plan and reuse on apply")
+    migration.add_argument("--baseline",type=Path,help="earlier complete reference snapshot; require an exact match before applying")
+    migration.add_argument("--allow-partial",action="store_true",help="explicitly skip unresolved legacy records (copy import only)")
+    migration.add_argument("--reconcile-stale",action="store_true",help="in-place adoption: retain notes with missing originals, archive deleted-note rows, preserve separate representations of one original")
+    migration.add_argument("--stage-failed",action="store_true",help="stage valid unmatched failed inputs without retrieving or extracting")
+    migration.add_argument("--vision-model",help="explicit model chain for staged screenshot/clipping retries")
+    embed = commands.add_parser("tweet-embed", help="Obsidian tweet preview, Save or Stage through shared core")
+    embed.add_argument("url")
+    embed.add_argument("--action",choices=("preview","save","stage"),default="preview")
+    embed.add_argument("--request-id")
+    embed.add_argument("--expect-installation")
+    embed.add_argument("--media",choices=("none","images","all"),default="all")
+    embed.add_argument("--vault",type=Path)
+    embed.add_argument("--note")
+    config = commands.add_parser("config", help="manage private collection-local source preferences")
+    config_actions = config.add_subparsers(dest="config_action", required=True)
+    config_actions.add_parser("show")
+    setting = config_actions.add_parser("set")
+    setting.add_argument("key", choices=("vision-model","author-model","youtube-audio-fallback","keep-failed"))
+    setting.add_argument("value")
+    import_root = config_actions.add_parser("root",help="register a named external input directory")
+    import_root.add_argument("name")
+    import_root.add_argument("path",type=Path).completer=completion.directories
+    remove_root = config_actions.add_parser("remove-root")
+    remove_root.add_argument("name")
     shell = commands.add_parser("completion", help="print shell registration for tab completion")
     shell.add_argument("shell", choices=("zsh", "bash"))
     destinations = commands.add_parser("destinations",help="manage named remote capture destinations")
@@ -93,6 +146,7 @@ def parser() -> argparse.ArgumentParser:
     serve = commands.add_parser("serve",help="run the authenticated local service")
     serve.add_argument("--port",type=int,default=8765)
     serve.add_argument("--lan",metavar="PRIVATE_IPV4",help="explicitly enable unencrypted HTTP on one trusted private LAN IPv4 interface (no wildcard binding)")
+    serve.add_argument("--no-auto-download-models",action="store_true",help="disable on-demand backend provisioning of default Whisper weights")
     serve.add_argument("--auth",choices=("trusted","required"),
                        help="default: trusted (no credentials) on localhost, required on LAN; trusted LAN grants owner access to reachable peers")
     auth = commands.add_parser("auth",help="manage local service credentials")
@@ -133,21 +187,27 @@ def parser() -> argparse.ArgumentParser:
     poll.add_argument("--once",action="store_true",required=True)
     poll.add_argument("connector_id",nargs="?")
     save = commands.add_parser("add", aliases=["stage"], help="acquire and add documents, or privately stage inputs")
-    save.add_argument("inputs", nargs="+").completer = completion.files
+    save.add_argument("inputs", nargs="*").completer = completion.files
+    save.add_argument("--root", action="append", default=[], metavar="NAME", help="scan an explicitly selected configured import root")
+    save.add_argument("--from-file", action="append", default=[], metavar="FILE",
+                      help="one HTTP(S) URL per line; - reads stdin; blank/comment lines ignored").completer = completion.files
     profile = save.add_mutually_exclusive_group()
     profile.add_argument("--bookmark", action="store_true")
     profile.add_argument("--profile", default="auto").completer = completion.choices(("auto", "tweet-author", *sorted(IMPLEMENTED)))
     save.add_argument("--tag", action="append", default=[]).completer = completion.tags
     save.add_argument("--tags-from-path", action="store_true", help="match selected-root directory names only against approved vocabulary")
     save.add_argument("--reprocess", action="store_true")
+    save.add_argument("--keep-failed", action=argparse.BooleanOptionalAction, default=None, help="retain exact failed acquisition inputs privately for review and retry")
     save.add_argument("--resave-deleted",metavar="SOURCE_ID",help="explicitly readmit one known deleted identity as a new source")
     save.add_argument("--request-id", default=None)
     save.add_argument("--preserve-layout", action="store_true", help="preserve PDF layout instead of prose reflow")
     save.add_argument("--page-markers", action="store_true", help="use explicit PDF page headings")
     save.add_argument("--sections", action="store_true", help="generate owned section Markdown from source structure")
-    save.add_argument("--vision-model", help="explicitly authorize one hosted OpenRouter call per semantic image, using provider/model")
+    save.add_argument("--vision-model", help="authorize one call per listed model (provider/model or codex[:MODEL]; up to three comma-separated choices)")
     save.add_argument("--language", help="YouTube caption language or local Whisper language (auto by default)")
     save.add_argument("--transcription-model", help="name of the locally configured Whisper model")
+    save.add_argument("--download-model", action="store_true", help="authorize first-use default Whisper model download without prompting")
+    save.add_argument("--youtube-audio-fallback", action=argparse.BooleanOptionalAction, default=None, help="if no matching YouTube captions exist, download audio only and transcribe locally")
     save.add_argument("--continuous-context", action="store_true", help="condition Whisper windows on previous text")
     save.add_argument("--caption-file", type=Path, help="explicitly supplied WebVTT for one YouTube URL; no retrieval").completer = completion.files
     save.add_argument("--caption-kind", choices=("creator", "automatic"), help="provenance of a supplied WebVTT track")
@@ -192,8 +252,23 @@ def parser() -> argparse.ArgumentParser:
     inspect.add_argument("--page-markers", action="store_true")
     inspect.add_argument("--language")
     inspect.add_argument("--transcription-model")
+    inspect.add_argument("--download-model", action="store_true")
     inspect.add_argument("--continuous-context", action="store_true")
     commands.add_parser("status", help="inspect registry counts and pending recovery without executing it")
+    audit = commands.add_parser("doctor", help="read-only dependency, registry and managed-file audit")
+    audit.add_argument("--deep", action="store_true", help="hash all retained originals, observations and historical versions")
+    audit.add_argument("--all", action="store_true", help="report up to 10000 findings instead of the first 100")
+    prune = commands.add_parser("prune",help="offline removal of verified redundant files; no new archive")
+    prune_mode=prune.add_mutually_exclusive_group(required=True)
+    prune_mode.add_argument("--plan",action="store_true",help="preview verified redundant files and retained candidates")
+    prune_mode.add_argument("--confirm",metavar="PLAN_DIGEST",help="delete only files in the exact reviewed plan")
+    prune.add_argument("--discard-generated-conflicts",action="store_true",help="also discard recognized divergent generated views; may contain edits")
+    cleanup = commands.add_parser("cleanup-legacy", help="offline post-adoption archive and recoverable legacy book link repair")
+    cleanup.add_argument("--archive",type=Path,required=True,help="private external archive directory")
+    cleanup_mode=cleanup.add_mutually_exclusive_group(required=True)
+    cleanup_mode.add_argument("--plan",action="store_true",help="report exact archive, repair and legacy acknowledgement changes")
+    cleanup_mode.add_argument("--apply",action="store_true",help="apply exactly the reviewed digest")
+    cleanup.add_argument("--confirm",metavar="PLAN_DIGEST")
     ops=commands.add_parser("operations",help="inspect durable pending operations")
     ops.add_argument("--recover",action="store_true",help="recover existing file intents and cleanup, never start retrieval")
     withdraw_command=commands.add_parser("withdraw",help="block normal reads/exports while retaining managed bytes")
@@ -214,12 +289,29 @@ def parser() -> argparse.ArgumentParser:
     search.add_argument("--limit",type=int,default=50)
     search.add_argument("--offset",type=int,default=0)
     actions.add_parser("authors",help="author/year counts")
+    views = actions.add_parser("views", help="enable and rebuild author/year Markdown projections")
+    view_mode=views.add_mutually_exclusive_group()
+    view_mode.add_argument("--disable", action="store_true", help="remove only verified generated pages and disable automatic refresh")
+    view_mode.add_argument("--archive-conflicts",type=Path,help="archive recognized generated sync-conflict copies outside the vault")
     actions.add_parser("tags",help="tag counts")
+    audit_screenshots = actions.add_parser("audit-screenshots", help="audit screenshot dates and split candidates")
+    audit_screenshots.add_argument("--author")
+    reprocess_screenshot = actions.add_parser("reprocess-screenshot", help="stage a fresh extraction from a verified archived screenshot")
+    reprocess_screenshot.add_argument("source_id")
+    reprocess_screenshot.add_argument("--version", required=True)
+    reprocess_screenshot.add_argument("--image-sha256")
+    reprocess_screenshot.add_argument("--vision-model", required=True)
+    reprocess_screenshot.add_argument("--request-id")
     actions.add_parser("reconcile",help="verify current Markdown and rebuild indexes; no extraction")
     vocabulary = actions.add_parser("tag-vocabulary",help="approved path tag vocabulary")
     vocab = vocabulary.add_mutually_exclusive_group()
     vocab.add_argument("--add",action="append")
     vocab.add_argument("--remove",action="append")
+    author_resolution = actions.add_parser("resolve-author",help="request an optional hosted author suggestion; never apply automatically")
+    author_resolution.add_argument("source_id")
+    author_resolution.add_argument("--version",required=True)
+    author_resolution.add_argument("--candidate",help="exact current author when a source has several")
+    author_resolution.add_argument("--model",help="override configured author model")
     edit = actions.add_parser("metadata",help="explicit version-fenced metadata correction")
     edit.add_argument("source_id")
     edit.add_argument("--version",required=True)
@@ -243,6 +335,7 @@ def parser() -> argparse.ArgumentParser:
     export.add_argument("--no-citations",action="store_true")
     export.add_argument("--new-since")
     export.add_argument("--checkpoint")
+    export.add_argument("--output",type=Path,help="new external Markdown file with rebased managed asset links")
     show = actions.add_parser("show", help="write verified Markdown to stdout")
     show.add_argument("source_id")
     show.add_argument("--version", help="exact historical or current version ID")
@@ -261,9 +354,25 @@ def emit(value: object) -> None:
 
 
 def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int:
+    from .core.source_preferences import load
+    prefs=load(library,args.collection)
+    for name in args.root:
+        if name not in prefs["roots"]:
+            raise ValueError("unknown named import root: "+name)
+        args.inputs.append(prefs["roots"][name])
+    if not args.inputs:
+        raise ValueError("select at least one input or a nonempty --from-file URL list")
     admission = AdmissionPolicy.STAGE if args.command == "stage" else AdmissionPolicy.AUTO_SAVE
     profile = "bookmark" if args.bookmark else args.profile
     args.inputs = [canonical_publication_url(value) if value.startswith(("pmid:", "doi:")) else value for value in args.inputs]
+    if profile in {"tweet-screenshot","clipping"} and args.vision_model is None:
+        args.vision_model=prefs["vision_model"]
+    if args.youtube_audio_fallback is None:
+        args.youtube_audio_fallback=prefs["youtube_audio_fallback"] and all(
+            value.lower().startswith(("https://","http://"))
+            and (url_profile(value) if profile=="auto" else profile)=="youtube" for value in args.inputs)
+    if args.keep_failed is None:
+        args.keep_failed=prefs["keep_failed"]
     tags = tuple(parse_cli_tags(args.tag))
     # Author timelines are bounded discovery batches, not a single acquired
     # document. Infer them using the same URL profile recognition as the core.
@@ -277,8 +386,9 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
             raise ValueError("author timeline saves require only X/Twitter author profile URLs; save other inputs separately")
         incompatible=("tags_from_path","resave_deleted","request_id","preserve_layout","page_markers",
                       "sections","vision_model","language","transcription_model","continuous_context",
-                      "caption_file","caption_kind","record_file","transcript_file","episode","podcast_transcript")
-        if any(getattr(args,name,None) for name in incompatible):
+                      "caption_file","caption_kind","record_file","transcript_file","episode","podcast_transcript",
+                      "youtube_audio_fallback","download_model")
+        if any(getattr(args,name,None) for name in incompatible) or args.root:
             raise ValueError("incompatible author timeline option; use date bounds and cursor to resume an author batch")
         from .core.author import save_authors
         result=save_authors(library,actor,args.collection,tuple(author_inputs),
@@ -293,6 +403,11 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
         return int(any(row["error"] for row in result["authors"]))
     if timeline_options_requested(args):
         raise ValueError("author timeline options require X/Twitter author profile URLs")
+    if args.youtube_audio_fallback and any(
+            not value.lower().startswith(("https://", "http://"))
+            or (url_profile(value) if profile == "auto" else profile) != "youtube"
+            for value in args.inputs):
+        raise ValueError("YouTube audio fallback requires only YouTube video URLs")
     root_id = args.request_id or uuid4().hex
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}", root_id):
         raise ValueError("invalid request ID")
@@ -365,8 +480,11 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
     elif args.caption_kind is not None:
         raise ValueError("--caption-kind requires --caption-file")
 
+    def input_request_id(label: str) -> str:
+        return ("batch-" + fingerprint({"batch": root_id, "input": label})) if batch else root_id
+
     def submit(label: str, request: AcquisitionRequest) -> None:
-        request_id = ("batch-" + fingerprint({"batch": root_id, "input": label})) if batch else root_id
+        request_id = input_request_id(label)
         result = acquire(library, actor, IntakeRequest(
             request_id, args.collection, admission, request,args.resave_deleted))
         outcomes.append({"input": label, **asdict(result)})
@@ -388,7 +506,18 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
             # The durable request may exist: never misreport a questionable write.
             outcomes.append({"input": label, "status": "uncertain", "error": str(exc)})
         except (CoreError, ValueError) as exc:
-            outcomes.append({"input": label, "status": "failed", "error": str(exc)})
+            outcome={"input": label, "status": "failed", "error": str(exc)}
+            # Retain only a validated input with a reservation but no save
+            # intent/receipt or output group. Never create a retry for a
+            # questionable write or a retention/authorization conflict.
+            if args.keep_failed and admission==AdmissionPolicy.AUTO_SAVE and not args.resave_deleted:
+                try:
+                    candidate=Staging(library).retain_failed(actor,args.collection,input_request_id(label),request)
+                    if candidate is not None:
+                        outcome["retry_candidate"]=asdict(candidate)
+                except (CoreError,ValueError,OSError,sqlite3.Error):
+                    outcome["retry_candidate_error"]="failed input could not be retained safely"
+            outcomes.append(outcome)
 
     try:
         for value in args.inputs:
@@ -397,7 +526,8 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
                     preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections,
                     vision_model=args.vision_model, language=args.language,
                     transcription_model=args.transcription_model, continuous_context=args.continuous_context,
-                    episode=args.episode, podcast_transcript=args.podcast_transcript))
+                    episode=args.episode, podcast_transcript=args.podcast_transcript,
+                    youtube_audio_fallback=args.youtube_audio_fallback))
                 continue
             for item in discover(Path(value), excluded):
                 if item.error:
@@ -457,8 +587,69 @@ def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> 
     return 0
 
 
+def metadata_read_command(args: argparse.Namespace) -> bool:
+    """Explicit allowlist: no acquisition, recovery, export or artifact reads."""
+    return (
+        args.command=="collections" and args.collection_action=="list"
+        or args.command=="status"
+        or args.command=="operations" and not args.recover
+        or args.command=="auth" and args.auth_action=="list"
+        or args.command=="config" and args.config_action=="show"
+        or args.command=="consumers" and args.consumer_action=="list"
+        or args.command=="connectors" and args.connector_action in {"list","catalogue","export"}
+        or args.command=="review" and args.review_action=="capacity"
+        or args.command=="search"
+        or args.command=="library" and (args.action in {"list","withdrawn","authors","tags","versions"}
+            or args.action=="tag-vocabulary" and not (args.add or args.remove))
+    )
+
+
+def execute_metadata_read(library: Library, args: argparse.Namespace) -> int:
+    """Pure metadata path, also used while another process owns the writer."""
+    if not metadata_read_command(args) or args.destination is not None:
+        raise CoreError("command is not a local registry metadata read")
+    if args.command in {"collections","status","operations","auth","config","consumers","connectors"}:
+        # These branches of execute already terminate before library.recover().
+        return execute(library,args)
+    from .core.installation import require_migration_ready
+    require_migration_ready(library.installation)
+    args.collection=select_collection(local_installation_actor(library.db).collections,args.collection,
+                                      library=library.installation.library,cwd=Path.cwd())
+    actor=local_collection_actor(library.db,args.collection)
+    if args.command=="review":
+        emit(Staging(library).capacity(actor,args.collection))
+    elif args.command=="search":
+        # Exact registered Markdown verification still fails closed if a
+        # concurrent version replacement makes a snapshot path unavailable.
+        emit(Catalog(library).search(actor,selection(args),args.collection,query=args.query,limit=args.limit,offset=args.offset))
+    elif args.action=="list":
+        emit(library.list(actor,args.collection))
+    elif args.action=="withdrawn":
+        emit(withdrawn(library,actor,args.collection))
+    elif args.action=="authors":
+        emit(Catalog(library).authors(actor,args.collection))
+    elif args.action=="tags":
+        emit(Catalog(library).tags(actor,args.collection))
+    elif args.action=="versions":
+        emit(library.versions(actor,args.source_id,args.collection))
+    elif args.action=="tag-vocabulary":
+        emit({"tags":Catalog(library).vocabulary(actor,args.collection)})
+    else:
+        raise CoreError("unsupported metadata read")
+    return 0
+
+
 def execute(library: Library, args: argparse.Namespace) -> int:
     installation, db = library.installation,library.db
+    if args.command not in {"migrate-legacy", "status", "doctor"}:
+        from .core.installation import require_migration_ready
+        require_migration_ready(installation)
+    if args.command == "backup":
+        if args.collection is not None or args.destination is not None or args.backup_action is not None:
+            raise CoreError("backup creates an installation-wide offline checkpoint")
+        from .core.checkpoint import create
+        emit(create(library))
+        return 0
     if args.command == "collections":
         if args.collection is not None:
             raise CoreError("collections is an installation-wide command")
@@ -554,6 +745,44 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         return 0
     args.collection = select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
     actor = local_collection_actor(db,args.collection)
+    if args.command=="migrate-legacy":
+        from .core.legacy_migration import migrate
+        if not args.apply and (args.audit_dir is not None or args.baseline is not None or args.cleanup_plan is not None):
+            raise ValueError("--audit-dir, --baseline and --cleanup-plan require --apply (except filename cleanup)")
+        if args.cleanup_plan is not None and args.baseline is None:
+            raise ValueError("--cleanup-plan requires --baseline")
+        options=dict(vault=args.vault,db_path=args.db,roots=args.raw_root,
+                     apply=args.apply,confirm=args.confirm,allow_partial=args.allow_partial,
+                     stage_failed=args.stage_failed,vision_model=args.vision_model,in_place=args.in_place,
+                     reconcile_stale=args.reconcile_stale)
+        if args.apply:
+            from .core.corpus_audit import migration_guard
+            with migration_guard(args.vault,directory=args.audit_dir,baseline=args.baseline,
+                                 cleanup_plan=args.cleanup_plan) as audit:
+                report=migrate(library,actor,args.collection,**options)
+            report["reference_audit"]=audit
+        else:
+            report=migrate(library,actor,args.collection,**options)
+        emit(report)
+        return int(not report["can_apply"])
+    if args.command=="tweet-embed":
+        from .core.obsidian import local_embed
+        emit(local_embed(library,actor,args.collection,args.url,action=args.action,
+                         request_id=args.request_id,expected_installation=args.expect_installation,
+                         media=args.media,vault=args.vault,note=args.note))
+        return 0
+    if args.command=="config":
+        from .core import source_preferences as prefs
+        if args.config_action=="show":
+            result=prefs.load(library,args.collection)
+        elif args.config_action=="set":
+            result=prefs.set_value(library,args.collection,args.key,args.value)
+        elif args.config_action=="root":
+            result=prefs.set_root(library,args.collection,args.name,args.path)
+        else:
+            result=prefs.set_root(library,args.collection,args.name,None)
+        emit(result)
+        return 0
     if args.command=="consumers":
         from .core import delivery
         action=args.consumer_action
@@ -582,6 +811,20 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         from .core.status import status
         emit(status(library,actor,args.collection))
         return 0
+    if args.command == "prune":
+        from .core.prune import prune
+        emit(prune(library,actor,args.collection,confirm=args.confirm,
+                   discard_generated_conflicts=args.discard_generated_conflicts))
+        return 0
+    if args.command == "cleanup-legacy":
+        from .core.legacy_cleanup import cleanup
+        emit(cleanup(library,actor,args.collection,archive=args.archive,apply=args.apply,confirm=args.confirm))
+        return 0
+    if args.command == "doctor":
+        from .core.doctor import doctor
+        result = doctor(library, actor, args.collection, deep=args.deep, all_findings=args.all)
+        emit(result)
+        return int(not result["ok"])
     if args.command == "operations":
         from .core.status import operations,recover_operations
         emit((recover_operations if args.recover else operations)(library,actor,args.collection))
@@ -592,10 +835,23 @@ def execute(library: Library, args: argparse.Namespace) -> int:
     elif args.command == "review":
         return review_command(library,args,actor)
     elif args.command == "get":
+        output=None
+        if args.output is not None:
+            output=args.output.expanduser().absolute()
+            if output.resolve()!=output or not output.parent.is_dir():
+                raise CoreError("export needs a new nonsymlink file in an existing directory")
+            if any(output==p or p in output.parents for p in (library.installation.state,library.installation.library)):
+                raise CoreError("export output must be outside managed state and library")
+            if os.path.lexists(output):
+                raise CoreError("export output already exists")
         result,update=prepare_export(library,actor,ExportOptions(
-            selection(args),args.timeline,args.query,args.tokens,args.raw,args.no_citations,args.new_since,args.checkpoint),args.collection)
-        sys.stdout.write(result.markdown)
-        sys.stdout.flush()
+            selection(args),args.timeline,args.query,args.tokens,args.raw,args.no_citations,args.new_since,args.checkpoint,output),args.collection)
+        if output is None:
+            sys.stdout.write(result.markdown)
+            sys.stdout.flush()
+        else:
+            from .core.filesystem import write_new
+            write_new(output,result.markdown.encode("utf-8"))
         if update is not None:
             commit_checkpoint(library,actor,update,args.collection)
         print(json.dumps({k:v for k,v in asdict(result).items() if k!="markdown"}),file=sys.stderr)
@@ -607,8 +863,23 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         emit(withdrawn(library,actor,args.collection))
     elif args.action == "authors":
         emit(Catalog(library).authors(actor,args.collection))
+    elif args.action == "views":
+        from .core.author_views import refresh, disable, archive_conflicts
+        if args.archive_conflicts is not None:
+            emit(archive_conflicts(library,args.collection,args.archive_conflicts))
+        else:
+            emit(disable(library,args.collection) if args.disable else refresh(library,args.collection,enable=True))
     elif args.action == "tags":
         emit(Catalog(library).tags(actor,args.collection))
+    elif args.action == "audit-screenshots":
+        from .core.screenshot_maintenance import audit_screenshots
+        result=audit_screenshots(library,actor,args.collection,author=args.author)
+        emit(result)
+        return int(bool(result["date_count"] or result["unverified_count"]))
+    elif args.action == "reprocess-screenshot":
+        from .core.screenshot_maintenance import stage_reprocess
+        emit(asdict(stage_reprocess(library,actor,args.collection,args.source_id,args.version,
+                                   args.vision_model,args.request_id or uuid4().hex,args.image_sha256)))
     elif args.action == "reconcile":
         result=Catalog(library).rebuild(actor,args.collection)
         emit(result)
@@ -619,6 +890,10 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             emit({"tags":catalog.configure_vocabulary(actor,tuple(parse_cli_tags(args.add or args.remove)),remove=bool(args.remove),collection=args.collection)})
         else:
             emit({"tags":catalog.vocabulary(actor,args.collection)})
+    elif args.action == "resolve-author":
+        from .core.author_resolution import suggest_author
+        emit(suggest_author(library,actor,args.collection,args.source_id,args.version,
+                            model=args.model,candidate=args.candidate))
     elif args.action == "metadata":
         edit=MetadataEdit(args.source_id,args.version,args.request_id or uuid4().hex,title=args.title,
             authors=() if args.clear_authors else tuple(args.author) if args.author is not None else None,
@@ -637,6 +912,16 @@ def execute(library: Library, args: argparse.Namespace) -> int:
     return 0
 
 
+def _approve_model_download(yes: bool = False) -> bool:
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        return False
+    print("Download the default local Whisper model (about 1.61 GB) from Hugging Face? [y/N] ",
+          end="", file=sys.stderr, flush=True)
+    return sys.stdin.readline().strip().lower() in {"y", "yes"}
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     command_parser = parser()
@@ -644,6 +929,61 @@ def main(argv: list[str] | None = None) -> int:
         completion.autocomplete(command_parser)
     args = command_parser.parse_args(argv)
     try:
+        if args.command=="migrate-legacy" and args.normalize_paths:
+            if args.destination is not None or args.collection is not None or args.db is not None or args.raw_root or args.allow_partial or args.reconcile_stale or args.stage_failed or args.vision_model or args.cleanup_plan:
+                raise ValueError("filename cleanup operates on the legacy vault only, before adoption")
+            from .core import legacy_path_cleanup
+            if args.apply:
+                if args.audit_dir is None or not args.confirm:
+                    raise ValueError("filename cleanup apply requires --audit-dir (saved plan directory) and --confirm")
+                report=legacy_path_cleanup.apply(args.vault,directory=args.audit_dir,confirm=args.confirm,baseline=args.baseline)
+            else:
+                if args.confirm:
+                    raise ValueError("--confirm requires --apply")
+                report=legacy_path_cleanup.plan(args.vault,directory=args.audit_dir,baseline=args.baseline)
+            emit(report)
+            return int(not report.get("can_apply",report.get("ok",False)))
+        if args.command == "backup":
+            if args.destination is not None or args.collection is not None:
+                raise ValueError("backup operates on the complete local installation, not a collection or remote destination")
+            if args.backup_action=="verify":
+                from .core.checkpoint import verify_checkpoint
+                report,_=verify_checkpoint(args.vault,private_state=args.private_state)
+                emit(report)
+                return int(not report["ok"])
+            if args.backup_action=="restore":
+                from .core.checkpoint import restore
+                emit(restore(args.vault,args.installation,confirm=args.confirm,private_state=args.private_state))
+                return 0
+        if args.command == "corpus-audit":
+            if args.destination is not None or args.collection is not None:
+                raise ValueError("corpus-audit is independent of installation, collection and destination")
+            from .core.corpus_audit import execute as execute_audit
+            return execute_audit(args)
+        listed_urls = None
+        if args.command in {"add", "stage"}:
+            if args.from_file:
+                if args.destination is not None:
+                    raise CoreError("URL-list ingestion is a local batch; remote destinations accept one capture")
+                # Read and validate the whole list once, on the invoking CLI.
+                # Send exact URLs rather than a filename or stdin to a running service.
+                listed_urls = load_url_lists(args.from_file, sys.stdin.buffer)
+                args.inputs.extend(listed_urls)
+            if not args.inputs and not args.root:
+                command_parser.error("select at least one input, a named root or a nonempty --from-file URL list")
+        from .acquisition.model_download import model_download_consent
+        if args.command == "model":
+            if args.destination is not None or args.collection is not None:
+                raise CoreError("model preparation selects no library, collection or remote destination")
+            from .acquisition.model_download import DEFAULT_MODEL, ensure_default_model
+            with model_download_consent(lambda: _approve_model_download(args.yes)):
+                path = ensure_default_model()
+            emit({"model": DEFAULT_MODEL, "path": str(path)})
+            return 0
+        if getattr(args, "download_model", False) and (args.destination is not None
+                or args.command == "stage" or (args.profile not in {"audio", "video"}
+                and not getattr(args, "youtube_audio_fallback", False))):
+            raise CoreError("--download-model requires explicit local audio/video or YouTube audio fallback")
         if args.command == "completion":
             if args.destination is not None or args.collection is not None:
                 raise CoreError("completion does not select a destination or collection")
@@ -659,13 +999,15 @@ def main(argv: list[str] | None = None) -> int:
             raise CoreError("this command does not accept --collection")
         if args.command == "serve":
             from .server.runtime import serve
-            serve(args.installation,args.port,lan=args.lan,authentication=args.auth)
+            serve(args.installation,args.port,lan=args.lan,authentication=args.auth,
+                  auto_download_models=not args.no_auto_download_models)
             return 0
         if args.command == "inspect":
-            packet = produce(file_request(args.input.expanduser().absolute(), args.profile, (), False,
-                                          preserve_layout=args.preserve_layout, page_markers=args.page_markers,
-                                          language=args.language, transcription_model=args.transcription_model,
-                                          continuous_context=args.continuous_context))
+            with model_download_consent(lambda: _approve_model_download(args.download_model)):
+                packet = produce(file_request(args.input.expanduser().absolute(), args.profile, (), False,
+                                              preserve_layout=args.preserve_layout, page_markers=args.page_markers,
+                                              language=args.language, transcription_model=args.transcription_model,
+                                              continuous_context=args.continuous_context))
             if isinstance(packet, tuple):
                 raise CoreError("inspect is for single local document or image representations")
             structure = next((json.loads(a.data) for a in packet.assets if a.role == "structure"), None)
@@ -684,13 +1026,21 @@ def main(argv: list[str] | None = None) -> int:
             emit({"installation_id": installation.id, "state": str(installation.state),
                   "library": str(installation.library)})
             return 0
+        if metadata_read_command(args):
+            with open_read_snapshot(args.installation) as (installation,db):
+                return execute_metadata_read(Library(installation,db),args)
         try:
             with open_installation(args.installation) as (installation, db):
-                return execute(Library(installation,db),args)
+                with model_download_consent(lambda: _approve_model_download(getattr(args, "download_model", False))):
+                    return execute(Library(installation,db),args)
         except WriterActive:
-            if args.command=="transfer":
-                raise CoreError("stop this installation's service before collection transfer")
-            from .server.local import route_cli
+            if args.command in {"transfer","migrate-legacy","backup","cleanup-legacy","prune"}:
+                raise CoreError("stop this installation's service before offline transfer, legacy migration, cleanup or checkpoint")
+            from .server.local import DESCRIPTOR, route_cli
+            if not os.path.lexists(args.installation.expanduser()/DESCRIPTOR):
+                raise CoreError("another local command owns the writer; retry after it finishes (metadata reads remain available); no local fallback")
+            if listed_urls is not None:
+                return route_cli(args.installation, argv, listed_urls=listed_urls)
             return route_cli(args.installation,argv)
     except (CoreError, ValueError, OSError, sqlite3.Error) as exc:
         print(f"doc: {exc}", file=sys.stderr)

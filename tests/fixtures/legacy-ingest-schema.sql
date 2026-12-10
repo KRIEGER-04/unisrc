@@ -1,0 +1,16 @@
+CREATE TABLE ingest_files (kind TEXT NOT NULL,sha256 TEXT NOT NULL,raw_path TEXT NOT NULL,original_path TEXT,processed_at TEXT,processor TEXT,error TEXT,output_path TEXT,source_id TEXT,failure_count INTEGER NOT NULL DEFAULT 0,failure_class TEXT,last_failed_at TEXT,raw_root TEXT,raw_relpath TEXT,PRIMARY KEY(kind,sha256));
+CREATE TABLE tweets (fingerprint TEXT PRIMARY KEY,author TEXT,handle TEXT,timestamp_iso TEXT,timestamp_raw TEXT,text TEXT NOT NULL,relation TEXT,context_note TEXT,media_json TEXT,quoted_tweet_json TEXT,is_partial INTEGER NOT NULL DEFAULT 0,first_seen_at TEXT NOT NULL,updated_at TEXT NOT NULL,conversation_json TEXT,author_key TEXT);
+CREATE TABLE tweet_sources (fingerprint TEXT NOT NULL,screenshot_sha256 TEXT NOT NULL,source_path TEXT NOT NULL,PRIMARY KEY(fingerprint,screenshot_sha256));
+CREATE TABLE tweet_catalog (note_path TEXT PRIMARY KEY,author TEXT,handle TEXT,year TEXT NOT NULL,display_date TEXT NOT NULL,source_kind TEXT NOT NULL,tweet_url TEXT,text TEXT,author_key TEXT);
+CREATE TABLE tweet_note_index (note_path TEXT PRIMARY KEY,mtime_ns INTEGER NOT NULL,size_bytes INTEGER NOT NULL,source_kind TEXT NOT NULL,author TEXT,handle TEXT,timestamp_minute TEXT,timestamp_date TEXT,year TEXT NOT NULL,sortkey TEXT NOT NULL,display_date TEXT NOT NULL,tweet_url TEXT,status_id TEXT,text TEXT,indexed_at TEXT NOT NULL,author_key TEXT);
+CREATE TABLE tweet_screenshot_duplicates (screenshot_sha256 TEXT PRIMARY KEY,note_path TEXT NOT NULL,match_reason TEXT NOT NULL,similarity REAL NOT NULL,matched_at TEXT NOT NULL);
+CREATE TABLE author_source_index (note_path TEXT PRIMARY KEY,mtime_ns INTEGER NOT NULL,size_bytes INTEGER NOT NULL,source_kind TEXT NOT NULL,author_key TEXT,author_display TEXT,author_handle TEXT,title TEXT NOT NULL,source_url TEXT,source_date TEXT,resolution_method TEXT,confidence REAL,indexed_at TEXT NOT NULL);
+CREATE TABLE note_tags (note_path TEXT NOT NULL,tag TEXT NOT NULL,origin TEXT NOT NULL DEFAULT 'markdown',PRIMARY KEY(note_path,tag));
+CREATE TABLE raw_source_index (category TEXT NOT NULL,root_name TEXT NOT NULL,relpath TEXT NOT NULL,size_bytes INTEGER NOT NULL,mtime_ns INTEGER NOT NULL,sha256 TEXT NOT NULL,indexed_at TEXT NOT NULL,PRIMARY KEY(category,root_name,relpath));
+CREATE TABLE tweet_live_captures (sha256 TEXT PRIMARY KEY,source_path TEXT NOT NULL,status_id TEXT NOT NULL,author_key TEXT,timestamp_minute TEXT,timestamp_date TEXT,text TEXT);
+CREATE TABLE tweet_note_fingerprints (note_path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL);
+CREATE TABLE tweet_capture_refs (note_path TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(note_path,name));
+CREATE TABLE tweet_source_links (screenshot_sha256 TEXT NOT NULL,source_path TEXT NOT NULL,note_path TEXT NOT NULL,match_reason TEXT NOT NULL,similarity REAL NOT NULL,PRIMARY KEY(screenshot_sha256,note_path));
+CREATE TABLE tweet_aliases (alias_path TEXT PRIMARY KEY,canonical_path TEXT NOT NULL,reason TEXT NOT NULL);
+CREATE TABLE tweet_evidence (source_kind TEXT NOT NULL,source_id TEXT NOT NULL,source_path TEXT NOT NULL,note_path TEXT NOT NULL,PRIMARY KEY(source_kind,source_id,note_path));
+CREATE TABLE tweet_registry_meta (key TEXT PRIMARY KEY,value TEXT NOT NULL);

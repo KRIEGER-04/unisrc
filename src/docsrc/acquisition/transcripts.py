@@ -1,7 +1,7 @@
 """Typed media adapters around the extracted native caption and Whisper functions."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import lru_cache
 import json
@@ -20,7 +20,7 @@ from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, D
 from .documents import subtitles, _timestamp
 from .media_native import (
     CAPTION_LANGUAGE, NoCaptionTrack, canonical_video_url,
-    choose_caption, download_caption, transcribe_file, video_id, youtube_metadata,
+    choose_caption, download_caption, download_audio, transcribe_file, video_id, youtube_metadata,
 )
 from .native_io import bounded_stdout, conversion_budget, require, sha256_file
 from .render import markdown_text
@@ -119,11 +119,14 @@ def youtube(request: AcquisitionRequest) -> DocumentPacket:
 
             metadata = youtube_metadata(origin, runner=runner)
             selected = choose_caption(metadata, language)
-            if selected is None:
-                raise NoCaptionTrack("no matching YouTube captions; audio was not downloaded")
-            kind, actual_language = selected
-            path = download_caption(origin, selected, scratch, runner=runner)
-            raw = read_regular(path, MAX_CAPTION_BYTES)
+            if selected is not None:
+                kind, actual_language = selected
+                path = download_caption(origin, selected, scratch, runner=runner)
+                raw = read_regular(path, MAX_CAPTION_BYTES)
+        if selected is None:
+            if request.youtube_audio_fallback:
+                return _youtube_audio(request, metadata)
+            raise NoCaptionTrack("no matching YouTube captions; audio was not downloaded (enable --youtube-audio-fallback explicitly)")
         track = Artifact("caption", "creator.vtt" if kind == "manual" else "automatic.vtt", "text/vtt", raw)
         tracks = (track,)
         provenance = "retrieved"
@@ -152,6 +155,57 @@ def youtube(request: AcquisitionRequest) -> DocumentPacket:
                           (heading + body).encode(), (*tracks, info), "transcript",
                           Provenance("native-youtube-captions", datetime.now(timezone.utc),
                                      f"{provenance}; {kind_label}; language={actual_language}"))
+
+
+def _youtube_audio(request: AcquisitionRequest, metadata: dict) -> DocumentPacket:
+    """Use the original local Whisper path only after definitive missing captions."""
+    assert request.locator is not None
+    origin = canonical_video_url(request.locator)
+    sid = video_id(origin)
+    duration = metadata.get("duration")
+    if isinstance(duration, (int, float)) and duration > MAX_AUDIO_SECONDS:
+        raise CoreError("YouTube audio exceeds the decoded duration budget")
+    require("mlx_whisper", "Install mlx-whisper for local YouTube audio fallback.")
+    require("ffmpeg", "Install FFmpeg for local YouTube audio fallback.")
+    require("ffprobe", "Install FFmpeg for local YouTube audio fallback.")
+    # Provision only after the absence of a matching track is established.
+    local_model(request.transcription_model)
+    with tempfile.TemporaryDirectory(prefix="docsrc-youtube-audio-") as folder, conversion_budget(900):
+        scratch = Path(folder)
+        def runner(argv: list[str], *, capture: bool = False):
+            data = bounded_stdout(argv, timeout=900, limit=MAX_CAPTION_BYTES,
+                                  env=dict(os.environ, YTDLP_NO_PLUGINS="1"),
+                                  cwd=scratch, watch_directory=scratch, file_budget=MAX_ARTIFACT_BYTES)
+            return subprocess.CompletedProcess(argv, 0, data.decode("utf-8", "replace") if capture else None, "")
+        path = download_audio(origin, scratch, MAX_ARTIFACT_BYTES, runner=runner)
+        media = "audio/mp4" if path.suffix == ".m4a" else "audio/webm"
+        audio = Artifact("original", path.name, media, read_regular(path, MAX_ARTIFACT_BYTES))
+    local = AcquisitionRequest(profile="audio", file=audio,
+                               language=caption_language(request).split("-")[0],
+                               transcription_model=request.transcription_model,
+                               continuous_context=request.continuous_context)
+    packet = transcribe(local, "audio")
+    title = _safe_metadata(metadata.get("title"), 4096) or f"YouTube video {sid}"
+    channel = _safe_metadata(metadata.get("channel") or metadata.get("uploader"), 512)
+    upload_date = metadata.get("upload_date")
+    try:
+        published = datetime.strptime(upload_date, "%Y%m%d").date().isoformat() if isinstance(upload_date, str) else None
+    except ValueError:
+        published = None
+    header = (f"**YouTube audio fallback:** No matching {markdown_text(caption_language(request))} caption track. "
+              f"Audio-only stream transcribed locally; no visual analysis. [View source]({origin})\n\n")
+    info = _json_artifact("youtube-audio-info.json", "provenance", {
+        "video_id": sid, "source_url": origin, "reason": "no_matching_caption_track",
+        "requested_caption_language": caption_language(request), "audio_sha256": audio.digest,
+        "title": title, "channel": channel, "published_at": published,
+    })
+    return replace(packet, identity=SourceIdentity("youtube_video", sid),
+                   metadata=DocumentMetadata(title, source_url=origin, authors=(channel,) if channel else (),
+                                             published_at=published),
+                   markdown=header.encode() + packet.markdown,
+                   assets=(*packet.assets, info),
+                   provenance=Provenance("native-youtube-whisper", datetime.now(timezone.utc),
+                                         packet.provenance.detail))
 
 
 @dataclass(frozen=True)
@@ -183,13 +237,18 @@ def _model_digest(files: tuple[tuple[Path, tuple[int, ...]], ...]) -> str:
 
 def local_model(requested: str | None = None) -> LocalModel:
     location = os.environ.get("DOCSRC_WHISPER_MODEL")
-    if not location:
-        raise CoreError("configure DOCSRC_WHISPER_MODEL with a locally installed MLX Whisper model directory")
-    path = Path(location).expanduser()
+    if location:
+        path = Path(location).expanduser()
+    else:
+        from .model_download import DEFAULT_MODEL, ensure_default_model
+        if requested is not None and requested != DEFAULT_MODEL:
+            raise CoreError("requested transcription model is not configured")
+        path = ensure_default_model()
+        default_name = DEFAULT_MODEL
     if not path.is_absolute() or not path.is_dir():
-        raise CoreError("Whisper model must be an existing absolute local directory; model downloads are disabled")
+        raise CoreError("Whisper model must be an existing absolute local directory; use doc model prepare for the default")
     path = path.resolve()
-    name = os.environ.get("DOCSRC_WHISPER_MODEL_ID") or path.name
+    name = (os.environ.get("DOCSRC_WHISPER_MODEL_ID") or path.name) if location else default_name
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name):
         raise CoreError("configure a valid DOCSRC_WHISPER_MODEL_ID")
     if requested is not None and requested != name:
@@ -262,7 +321,7 @@ def _decode_audio(source: Path, target: Path, profile: str) -> float:
         "-c:a", "pcm_s16le", "-f", "wav", "-t", str(MAX_AUDIO_SECONDS + 1),
         "-fs", str(MAX_WAV_BYTES), "-y", str(target),
     ], timeout=180, limit=1024*1024, watch_directory=source.parent,
-       file_budget=MAX_ARTIFACT_BYTES + MAX_WAV_BYTES)
+       file_budget=source.stat().st_size + MAX_WAV_BYTES)
     try:
         with wave.open(str(target), "rb") as wav:
             if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or wav.getframerate() != SAMPLE_RATE:
@@ -319,7 +378,7 @@ def transcribe(request: AcquisitionRequest, profile: str) -> DocumentPacket:
         def runner(argv: list[str], *, capture: bool = False):
             output = bounded_stdout(argv, timeout=1800, limit=MAX_ARTIFACT_BYTES,
                                     env=env, cwd=scratch, watch_directory=scratch,
-                                    file_budget=MAX_ARTIFACT_BYTES * 2 + MAX_WAV_BYTES)
+                                    file_budget=len(original.data) + MAX_ARTIFACT_BYTES + MAX_WAV_BYTES)
             return subprocess.CompletedProcess(argv, 0, output.decode("utf-8", "replace") if capture else None, "")
 
         path = transcribe_file(audio, scratch, model=str(model.path), language=language,

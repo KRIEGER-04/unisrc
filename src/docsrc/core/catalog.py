@@ -26,6 +26,9 @@ KINDS = SX_KINDS
 def classify_packet(packet: DocumentPacket, namespace: str) -> str:
     if namespace in {"tweet_status", "tweet_screenshot"}:
         return "tweet"
+    legacy_kind=packet.provenance.producer.removeprefix("legacy-ingest-")
+    if packet.provenance.producer.startswith("legacy-ingest-") and legacy_kind in {"website","document","book","clipping","image","transcript"}:
+        return legacy_kind
     if namespace in {"web", "reddit_post"}:
         return "website"
     if namespace in {"pubmed", "doi"}:
@@ -231,6 +234,8 @@ class Catalog:
     def rebuild(self, actor: Actor, collection: str = "reference") -> dict:
         actor.require(collection,save=True)
         self.library.recover()
+        from .author_views import invalidate, refresh_enabled
+        invalidate(self.library,collection)
         result={"indexed":0,"issues":[]}
         rows=self.db.execute("""SELECT s.id AS source_id,v.id AS version_id,v.kind,v.metadata,
                               t.author_key FROM sources s JOIN versions v ON v.id=s.current_version_id
@@ -249,6 +254,7 @@ class Catalog:
             with self.db:
                 write_projection(self.db,projection)
             result["indexed"]+=1
+        refresh_enabled(self.library,collection)
         return result
 
     def authors(self, actor: Actor, collection: str = "reference") -> dict:

@@ -22,6 +22,17 @@ def fingerprint(value: object) -> str:
     return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
 
 
+def vision_models(value: str) -> tuple[str, ...]:
+    """An explicit ordered chain authorizes at most one call per listed model."""
+    models = tuple(value.split(","))
+    if (not 1 <= len(models) <= 3 or len(set(models)) != len(models)
+            or any(not (re.fullmatch(r"[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.:+-]{1,120}", model)
+                        or re.fullmatch(r"codex(?::[A-Za-z0-9_.-]{1,120})?",model))
+                   for model in models)):
+        raise ValueError("select provider/model, codex[:MODEL], or up to three distinct comma-separated choices")
+    return models
+
+
 class AdmissionPolicy(StrEnum):
     STAGE = "stage"
     AUTO_SAVE = "auto_save"
@@ -96,7 +107,7 @@ _MEDIA_SUFFIX = {
     "image/webp": ".webp", "image/avif": ".avif", "image/heic": ".heic",
     "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
     "video/x-matroska": ".mkv", "video/x-msvideo": ".avi", "audio/mpeg": ".mp3",
-    "audio/mp4": ".m4a", "audio/wav": ".wav", "audio/flac": ".flac",
+    "audio/mp4": ".m4a", "audio/webm": ".webm", "audio/wav": ".wav", "audio/flac": ".flac",
     "audio/aac": ".aac", "audio/ogg": ".ogg", "audio/opus": ".opus",
     "audio/aiff": ".aiff", "audio/x-caf": ".caf", "text/vtt": ".vtt",
 }
@@ -170,6 +181,7 @@ class AcquisitionRequest:
     tweet_media: str = "all"
     tweet_image_max_bytes: int = 25 * 1024 * 1024
     tweet_video_max_bytes: int = 25 * 1024 * 1024
+    youtube_audio_fallback: bool = False
 
     def __post_init__(self) -> None:
         if (self.locator is None) == (self.file is None):
@@ -192,8 +204,8 @@ class AcquisitionRequest:
         object.__setattr__(self, "tags", tuple(dict.fromkeys(t for value in self.tags if (t := normalize_user_tag(value)))))
         if len(self.evidence) + len(self.observation_assets) > 63 or not all(isinstance(a, Artifact) for a in (*self.evidence, *self.observation_assets)):
             raise ValueError("invalid acquisition evidence")
-        if self.vision_model is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:+-]{1,120}", self.vision_model):
-            raise ValueError("vision model must be an explicit provider/model name")
+        if self.vision_model is not None:
+            vision_models(self.vision_model)
         if self.language is not None and not re.fullmatch(r"[A-Za-z]{2,32}(?:[- ][A-Za-z0-9]{1,32}){0,3}", self.language):
             raise ValueError("invalid language option")
         if self.episode is not None and (not self.episode.strip() or len(self.episode.encode()) > 2048 or any(ord(c) < 32 for c in self.episode)):
@@ -204,5 +216,5 @@ class AcquisitionRequest:
                 or any(type(n) is not int or not 1 <= n <= 25*1024*1024
                        for n in (self.tweet_image_max_bytes,self.tweet_video_max_bytes))):
             raise ValueError("invalid tweet media policy or per-file byte limit")
-        if not all(isinstance(flag, bool) for flag in (self.reprocess, self.preserve_layout, self.page_markers, self.sections, self.continuous_context, self.podcast_transcript,self.tweet_thread)):
+        if not all(isinstance(flag, bool) for flag in (self.reprocess, self.preserve_layout, self.page_markers, self.sections, self.continuous_context, self.podcast_transcript,self.tweet_thread,self.youtube_audio_fallback)):
             raise ValueError("invalid acquisition option")

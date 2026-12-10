@@ -367,7 +367,7 @@ async function review(id) {
     button(panel,action[0].toUpperCase()+action.slice(1),async()=>{
       if(action==="discard"&&!confirm("Permanently discard this private candidate?"))return;
       const hosted=action==="acquire"&&!!item.input?.vision_model;
-      if(hosted&&!confirm("Authorize the configured hosted vision call for this candidate?"))return;
+      if(hosted&&!confirm("Authorize hosted vision for this candidate (one paid call per configured model, including fallbacks)?"))return;
       await reviewAction(item,action,hosted,key);
       await list();field("status").textContent="Review action completed: "+action;
     });

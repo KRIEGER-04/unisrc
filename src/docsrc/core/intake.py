@@ -61,6 +61,7 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
         raise Conflict("request ID already binds a supplied packet")
     from docsrc.acquisition.identity_hint import acquisition_identity
     hint = acquisition_identity(request)
+    existing = None
     if command.resave_of is not None and (multiple or hint is None):
         raise CoreError("explicit re-save requires a single known identity or finalized packet")
     if hint is not None:
@@ -99,6 +100,19 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
                                              cached["version_id"], SourceIdentity(cached["observed_namespace"],
                                                                                 cached["observed_external_id"]),
                                              observation_assets=request.observation_assets)
+    # A legacy-adopted native identity is already saved, even though it
+    # predates the acquisition cache. Reuse the verified current version
+    # for default same-identity retrieval only; explicit processing options
+    # and reprocess requests continue through the native producer.
+    if (existing is not None and not multiple and not request.reprocess
+            and command.resave_of is None and hint.namespace=="tweet_status"
+            and not request.tags and not request.evidence and request.tweet_media=="all"
+            and request.tweet_thread and request.tweet_image_max_bytes==25*1024*1024
+            and request.tweet_video_max_bytes==25*1024*1024 and request.vision_model is None
+            and db.execute("SELECT 1 FROM artifacts WHERE version_id=? AND role='legacy_representation'",
+                           (existing["current_version_id"],)).fetchone()):
+        return library.reuse_acquisition(actor,command.collection,command.request_id,binding,
+                                         existing["current_version_id"],hint,observation_assets=request.observation_assets)
     if request.vision_model is not None:
         with db:
             db.execute("UPDATE acquisition_requests SET vision_attempted=1 WHERE actor=? AND collection=? AND id=?", args)
@@ -111,6 +125,17 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
         raise CoreError(f"retrieval or extraction I/O failed before save: {failure_detail(exc)}") from exc
     if profile in {"audio", "video"} and acquisition_cache_key(request, profile) != cache_key:
         raise CoreError("configured transcription processor changed before save")
+    if profile == "youtube" and request.youtube_audio_fallback:
+        final_cache_key = acquisition_cache_key(request, profile)
+        if cache_key is not None and final_cache_key != cache_key:
+            raise CoreError("configured transcription processor changed before save")
+        if cache_key is None and final_cache_key is not None:
+            # The explicitly approved first-use download happened during the
+            # fallback. Bind the acquired output to the installed model.
+            require_cache(db, command.collection, final_cache_key, resave_of=command.resave_of)
+            with db:
+                db.execute("UPDATE acquisition_requests SET cache_key=? WHERE actor=? AND collection=? AND id=?",
+                           (final_cache_key, *args))
     if isinstance(packet, tuple):
         if not multiple:
             raise CoreError("unexpected multi-document result")

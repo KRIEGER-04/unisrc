@@ -85,12 +85,15 @@ def withdraw(library: Library, actor: Actor, source_id: str, expected_version: s
         return {"source_id":source_id,"status":"withdrawn","version_id":expected_version}
     if source["visibility"]!="active" or _blockers(library,collection):
         raise Conflict("settle unfinished operations before withdrawal")
+    from .author_views import invalidate, refresh_enabled
+    invalidate(library,collection,source_id=source_id)
     with library.db:
         # Historical receipts and exact bytes remain, but normal reads are fenced.
         for row in library.db.execute("SELECT id FROM versions WHERE source_id=?",(source_id,)).fetchall():
             _event(library,collection,source_id,row["id"],"withdraw")
         library.db.execute("UPDATE sources SET visibility='withdrawn' WHERE id=?",(source_id,))
         clear_projection(library.db,source_id)
+    refresh_enabled(library,collection)
     return {"source_id":source_id,"status":"withdrawn","version_id":expected_version}
 
 
@@ -224,6 +227,9 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
     for row in owners:
         paths.setdefault(row["path"],[]).append(dict(row))
     files=[]
+    from .library import legacy_owned_path
+    adopted=bool(db.execute("""SELECT 1 FROM artifacts a JOIN versions v ON v.id=a.version_id
+                              WHERE v.source_id=? AND a.role='legacy_representation'""",(source_id,)).fetchone())
     for path,refs in sorted(paths.items()):
         first=refs[0]
         exclusive=all(r["source_id"]==source_id for r in refs)
@@ -236,14 +242,19 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
             if not exclusive or len(refs)!=1:
                 blockers.append("canonical Markdown has conflicting owners: "+path)
             parts=path_parts(path)
-            if (len(parts)!=4 or parts[0]!=collection or parts[2]!=source_id or
-                    parts[3] not in {"document.md",".version-"+first["owner"]+".md"}):
+            native=(len(parts)==4 and parts[0]==collection and parts[2]==source_id
+                    and parts[3] in {"document.md",".version-"+first["owner"]+".md"})
+            legacy=(adopted and legacy_owned_path(collection,path)
+                    and parts[-1].lower().endswith(".md")
+                    and (not parts[-1].startswith(".") or parts[-1]==".version-"+first["owner"]+".md"))
+            if not (native or legacy):
                 blockers.append("unexpected canonical Markdown path: "+path)
         else:
             parts=path_parts(path)
-            if len(parts)!=4 or parts[:3]!=(".docsrc","assets",collection) or not re.fullmatch(
-                    re.escape(first["sha256"])+r"(?:\.[a-z0-9]+)?",parts[3]):
-                blockers.append("unexpected content-addressed artifact path: "+path)
+            native=(len(parts)==4 and parts[:3]==(".docsrc","assets",collection) and re.fullmatch(
+                    re.escape(first["sha256"])+r"(?:\.[a-z0-9]+)?",parts[3]))
+            if not native and not legacy_owned_path(collection,path):
+                blockers.append("unexpected registered artifact path: "+path)
     groups=[]
     group_keys=sorted({(r["actor"],r["parent_id"]) for r in requests if r["parent_id"]})
     for actor_id,parent in group_keys:
@@ -278,12 +289,18 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
     if not versions or notes!={v["id"] for v in versions}:
         blockers.append("incomplete canonical version manifest")
     from .delivery import deletion_inventory
+    from .author_views import check_inventory
+    try:
+        generated_views=check_inventory(library,collection)
+    except (CoreError,OSError,ValueError) as exc:
+        generated_views=[]
+        blockers.append("author-view invalidation blocked: "+str(exc))
     plan={"installation_id":library.installation.id,"collection":collection,"source_id":source_id,
           "consumer_deliveries":deletion_inventory(db,collection,source_id),
           "visibility":source["visibility"],"current_version_id":source["current_version_id"],
           "versions":versions,"requests":requests,"groups":groups,"candidates":candidates,
           "staging_directories":dirs,"identity_digests":sorted(identity_digest(i) for i in identities),
-          "files":files,"blockers":sorted(set(blockers))}
+          "files":files,"generated_views_to_invalidate":generated_views,"blockers":sorted(set(blockers))}
     return {**plan,"digest":fingerprint(plan),"can_delete":not blockers}
 
 
@@ -314,6 +331,8 @@ def delete(library: Library, actor: Actor, source_id: str, digest: str, collecti
         raise Conflict("deletion plan is stale; inspect a new plan")
     if not plan["can_delete"]:
         raise Conflict("deletion has blockers; resolve them and inspect a new plan")
+    from .author_views import invalidate
+    invalidate(library,collection,source_id=source_id)
     operation=uuid4().hex
     with db:
         db.execute("INSERT INTO deletion_operations VALUES (?,?,?,?,'pending',?,?,?,NULL)",
@@ -477,6 +496,8 @@ def _finish(library: Library, operation) -> None:
     except (OSError,CoreError) as exc:
         raise IntegrityError("deletion remains fenced; inspect original/quarantine files: "+str(exc)) from exc
     _purge_registry(library,operation,plan)
+    from .author_views import refresh_enabled
+    refresh_enabled(library,operation["collection"])
 
 
 def recover_deletions(library: Library) -> None:

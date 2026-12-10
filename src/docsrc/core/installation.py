@@ -20,6 +20,8 @@ from .schema import SCHEMA, SCHEMA_VERSION
 
 
 def default_state() -> Path:
+    if override:=os.environ.get("DOCSRC_INSTALLATION"):
+        return Path(override).expanduser()
     if sys.platform == "darwin":
         return Path.home() / "Library/Application Support/Docsrc"
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "docsrc"
@@ -122,6 +124,15 @@ class Installation:
             raise Conflict("library belongs to another installation")
 
 
+def require_migration_ready(installation: Installation) -> None:
+    """Fence ordinary CLI/service activity until vault adoption is verified."""
+    pending = installation.state / "legacy-adoption-pending.json"
+    complete = installation.state / "legacy-adoption-reference.json"
+    legacy = installation.library / "reference/.ingest/index.sqlite"
+    if os.path.lexists(pending) or (os.path.lexists(legacy) and not os.path.lexists(complete)):
+        raise Conflict("legacy vault adoption is incomplete; use migrate-legacy --in-place")
+
+
 def marker_bytes(id: str) -> bytes:
     return (json.dumps({"installation_id": id}, sort_keys=True) + "\n").encode()
 
@@ -211,3 +222,39 @@ def open_installation(state: Path) -> Iterator[tuple[Installation, sqlite3.Conne
             yield installation, db
         finally:
             db.close()
+
+
+@contextmanager
+def open_read_snapshot(state: Path) -> Iterator[tuple[Installation, sqlite3.Connection]]:
+    """Read committed WAL metadata without acquiring or competing for the writer.
+
+    No immutable mode (it would omit WAL commits), recovery, file mutation,
+    registry initialization, or sharing of SQLite connections across threads.
+    Callers must restrict themselves to read-only commands and not treat
+    this as a consistent snapshot of concurrently replaced corpus files.
+    """
+    state=normalized_root(state)
+    checked_dir(state)
+    path=state/"registry.sqlite3"
+    if state.stat().st_uid!=os.getuid() or state.stat().st_mode&0o077:
+        raise CoreError("state directory must be private and owned by the current user")
+    info=path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o077:
+        raise IntegrityError("registry must be a private regular file")
+    db=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=2)
+    db.row_factory=sqlite3.Row
+    try:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA busy_timeout=2000")
+        db.execute("BEGIN")
+        if db.execute("PRAGMA user_version").fetchone()[0]!=SCHEMA_VERSION:
+            raise CoreError("unsupported registry schema version")
+        row=db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
+        if row is None or not row["bound"]:
+            raise CoreError("installation is not initialized; run doc init")
+        installation=Installation(row["id"],state,Path(row["library"]))
+        installation.verify_binding()
+        yield installation,db
+    finally:
+        db.close()

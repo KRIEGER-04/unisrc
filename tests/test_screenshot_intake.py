@@ -234,6 +234,38 @@ class ScreenshotIntakeTest(unittest.TestCase):
             self.assertIn(b"Visible excerpt", lib.read_markdown(LOCAL_OWNER, saved.source_id))
             transport.assert_called_once()
 
+    def test_explicit_model_chain_fallback_and_replay(self):
+        response = vision_response({"scene": "conversation", "tweets": [post()]})
+        chain = MODEL + ",fixture/fallback"
+        command = self.image_request("fallback", png(45), model=chain)
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            with patch("docsrc.acquisition.images._hosted_response",
+                       side_effect=[b'{"choices":[]}', response]) as transport:
+                saved = acquire(lib, LOCAL_OWNER, command)
+                self.assertEqual(acquire(lib, LOCAL_OWNER, command), saved)
+                self.assertEqual([json.loads(c.args[0].data)["model"] for c in transport.call_args_list],
+                                 [MODEL, "fixture/fallback"])
+            receipt = saved.items[0]
+            audit = json.loads(lib.read_artifact(LOCAL_OWNER, receipt.source_id, receipt.version_id,
+                                                "vision_attempts", "vision-chain.json"))
+            self.assertEqual(audit["attempts"][-1]["model"], "fixture/fallback")
+            self.assertEqual(audit["attempts"][-1]["outcome"], "accepted")
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, receipt.source_id, receipt.version_id,
+                                              "vision_response", "vision-" + sha256(response) + ".json"), response)
+
+    def test_explicit_model_chain_does_not_fall_back_after_uncertain_transport(self):
+        command = self.image_request("chain-timeout", png(46), model=MODEL + ",fixture/fallback")
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            with patch("docsrc.acquisition.images._hosted_response",
+                       side_effect=TimeoutError("lost response")) as transport:
+                with self.assertRaises(CoreError):
+                    acquire(lib, LOCAL_OWNER, command)
+                with self.assertRaisesRegex(CoreError, "new request ID"):
+                    acquire(lib, LOCAL_OWNER, command)
+                transport.assert_called_once()
+
     def test_vision_uncertain_attempt_does_not_repeat_paid_call(self):
         command = self.image_request("bad", png(31))
         with open_installation(self.state) as (i, db):

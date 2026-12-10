@@ -13,8 +13,6 @@ import stat
 from typing import Iterator
 
 from .commands import IntegrityError
-from .filesystem import MAX_MANAGED_BYTES
-
 
 @contextmanager
 def directory(root: Path, parts: tuple[str,...]) -> Iterator[int]:
@@ -48,7 +46,7 @@ def exists(fd: int, name: str) -> bool:
 
 
 def verify_at(fd: int, name: str, digest: str, size: int, *, exclusive: bool = False) -> None:
-    if not 0<=size<=MAX_MANAGED_BYTES:
+    if type(size) is not int or size < 0:
         raise IntegrityError("invalid deletion manifest size")
     handle = os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
     with os.fdopen(handle,"rb") as stream:
