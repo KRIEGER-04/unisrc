@@ -169,11 +169,20 @@ class Inventory:
         self.vault=vault
         self.reference_snapshot=reference_snapshot
         self.actual_paths=defaultdict(list)
+        self.evidence_by_hash=defaultdict(list)
         if reference_snapshot is not None:
             for rel,entry in reference_snapshot["entries"].items():
                 if entry["kind"]=="file":
                     value="reference/"+rel
                     self.actual_paths[unicodedata.normalize("NFC",value).casefold()].append(value)
+                    parts=PurePosixPath(rel).parts
+                    # Never search private notes, canonical source Markdown,
+                    # configuration or arbitrary historical cache records.
+                    # Verified raw/media files and historical backup copies
+                    # may supply exact bytes for a stale evidence locator.
+                    if (parts[:2]==(".ingest","backups") or
+                            parts[0]!=".ingest" and any(x in {"raw","assets","media"} for x in parts[:-1])):
+                        self.evidence_by_hash[entry["sha256"]].append(value)
         self.rows=rows
         self.external=external
         self.roots=(vault,*external.values())
@@ -345,7 +354,41 @@ class Inventory:
                 return kind
         return "document"
 
-    def logical_raw(self,kind,name,rel):
+    def evidence_file(self,path,expected=None,recovered=None):
+        path=path.expanduser().absolute()
+        if ".." in path.parts or not any(_under(path,root) for root in self.roots):
+            raise ValueError("evidence path outside approved roots: "+repr(str(path)))
+        original=path
+        if _under(path,self.vault/"reference"):
+            path=self.vault/self.actual_reference_path(path.relative_to(self.vault).as_posix())
+        try:
+            return _safe_file(path,self.roots)
+        except FileNotFoundError as exc:
+            # A missing file is different from a hash mismatch or unsafe
+            # symbolic path. Never mask either with an alternative copy.
+            if not self.reference_snapshot or not isinstance(expected,str) or not DIGEST.fullmatch(expected):
+                raise
+            for parent in (path,*path.parents):
+                if parent.is_symlink():
+                    raise ValueError("symbolic evidence locator: "+repr(str(original))) from exc
+            candidates=self.evidence_by_hash.get(expected,[])
+            # Prefer existing active raw/asset paths over historical backups.
+            # Every candidate has the same SHA-256; verify its bytes again.
+            choices=sorted(set(candidates),key=lambda x: (x.startswith("reference/.ingest/"),
+                       Path(x).suffix.casefold()!=original.suffix.casefold(),x))
+            if not choices:
+                raise Conflict("missing legacy evidence: "+repr(str(original))+"; sha256="+expected+
+                               "; no exact copy in inventoried vault raw/assets/backups") from exc
+            result=_safe_file(self.vault/choices[0],self.roots)
+            if sha256(read_regular(result,artifact_limit()))!=expected:
+                raise Conflict("recovered evidence changed after inventory: "+str(result))
+            if recovered is not None:
+                item={"recorded_path":str(original),"resolved_path":str(result),"sha256":expected}
+                if item not in recovered:
+                    recovered.append(item)
+            return result
+
+    def logical_raw(self,kind,name,rel,expected=None,recovered=None):
         if name=="vault":
             sub=RAW_DIR.get({"books":"book","documents":"document"}.get(kind,kind))
             if not sub:
@@ -355,11 +398,11 @@ class Inventory:
             base=self.external.get(name)
             if base is None:
                 raise ValueError("configure external raw root: "+str(name))
-        return _safe_file(base/_relative(rel),self.roots)
+        return self.evidence_file(base/_relative(rel),expected,recovered)
 
-    def raw_path(self,kind,row):
+    def raw_path(self,kind,row,recovered=None):
         if row.get("raw_root") and row.get("raw_relpath"):
-            return self.logical_raw(kind,row["raw_root"],row["raw_relpath"])
+            return self.logical_raw(kind,row["raw_root"],row["raw_relpath"],row.get("sha256"),recovered)
         value=row.get("raw_path")
         if not value:
             raise ValueError("missing raw locator")
@@ -367,9 +410,9 @@ class Inventory:
             return None
         if ":" in value and not value.startswith("/"):
             name,rel=value.split(":",1)
-            return self.logical_raw(kind,name,rel)
+            return self.logical_raw(kind,name,rel,row.get("sha256"),recovered)
         p=Path(value).expanduser()
-        return _safe_file(p if p.is_absolute() else self.vault/_relative(value),self.roots)
+        return self.evidence_file(p if p.is_absolute() else self.vault/_relative(value),row.get("sha256"),recovered)
 
     def note_file(self,rel):
         p=_safe_file(self.vault/_relative(self.actual_reference_path(rel)),(self.vault,))
@@ -422,11 +465,9 @@ class Inventory:
         warnings=[]
         raw_originals=set()
         file_manifest=[]
+        recovered=[]
         def add(path,role,expected=None):
-            path=_safe_file(path,self.roots)
-            if _under(path,self.vault/"reference"):
-                exact=self.actual_reference_path(path.relative_to(self.vault).as_posix())
-                path=_safe_file(self.vault/exact,self.roots)
+            path=self.evidence_file(path,expected,recovered)
             if path in by_path:
                 digest=by_path[path]
                 if expected and digest!=expected:
@@ -458,7 +499,7 @@ class Inventory:
                 try:add(self.note_file(path),"legacy_alias")
                 except (OSError,ValueError,CoreError) as exc:warnings.append("alias note unavailable: "+path)
         for row in group.get("ingest_files",[]):
-            path=self.raw_path(row["kind"],row)
+            path=self.raw_path(row["kind"],row,recovered)
             if path is not None:
                 add(path,"original",row["sha256"])
                 if row["kind"] in {"tweet_screenshot","clipping_image"}:
@@ -466,7 +507,7 @@ class Inventory:
                     if cache.exists():add(cache,"legacy_extraction")
         for row in group.get("raw_source_index",[]):
             try:
-                path=self.logical_raw(row["category"],row["root_name"],row["relpath"])
+                path=self.logical_raw(row["category"],row["root_name"],row["relpath"],row["sha256"],recovered)
                 add(path,"original",row["sha256"])
             except (OSError,CoreError,ValueError):
                 # A secondary inventory path is not necessarily the retained
@@ -492,7 +533,7 @@ class Inventory:
                 raise Conflict("invalid or mismatched legacy live capture reference")
             captures["reference/tweets/raw/"+name]=match[2]
         for relcap,digest in sorted(captures.items()):
-            path=self.vault/_relative(relcap)
+            path=self.evidence_file(self.vault/_relative(relcap),digest,recovered)
             add(path,"legacy_capture",digest)
             payload=json.loads(read_regular(path,artifact_limit()))
             if not isinstance(payload,dict) or payload.get("schema_version")!=1 or not isinstance(payload.get("normalized"),dict):
@@ -659,7 +700,8 @@ class Inventory:
         metadata=DocumentMetadata(title,source_url=url,authors=tuple(dict.fromkeys(x for x in map(_clean,authors) if x)),
                                   published_at=date if date_bounds(date)[0] else None,tags=tuple(dict.fromkeys(tags)))
         evidence={"format":FORMAT,"legacy_note":rel,"legacy_kind":kind,"rows":group,
-                  "files":sorted(file_manifest,key=lambda r:r["path"]),"warnings":sorted(set(warnings))}
+                  "files":sorted(file_manifest,key=lambda r:r["path"]),"warnings":sorted(set(warnings)),
+                  **({"recovered_evidence":sorted(recovered,key=_json)} if recovered else {})}
         assets.append(Artifact("legacy_registry","legacy-evidence.json","application/json",_json(evidence)))
         packet=DocumentPacket(identity,metadata,body.encode("utf-8"),tuple(assets),
                               "transcript" if kind=="transcript" else "image" if kind=="image" else "excerpt" if kind=="clipping" else "partial",
@@ -845,6 +887,7 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
                 key=("adopt-" if in_place else "legacy-")+fingerprint({"vault":str(vault),"note":rel})
                 entry={"note":rel,"identity":identity,"request_id":key,"fingerprint":packet_fingerprint(packet),
                        "files":evidence["files"],"warnings":evidence["warnings"],"kind":inventory.kinds[rel],
+                       **({"recovered_evidence":evidence["recovered_evidence"]} if evidence.get("recovered_evidence") else {}),
                        "assets":len(packet.assets),
                        **({"adoption":_adoption_manifest(adoption)} if in_place else {})}
                 if in_place:
