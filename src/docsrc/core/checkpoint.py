@@ -206,7 +206,23 @@ def _sqlite_copy(db: sqlite3.Connection, path: Path) -> None:
             target.execute("DELETE FROM consumer_credentials")
         # Rebuild pages so deleted credential hashes are not retained in the
         # published backup's free pages. No live DB credentials are changed.
+        # VACUUM can renumber implicit rowids; FTS5 rows are associated with
+        # the catalog's rowid, so retain the source-ID join before vacuum.
+        target.execute("""CREATE TEMP TABLE checkpoint_keywords AS
+            SELECT c.source_id,k.title,k.authors,k.tags,k.body
+            FROM library_catalog c JOIN library_keywords k ON k.rowid=c.rowid""")
+        if (target.execute("SELECT count(*) FROM checkpoint_keywords").fetchone()[0]
+                !=target.execute("SELECT count(*) FROM library_catalog").fetchone()[0]
+                or target.execute("SELECT count(*) FROM checkpoint_keywords").fetchone()[0]
+                !=target.execute("SELECT count(*) FROM library_keywords").fetchone()[0]):
+            raise IntegrityError("catalog keyword projection is incomplete; reconcile before checkpointing")
         target.execute("VACUUM")
+        with target:
+            target.execute("DELETE FROM library_keywords")
+            target.execute("""INSERT INTO library_keywords(rowid,title,authors,tags,body)
+                SELECT c.rowid,k.title,k.authors,k.tags,k.body
+                FROM library_catalog c JOIN checkpoint_keywords k ON k.source_id=c.source_id""")
+        target.execute("DROP TABLE checkpoint_keywords")
         _check_registry(target)
     for suffix in ("-wal","-shm","-journal"):
         if os.path.lexists(Path(str(path)+suffix)):
@@ -329,15 +345,15 @@ def create(library: Library) -> dict:
         _private_files(installation.state,private,dirs)
         folder=_directory(vault,create=True)
         existing=[os.path.lexists(folder/name) for name in (REGISTRY,MANIFEST)]
+        for suffix in ("-wal","-shm","-journal"):
+            if os.path.lexists(folder/(REGISTRY+suffix)):
+                raise Conflict("checkpoint SQLite sidecar exists; close readers and inspect it before retrying")
         if any(existing):
             if not all(existing):
                 raise Conflict("incomplete existing checkpoint; move it aside before retrying")
             prior=_read_manifest(folder/MANIFEST)
             if prior["installation_id"]!=installation.id or _hash_file(folder/REGISTRY)!=prior["registry"]:
                 raise Conflict("existing checkpoint is inconsistent or belongs to another installation; preserve it separately")
-            for suffix in ("-wal","-shm","-journal"):
-                if os.path.lexists(folder/(REGISTRY+suffix)):
-                    raise Conflict("close checkpoint readers and remove no sidecars automatically")
         # Prepare both flushed files before replacing either one. Manifest
         # published last is the commit record. A crash between replacements
         # is detected by its exact DB hash; Git retains prior committed pairs.
@@ -449,6 +465,10 @@ def restore(vault: Path,state: Path,*,confirm: str,private_state: Path|None=None
         fsync_dir(state.parent)
     installation=Installation(value["installation_id"],state,vault)
     installation.verify_binding()
+    # Git does not retain empty collection directories. Recreate these
+    # harmless infrastructure directories only after the verified restore.
+    for name in value["collections"]:
+        checked_dir(vault/name,create=True)
     require_migration_ready(installation)
     return {**report,"restored":True,"state":str(state),"connectors_paused":True,
             "credentials_require_reissue":True}
