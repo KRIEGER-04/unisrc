@@ -61,7 +61,12 @@ def _legacy_views(library: Library, collection: str) -> dict[str, tuple[str, int
     if data.get("format") != "DocsrcLegacyMigration/v1" or data.get("collection") != collection:
         raise ValueError("invalid adoption report scope")
     views = {}
-    for entry in data["reference_inventory"]["retained"]:
+    retained = data["reference_inventory"]["retained"]
+    if not isinstance(retained, list):
+        raise ValueError("invalid retained inventory")
+    for entry in retained:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid retained entry")
         if entry.get("classification") != "legacy_generated_view" or entry.get("kind") != "file":
             continue
         path = entry["path"]
