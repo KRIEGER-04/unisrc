@@ -321,7 +321,7 @@ def _decode_audio(source: Path, target: Path, profile: str) -> float:
         "-c:a", "pcm_s16le", "-f", "wav", "-t", str(MAX_AUDIO_SECONDS + 1),
         "-fs", str(MAX_WAV_BYTES), "-y", str(target),
     ], timeout=180, limit=1024*1024, watch_directory=source.parent,
-       file_budget=MAX_ARTIFACT_BYTES + MAX_WAV_BYTES)
+       file_budget=source.stat().st_size + MAX_WAV_BYTES)
     try:
         with wave.open(str(target), "rb") as wav:
             if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or wav.getframerate() != SAMPLE_RATE:
@@ -378,7 +378,7 @@ def transcribe(request: AcquisitionRequest, profile: str) -> DocumentPacket:
         def runner(argv: list[str], *, capture: bool = False):
             output = bounded_stdout(argv, timeout=1800, limit=MAX_ARTIFACT_BYTES,
                                     env=env, cwd=scratch, watch_directory=scratch,
-                                    file_budget=MAX_ARTIFACT_BYTES * 2 + MAX_WAV_BYTES)
+                                    file_budget=len(original.data) + MAX_ARTIFACT_BYTES + MAX_WAV_BYTES)
             return subprocess.CompletedProcess(argv, 0, output.decode("utf-8", "replace") if capture else None, "")
 
         path = transcribe_file(audio, scratch, model=str(model.path), language=language,
