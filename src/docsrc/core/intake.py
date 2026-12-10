@@ -111,6 +111,17 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
         raise CoreError(f"retrieval or extraction I/O failed before save: {failure_detail(exc)}") from exc
     if profile in {"audio", "video"} and acquisition_cache_key(request, profile) != cache_key:
         raise CoreError("configured transcription processor changed before save")
+    if profile == "youtube" and request.youtube_audio_fallback:
+        final_cache_key = acquisition_cache_key(request, profile)
+        if cache_key is not None and final_cache_key != cache_key:
+            raise CoreError("configured transcription processor changed before save")
+        if cache_key is None and final_cache_key is not None:
+            # The explicitly approved first-use download happened during the
+            # fallback. Bind the acquired output to the installed model.
+            require_cache(db, command.collection, final_cache_key, resave_of=command.resave_of)
+            with db:
+                db.execute("UPDATE acquisition_requests SET cache_key=? WHERE actor=? AND collection=? AND id=?",
+                           (final_cache_key, *args))
     if isinstance(packet, tuple):
         if not multiple:
             raise CoreError("unexpected multi-document result")
