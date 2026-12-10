@@ -135,8 +135,10 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
             value = (value[0], value[1], value[2] or previous[2], value[3] or previous[3])
         owned[path] = value
 
-    from .author_views import inventory
+    from .author_views import inventory, conflict_copy
     generated = set()
+    view_entries = {}
+    view_conflicts = Counter()
     try:
         views = inventory(library,collection)
         if views is not None:
@@ -145,6 +147,7 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
             for entry in views["files"]:
                 owned[entry["path"]]=(entry["sha256"],entry["size"],True,True)
                 generated.add(entry["path"])
+                view_entries[entry["path"]]=entry
     except (CoreError,OSError,ValueError):
         finding("author_views_manifest_unverified")
     available: set[str] = set()
@@ -216,6 +219,18 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
                     if reason is not None:
                         ignored[reason] += 1
                         continue
+                    if stat.S_ISREG(info.st_mode) and PurePosixPath(path).parts[:2] in {(collection,"authors"),(collection,"_authors")}:
+                        try:
+                            copy=conflict_copy(library,collection,path,view_entries)
+                        except (CoreError,OSError,ValueError):
+                            copy=None
+                        if copy:
+                            view_conflicts["identical" if copy["identical"] else "divergent"]+=1
+                            if copy["identical"]:
+                                ignored["generated_view_sync_copy"]+=1
+                            else:
+                                finding("generated_view_sync_conflict",path,copy["canonical"])
+                            continue
                     if path in legacy_views and stat.S_ISREG(info.st_mode):
                         try:
                             verify(managed_path(root, path), *legacy_views[path])
@@ -273,6 +288,7 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
             "registered_files": len(owned), "hashed_files": hashed,
             "dependencies": {tool: shutil.which(tool) is not None for tool in TOOLS},
             "duplicate_original_review_groups": duplicate_groups,
+            "generated_view_sync_copies": dict(view_conflicts),
             "ignored_untracked_counts": dict(ignored),
             "acknowledged_legacy_link_counts": dict(acknowledged),
             "acknowledged_legacy_link_notes": dict(acknowledged_by_note),
