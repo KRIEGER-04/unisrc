@@ -155,6 +155,39 @@ def sx_date(value):
     return ''
 
 
+def publication_stamp(value: str | None, date_key: str) -> tuple[str, str]:
+    """Chronological key and display date, preserving recorded time precision."""
+    if not date_key:
+        return "9999", "Unknown date"
+    text = sx_line(value)
+    # The catalog key deliberately drops offsets and normalizes seconds.
+    # Use the original publication metadata for display and absolute ordering
+    # where a timezone was actually recorded. Never assume a missing zone.
+    timestamp = None
+    display = None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?", text):
+        try:
+            timestamp = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+            display = text.replace("T", " ", 1)
+        except ValueError:
+            pass
+    elif re.search(r"\b\d{2}:\d{2}\b", text):
+        from email.utils import parsedate_to_datetime
+        try:
+            timestamp = parsedate_to_datetime(text)
+            precision = "seconds" if re.search(r"\b\d{2}:\d{2}:\d{2}\b", text) else "minutes"
+            display = timestamp.isoformat(sep=" ", timespec=precision)
+        except (ValueError, TypeError, OverflowError):
+            pass
+    if timestamp is not None and display is not None:
+        try:
+            order = timestamp.astimezone(dt.timezone.utc).replace(tzinfo=None) if timestamp.utcoffset() is not None else timestamp
+            return order.isoformat(), display
+        except (ValueError, OverflowError):
+            pass
+    return date_key, date_key.replace("T", " ")
+
+
 def sx_meta_authors(meta):
     # Explicit keys/names/author-note links, never fuzzy author matching.
     result=set()
@@ -231,20 +264,23 @@ def sx_rank(rows,query,budget=None):
 
 def sx_render_entry(e,args):
     title=e['title'] or Path(e['path']).stem
-    if args.timeline or args.query:
+    if args.author:
+        heading='## '+e['publication_display']
+        if e['kind']!='tweet': heading+=' — '+title
+    elif args.timeline or args.query:
         heading=f"### {e['date'] or 'Unknown date'} — {e['kind'].title()}"
         if e['kind']!='tweet': heading+=' — '+title
     else: heading='### '+title
     lines=[heading]
-    if e['kind']!='tweet' and e['display_date']!='Unknown date': lines.append('**Date:** '+e['display_date'])
+    if not args.author and e['kind']!='tweet' and e['display_date']!='Unknown date':
+        lines.append('**Date:** '+e['display_date'])
     if e['author'] and (not args.author or len(args.author)>1): lines.append('**Author:** '+e['author'])
-    if e.get('coverage'): lines.append('**Coverage:** '+e['coverage'])
+    if not args.author and e.get('coverage'): lines.append('**Coverage:** '+e['coverage'])
     if not args.no_citations:
         if e['url']: lines.append('**Source:** '+e['url'])
-        # Retain the cleaned tweet format for author corpora. Local note
-        # citations are particularly useful for ranked passages/non-tweets.
-        if e['kind']!='tweet' or args.query or args.raw or e.get('version_id'): lines.append('**Note:** '+e['path'])
-        if e.get('version_id'): lines.append('**Version:** '+e['version_id'])
+        if not args.author:
+            if e['kind']!='tweet' or args.query or args.raw or e.get('version_id'): lines.append('**Note:** '+e['path'])
+            if e.get('version_id'): lines.append('**Version:** '+e['version_id'])
     if 'passage' in e: lines.append(f"**Excerpt:** passage {e['passage']} (not the complete note)")
     return '\n\n'.join(lines)+'\n\n'+e['body'].strip()+'\n\n---\n\n'
 
@@ -253,8 +289,10 @@ def assemble_export(rows: list[dict], args, previous: dict[str, str]):
     current={e['path']:e['fingerprint'] for e in rows}
     removed=sorted(set(previous)-set(current))
     rows=[e for e in rows if previous.get(e['path'])!=e['fingerprint']]
+    chronological=bool(args.author) or args.timeline
     if args.query: rows=sx_rank(rows,args.query,args.tokens)
-    elif args.timeline: rows.sort(key=lambda e:(e['date'] or '9999',e['path']))
+    elif args.author: rows.sort(key=lambda e:(e['publication_order'],e['path']))
+    elif chronological: rows.sort(key=lambda e:(e['date'] or '9999',e['path']))
     else: rows.sort(key=lambda e:(SX_KINDS.index(e['kind']),e['date'] or '9999',e['path']))
     title='# '+('Author corpus: '+', '.join(args.author) if args.author else 'Source corpus')
     if args.timeline: title+=' — timeline'
@@ -268,7 +306,7 @@ def assemble_export(rows: list[dict], args, previous: dict[str, str]):
     parts=[header]; used=sx_tokens(header); delivered={}; omitted=0; group=None
     for e in rows:
         section=''
-        if not args.timeline and not args.query and group!=e['kind']: section='## '+SX_LABELS[e['kind']]+'\n\n'
+        if not chronological and not args.query and group!=e['kind']: section='## '+SX_LABELS[e['kind']]+'\n\n'
         block=section+sx_render_entry(e,args)
         cost=sx_tokens(block)
         if args.tokens and used+cost>args.tokens:
