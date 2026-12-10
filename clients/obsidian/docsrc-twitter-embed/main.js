@@ -70,7 +70,7 @@ function formatEmbed(value, settings) {
     // extractor. Remove only its redundant final canonical source link.
     body=body.replace(/\n+\[View source\]\(https:\/\/x\.com\/[A-Za-z0-9_]+\/status\/\d+\)\s*$/,"");
     let footer="— "+author+date+" ([Source]("+url+"))";
-    if (value.vault_path && safeRelative(value.vault_path)) footer+=" · [[/"+value.vault_path+"|Archived tweet]]";
+    if (value.vault_path && safeRelative(value.vault_path)) footer+=" · [["+value.vault_path+"|Archived tweet]]";
     const combined=settings.metadataAtTop ? footer+"\n\n"+body : body+"\n\n"+footer;
     const quote=combined.split("\n").map(line=>line ? "> "+line : ">").join("\n");
     let result=settings.pasteFormat==="plain" ? combined : settings.pasteFormat==="callout"
@@ -119,6 +119,9 @@ class InputModal extends Modal {
         const el=this.contentEl;el.createEl("h2",{text:this.title});
         const input=el.createEl("input",{type:this.password?"password":"text",placeholder:this.label});
         input.style.width="100%";
+        if(!this.password)el.createEl("button",{text:"Paste from clipboard"}).onclick=async()=>{
+            try{input.value=await navigator.clipboard.readText();}catch(_){new Notice("Clipboard access unavailable; paste manually.");}
+        };
         const button=el.createEl("button",{text:"Continue",cls:"mod-cta"});
         const submit=()=>{const value=input.value.trim();this.close();this.callback(value);};
         button.onclick=submit;input.addEventListener("keydown",e=>{if(e.key==="Enter")submit();});
@@ -334,7 +337,7 @@ class DocsrcTwitterEmbed extends Plugin {
                 "--expect-installation",p.config.expected,"--media",p.media,"--vault",p.config.vault];
             if(p.note)args.push("--note",p.note);
             value=validEmbed(await this.cli(p.config,args),p.url);
-            if(!["saved","duplicate","staged"].includes(value.status)||value.receipt?.request_id!==p.id)
+            if(!["saved","duplicate","staged","filtered","promoted","discarded","promoting","discarding"].includes(value.status)||value.receipt?.request_id!==p.id)
                 throw new Error("No verified local receipt; capture remains pending.");
         }else if(p.config.mode==="server"){
             const cfg=p.config,binding=cfg.binding;
@@ -364,11 +367,14 @@ class DocsrcTwitterEmbed extends Plugin {
         await this.notifyReceipt(await this.submitPending());
     }
     async notifyReceipt(value){
-        new Notice(value.status==="staged"?"Tweet staged for review.":value.status==="duplicate"?"Tweet already archived.":"Tweet archived in Docsrc.");
+        const labels={staged:"Tweet staged for review.",duplicate:"Tweet already archived.",saved:"Tweet archived in Docsrc.",
+            filtered:"Tweet is in the filtered review queue.",promoted:"Tweet was already promoted.",
+            discarded:"Previous staged capture was discarded.",promoting:"Tweet promotion is pending.",discarding:"Tweet discard is pending."};
+        new Notice(labels[value.status]||"Docsrc capture reconciled.");
         if(!safeRelative(value.vault_path))return;
         const file=this.app.vault.getAbstractFileByPath(value.vault_path);
         if(this.settings.copyPathToClipboard){
-            try{await navigator.clipboard.writeText("[[/"+value.vault_path+"]]");}catch(_){}
+            try{await navigator.clipboard.writeText("[["+value.vault_path+"]]");}catch(_){}
         }
         if(this.settings.openAfterSave){
             if(file instanceof TFile)await this.app.workspace.getLeaf(false).openFile(file);
