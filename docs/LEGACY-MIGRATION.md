@@ -1,6 +1,6 @@
 # Legacy ingest-source migration
 
-**One-way copy; never a move.** The migration targets the old schema supplied by the operator and the source script's actual `reference/.ingest/index.sqlite` and vault layout. It does not invoke the old extractor or the network, write to the legacy DB, remove old files, or directly insert legacy rows into the new registry. Canonical source notes are registered through normal durable Save. Derived author/tag/search indexes are rebuilt by the core.
+**In-place adoption, or an isolated copy; never a move.** The migration targets the old schema supplied by the operator and the source script's actual `reference/.ingest/index.sqlite` and vault layout. It does not invoke the old extractor or the network, write to the legacy DB, remove old files, or directly insert legacy rows into the new registry. With `--in-place`, canonical notes and eligible immutable evidence are registered at their exact existing paths, without rewriting the notes or duplicating the corpus. Private metadata, legacy evidence outside the owned tree and a verified copy of the legacy database are retained separately. Derived author/tag/search indexes are rebuilt by the core.
 
 ## Full-corpus preservation audit
 
@@ -31,7 +31,7 @@ uv tool run --isolated \
 
 Or install that branch using the [GitHub uv tool workflow](../README.md#currently-available-u1u2-foundation) and check `doc --version`. The standard-library script is also available at `src/docsrc/core/corpus_audit.py` for developers with a checkout.
 
-Every CLI `migrate-legacy --apply` automatically takes a fresh complete before/after inventory, attempts the post-check even if migration fails, and refuses to report successful migration if the original reference tree changed or the scan was incomplete. It prints the external audit directory on stderr and records paths in the successful migration result. Use `--baseline "$AUDIT/before.json"` to fence apply against your earlier manually captured state and `--audit-dir "$AUDIT/apply"` to choose a **new** external report directory rather than the automatic temporary one. Strict comparison is intentional for the current non-destructive copy importer. The requested vault-root in-place upgrade remains a separate migration change: do not interpret this audit feature as support for modifying existing canonical paths.
+Every CLI `migrate-legacy --apply` automatically takes a fresh complete before/after inventory, attempts the post-check even if migration fails, and refuses to report successful migration if the original reference tree changed or the scan was incomplete. It prints the external audit directory on stderr and records paths in the successful migration result. Use `--baseline "$AUDIT/before.json"` to fence apply against your earlier manually captured state and `--audit-dir "$AUDIT/apply"` to choose a **new** external report directory rather than the automatic temporary one. Both import modes require the original reference tree to remain unchanged throughout adoption. In-place adoption does not rewrite canonical notes.
 
 ## Optional pre-migration filename cleanup (in the existing vault)
 
@@ -69,22 +69,23 @@ doc corpus-audit verify "$AUDIT/before.json" \
   --allow-additions --audit-dir "$AUDIT/post-cleanup"
 ```
 
-The audit reports approved renames and exact approved before/after edits separately. An arbitrary new path with equal content is not an approved rename; missing destinations, duplicate old names, altered bodies and unrelated modifications/deletions still fail. The audit remains scoped to reference; apply separately checks the planned backlink edits outside it. For a subsequent ordinary migration, use the cleanup result's after snapshot as `--baseline`, or specify the original baseline and `--cleanup-plan "$AUDIT/path-cleanup/plan.json"`. This preserves the chain from the original corpus. The in-place Docsrc registry adoption is still pending; do not confuse this filename repair with full migration.
+The audit reports approved renames and exact approved before/after edits separately. An arbitrary new path with equal content is not an approved rename; missing destinations, duplicate old names, altered bodies and unrelated modifications/deletions still fail. The audit remains scoped to reference; apply separately checks the planned backlink edits outside it. For a subsequent ordinary migration, use the cleanup result's after snapshot as `--baseline`, or specify the original baseline and `--cleanup-plan "$AUDIT/path-cleanup/plan.json"`. This preserves the chain from the original corpus. Filename repair alone does not register the corpus; complete the adoption below.
 
 ## Before migration
 
 1. Back up the old vault and any external raw roots, and stop the old ingestor, its Obsidian plugin, and other writers/sync activity while planning and importing. The tool copies the SQLite database into private temporary storage and only opens that copy. It refuses a nonempty WAL or rollback journal rather than silently missing transactions. Provide a consistent checkpointed copy with `--db PATH` if necessary.
-2. Initialize a **new separate Docsrc library**. An isolated subfolder such as OLD_VAULT/Docsrc is permitted and makes new saved notes visible in the same Obsidian vault. The new state/library must not overlap old reference, the old database, Obsidian config or external raw roots. Do not point init at the legacy vault root itself.
+2. For in-place adoption, initialize a **fresh private installation outside the vault**, with the existing vault itself as the library root and collection `reference`. Do not initialize a nested library. If the existing vault is already bound to another installation, inspect the binding rather than deleting it. Ordinary CLI/service work is fenced until adoption is verified. For an isolated copy instead, initialize a separate empty library and omit `--in-place` in both plan and apply.
 3. Stop any running Docsrc service during migration. Use the same installation and collection for plan and apply. Enable author views after the bulk import, not before.
 
 ```sh
 umask 077
 VAULT="/absolute/path/to/old-vault"
-STATE="$HOME/.local/state/docsrc-migrated"
-doc --installation "$STATE" init --library "$VAULT/Docsrc"
+STATE="$HOME/.local/state/docsrc-vault" # on macOS, use a private path under ~/Library/Application Support
+doc --installation "$STATE" init --library "$VAULT"
 
-doc --installation "$STATE" --collection reference migrate-legacy \
-  --vault "$VAULT" --plan > migration-plan.json
+DOCSRC_MAX_ARTIFACT_MIB=0 DOCSRC_MAX_PACKET_MIB=0 \
+  doc --installation "$STATE" --collection reference migrate-legacy \
+  --vault "$VAULT" --in-place --plan > "$AUDIT/adoption-plan.json"
 ```
 
 If old books use named external raw roots, include each approved physical directory explicitly: `--raw-root books-external=/absolute/path/to/books` (use the actual old root name from `raw_source_index` / `ingest_files.raw_root`). The built-in vault raw roots follow the old script's category directories. The migration never blindly opens an arbitrary old original_path or follows symlinks.
@@ -95,13 +96,16 @@ For inputs above the default 25 MiB artifact / 100 MiB packet admission policy, 
 
 The report contains source DB SHA-256, counts for all 16 supplied tables, canonical note/identity mappings, exact file digests, per-note warnings, unmatched legacy rows, blockers, target conflicts and a plan digest. Treat it as private: old source paths, historical failure messages, metadata and note-related DB evidence may contain personal information. A dry run writes nothing to either source or target registry.
 
-Review `can_apply`, `issues`, `target_conflicts`, `unmapped`, and all warnings. Existing target identities owned by another request, conflicting status IDs/handles, dangling accepted records and bad raw hashes are not silently overwritten or guessed. Unmapped raw-source-index rows may simply be unprocessed raw files. A missing canonical note is not reconstructed from a guess. You can deliberately use `--allow-partial` in both commands to skip blocked legacy records, but target conflicts still block apply. Keep the report and resolve skipped records separately.
+Review `can_apply`, `issues`, `target_conflicts`, `unmapped`, and all warnings. Existing target identities owned by another request, conflicting status IDs/handles, dangling accepted records and bad raw hashes are not silently overwritten or guessed. Unmapped raw-source-index rows may simply be unprocessed raw files. A missing canonical note is not reconstructed from a guess. In-place mode requires a complete, unblocked plan. Its reference inventory accounts for every file, including retained legacy state, old generated pages, unassociated raw files and sidecars. Review retained files and resolve unassociated active Markdown and accepted-record blockers before applying. Only an isolated copy import permits `--allow-partial`.
 
 ```sh
-DIGEST="$(python3 -c 'import json; print(json.load(open("migration-plan.json"))["digest"])')"
-doc --installation "$STATE" --collection reference migrate-legacy \
-  --vault "$VAULT" --apply --confirm "$DIGEST" \
-  --baseline "$AUDIT/before.json" --audit-dir "$AUDIT/apply" > migration-result.json
+DIGEST="$(jq -r .digest "$AUDIT/adoption-plan.json")"
+# If filename cleanup was performed, use the verified post-cleanup snapshot instead.
+BASELINE="$AUDIT/before.json"
+DOCSRC_MAX_ARTIFACT_MIB=0 DOCSRC_MAX_PACKET_MIB=0 \
+  doc --installation "$STATE" --collection reference migrate-legacy \
+  --vault "$VAULT" --in-place --apply --confirm "$DIGEST" \
+  --baseline "$BASELINE" --audit-dir "$AUDIT/adoption-apply" > "$AUDIT/adoption-result.json"
 ```
 
 Use exactly the same root and optional policy flags as the plan. The plan is recomputed; the confirmed digest binds the source snapshot, destination, expected file hashes and packet fingerprints. Every packet is rebuilt and checked before Save, with verified version receipt. The same plan and request IDs resume a partially completed import; changed bytes require a new plan and explicit reconciliation rather than replacing an earlier imported version. A run can commit earlier valid items before a later error; it is resumable, not a single giant SQLite transaction.
@@ -122,9 +126,9 @@ Legacy failures are reported with their original ledger fields. To retain valid 
 | author_source_index, note_tags | Preserve metadata, source dates and tags; use the old index attribution if note author is missing. Legacy resolution methods/confidence remain in the evidence. |
 | tweet_registry_meta | Private report; derived registry metadata not copied into the new schema. |
 
-Exact legacy note bytes (including unrecognized frontmatter) are retained as a separate `legacy_note` artifact. Canonical rendered Markdown uses the preserved body, with resolved direct local asset links rebased to owned new artifacts. Legacy extraction metadata remains `legacy_registry` evidence. Old data is not presented as freshly verified live provider retrieval. Historical acquisition times are used when timezone-qualified; unknown publication dates remain unknown, particularly screenshot dates lacking visible year evidence.
+In-place mode adopts exact legacy note bytes (including unrecognized frontmatter) as the canonical Markdown and registers eligible attachments at their original paths. A verified logical representation permits export, embeds, and later native revisions at the same canonical path. Isolated copy mode instead keeps exact old note bytes as a separate `legacy_note` artifact and renders a new canonical note. Both modes preserve resolved direct local asset links. Legacy extraction metadata remains `legacy_registry` evidence. Old data is not presented as freshly verified live provider retrieval. Historical acquisition times are used when timezone-qualified; unknown publication dates remain unknown, particularly screenshot dates lacking visible year evidence.
 
-Limits: old generated author/year pages are rebuilt rather than imported as sources; direct legacy section files and their original bytes are retained but nested section/cross-note links may need reconciliation. Missing/ambiguous linked attachments are reported; unindexed arbitrary personal notes, unreferenced raw files and orphan accepted records are not silently imported. The legacy database remains the authoritative evidence for anything not admitted. The tool is tested against the supplied schema, not the operator's actual DB or full vault (neither was provided).
+Limits: old generated author/year pages remain unchanged and are not imported as sources; use the new generated views after the preservation audit; direct legacy section files and their original bytes are retained but nested section/cross-note links may need reconciliation. Missing/ambiguous linked attachments are reported; unindexed arbitrary personal notes, unreferenced raw files and orphan accepted records are not silently imported. The legacy database remains the authoritative evidence for anything not admitted. The tool is tested against the supplied schema, not the operator's actual DB or full vault (neither was provided).
 
 ## Verify before cutover
 
@@ -134,4 +138,4 @@ doc --installation "$STATE" --collection reference library list
 doc --installation "$STATE" --collection reference library views
 ```
 
-Compare result receipts and original inventory, inspect representative tweets (including aliases and screenshots), documents, books, transcripts and attachments, and resolve any reported missing links/records. Configure the renamed Obsidian plugin against this installation and test paste, Save, Stage, duplicate/retry and server/mobile use. Do not retire the old data or plugin installation until the operator explicitly approves. This is separate from Docsrc's same-schema collection transfer and is not a backup/restore implementation.
+Require `migration_complete: true`, `reference_audit.ok: true`, matching active-source/catalog/receipt counts, and no managed artifacts under `.ingest`. The private installation contains `legacy-reference-index.sqlite` (a verified copy) and `legacy-adoption-reference.json` (the full retained-file classification). Do not move the legacy tree yet if any links or retained files need it. `doctor` may report retained unregistered legacy state and views as untracked; review these separately from missing or corrupt managed artifacts. Compare result receipts and original inventory, inspect representative tweets (including aliases and screenshots), documents, books, transcripts and attachments, and resolve any reported missing links/records. Configure the renamed Obsidian plugin against this installation and test paste, Save, Stage, duplicate/retry and server/mobile use. Do not retire the old data or plugin installation until the operator explicitly approves. This is separate from Docsrc's same-schema collection transfer and is not a backup/restore implementation.
