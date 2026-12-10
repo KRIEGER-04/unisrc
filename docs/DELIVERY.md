@@ -12,9 +12,9 @@ accepted after creation; current additionally queues each active source's
 current accepted version (not withdrawn sources, private staged candidates
 or older historical versions). Later revisions have independent events.
 
-    docsrc --collection biology consumers create etiograph --backfill current
-    docsrc --collection biology consumers list
-    docsrc --collection biology consumers resume SUBSCRIPTION_ID --revision 1
+    doc --collection biology consumers create etiograph --backfill current
+    doc --collection biology consumers list
+    doc --collection biology consumers resume SUBSCRIPTION_ID --revision 1
 
 Use the Consumers page for the same controls and queue counts. The subscription
 ID is stable and distinct from the name. Pause/resume/revoke controls require
@@ -28,7 +28,7 @@ On localhost the default trusted listener requires no token. The consumer
 sends X-Docsrc-Client: 1; on a required-auth listener issue its independent
 token with:
 
-    docsrc --collection biology consumers token SUBSCRIPTION_ID
+    doc --collection biology consumers token SUBSCRIPTION_ID
 
 Supply the one-time returned token privately to that consumer. Issuing again
 rotates the token and fences outstanding leases. Tokens are stored only as

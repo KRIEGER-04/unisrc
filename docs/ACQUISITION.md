@@ -9,18 +9,18 @@ Save and Stage accept one or more explicitly selected URLs, local files or direc
 Illustrative CLI:
 
 ~~~sh
-docsrc save https://www.youtube.com/watch?v=VIDEO_ID
-docsrc save https://x.com/author/status/STATUS_ID
-docsrc save article.pdf
-docsrc save book.epub
-docsrc save ./books --profile book
-docsrc save ./screenshots --profile tweet-screenshot
-docsrc save ./clippings --profile clipping
-docsrc save recording.m4a --profile audio
-docsrc save lecture.mp4 --profile video
-docsrc save lecture.vtt
-docsrc save URL --bookmark
-docsrc save URL --remote prod
+doc add https://www.youtube.com/watch?v=VIDEO_ID
+doc add https://x.com/author/status/STATUS_ID
+doc add article.pdf
+doc add book.epub
+doc add ./books --profile book
+doc add ./screenshots --profile tweet-screenshot
+doc add ./clippings --profile clipping
+doc add recording.m4a --profile audio
+doc add lecture.mp4 --profile video
+doc add lecture.vtt
+doc add URL --bookmark
+doc --destination prod add URL
 ~~~
 
 All use the shared intake and persistence commands. Profiles are registered acquisition adapters, not independent save implementations. Choose meaningful option names consistently rather than require separate CLI command families for each format. A request contains its profile and validated options; the same contract is available through CLI, HTTP, dashboard and trusted internal adapters.
@@ -83,9 +83,9 @@ Acceptance includes synthetic fixtures for each required local format/profile, m
 
 Use the same native CLI and library lifecycle for bounded manual X/Twitter author imports. For example:
 
-    docsrc --collection biology save https://x.com/example_author --since 2026-01-01 --until 2026-02-01 --page-size 20 --max-pages 5 --media images --image-max-mib 8
+    doc --collection biology add https://x.com/example_author --since 2026-01-01 --until 2026-02-01 --page-size 20 --max-pages 5 --media images --image-max-mib 8
 
-The normal save/stage command recognizes plain author-profile URLs automatically (or use --profile tweet-author). A status URL still captures one tweet/thread, and --bookmark retains only the locator. Group one or more author-profile URLs in a single invocation (up to 16); do not mix timeline batches with other input types. Timeline-specific flags are rejected for other profiles; ordinary --tag and --reprocess apply. Use the stage command for private review. Defaults: last seven days, 20 statuses per page, one page per author, download images only, maximum 8 MiB per image and 25 MiB per video (hard registry maximum 25 MiB per artifact). Date-only bounds are UTC midnights; --since is inclusive, --until exclusive. Timestamps must contain a timezone. --media none/images/videos/all selects download types; skipped or failed media remain source links, with incomplete archive status. --include-replies additionally requests the watched author's replies to others. Third-party conversation reply collection is future work.
+The normal add/stage command recognizes plain author-profile URLs automatically (or use --profile tweet-author). A status URL still captures one tweet/thread, and --bookmark retains only the locator. Group one or more author-profile URLs in a single invocation (up to 16); do not mix timeline batches with other input types. Timeline-specific flags are rejected for other profiles; ordinary --tag and --reprocess apply. Use the stage command for private review. Defaults: last seven days, 20 statuses per page, one page per author, download images only, maximum 8 MiB per image and 25 MiB per video (hard registry maximum 25 MiB per artifact). Date-only bounds are UTC midnights; --since is inclusive, --until exclusive. Timestamps must contain a timezone. --media none/images/videos/all selects download types; skipped or failed media remain source links, with incomplete archive status. --include-replies additionally requests the watched author's replies to others. Third-party conversation reply collection is future work.
 
 Use the documented FxTwitter /2/profile/{handle}/statuses timeline, with a bounded count and opaque cursor.bottom. Filter the declared date interval and native author identity locally; no completeness claim or guessed pagination. Each discovered native status uses the existing acquisition, identity, rendering, media storage and Save/Stage lifecycle. The default retrieves the available author thread via the existing /2/thread/{id} path, including available self-replies and embedded quotes. Thread completeness is not guaranteed by the provider. --focal-only uses the supplied timeline object directly without additional status/thread retrieval. --reprocess explicitly refreshes already observed statuses/threads. The stage command retains the bounded discovery record without thread/media retrieval until review. Provider content, date and author are checked; engagement counters do not define timeline revision identity. Retain the parsed provider object and original page digest as observation evidence, not unrelated whole pages. Distinct focal status IDs remain distinct sources; do not guess thread-root identity or merge merely overlapping text.
 
