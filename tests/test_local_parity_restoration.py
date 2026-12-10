@@ -65,7 +65,7 @@ class LocalParityRestorationTest(unittest.TestCase):
             lib=Library(i,db)
             r=self.save(lib,"tweet",body,(asset,),namespace="tweet_status",identity="123")
             self.assertTrue(refresh(lib,"reference",enable=True)["enabled"])
-            annual=next((self.notes/"reference"/"_authors").rglob("2024.md"))
+            annual=next((self.notes/"reference"/"authors").rglob("2024.md"))
             self.assertIn("Unique annual tweet body.",annual.read_text())
             target=next(a["path"] for a in lib._artifacts(r.version_id) if a["role"]=="media")
             self.assertIn(posixpath.relpath(self.notes/target,annual.parent),annual.read_text())
