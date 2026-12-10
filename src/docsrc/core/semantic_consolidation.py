@@ -185,5 +185,8 @@ def apply(library, actor: Actor, collection: str, proposal_id: str, digest: str,
         raise Conflict("taxonomy changed; discard stale proposal and regenerate")
     new,merges,_=merge_plan(taxonomy,{"merges":plan["merges"]})
     new_revision=reg.replace_taxonomy(actor,collection,revision,new,merges=merges,proposal_id=proposal_id)
+    from .author_views import refresh_topics_enabled
+    views=refresh_topics_enabled(library,collection)
     return {"proposal_id":proposal_id,"state":"applied","taxonomy_revision":new_revision,
-            "merged":len(merges),"pending_publication":reg.status(actor,collection)["pending_publication"]}
+            "merged":len(merges),"pending_publication":reg.status(actor,collection)["pending_publication"],
+            "topic_views":views}

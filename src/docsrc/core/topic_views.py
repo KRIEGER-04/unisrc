@@ -1,0 +1,185 @@
+"""Deterministic collection and author topic dossiers from verified source versions.
+
+No model calls, generated-source admission or consumer notifications. Pages
+belong to the existing author-view manifest, not the accepted artifact registry.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+import json
+from pathlib import PurePosixPath
+
+from docsrc.acquisition.render import markdown_text
+from docsrc.export.corpus import sx_line
+from .collections import local_collection_actor
+from .commands import CoreError, IntegrityError
+from .links import relative_wikilink
+from .semantic_registry import SemanticRegistry
+from .semantic_notes import visible_path
+
+MAX_SOURCES = 10000
+MAX_MEMBERSHIPS = 100000
+MAX_PAGES = 10000
+MAX_BYTES = 128 * 1024 * 1024
+
+
+def collection_root(collection: str) -> PurePosixPath:
+    return PurePosixPath(collection) / "views" / "topics"
+
+
+def is_topic_page(collection: str, value: str) -> bool:
+    p = PurePosixPath(value)
+    return (p.as_posix() == value and not p.is_absolute() and ".." not in p.parts
+            and "\\" not in value and p.suffix == ".md"
+            and ((len(p.parts) == 4 and p.parent == collection_root(collection))
+                 or (len(p.parts) == 5 and p.parts[:2] == (collection, "authors")
+                     and p.parts[3] == "topics")))
+
+
+def source_marker(source_id: str) -> bytes:
+    return ("<!-- docsrc-source: " + source_id + " ").encode("ascii")
+
+
+def _name(topic) -> str:
+    # Readable prefix plus full stable ID; no case/slug collision and no
+    # arbitrary model-generated characters can become a path component.
+    return topic.path.replace("/", "--")[:64].rstrip("-") + "-" + topic.id + ".md"
+
+
+def _header(title: str, *, topic=None, author: str | None = None) -> str:
+    fields = {"generated_by": "docsrc-topic-views"}
+    if topic is not None:
+        fields.update(docsrc_topic_id=topic.id, docsrc_topic_path=topic.path)
+    if author is not None:
+        fields["author_key"] = author
+    return ("---\n" + "".join(f"{k}: {json.dumps(v,ensure_ascii=True)}\n" for k,v in fields.items())
+            + "---\n\n# " + markdown_text(sx_line(title)) + "\n\n<!-- Generated; do not edit. -->\n\n")
+
+
+def render(library, collection: str) -> dict[str, bytes]:
+    """Build linked summary views, verifying each included version exactly once.
+
+    Parent topics include all descendant memberships; the same source appears
+    only once in each dossier. Both collection and exact-author views use the
+    registry's current author/catalog projection and canonical visible path.
+    """
+    from .author_views import _slug
+    actor = local_collection_actor(library.db, collection)
+    revision, taxonomy = SemanticRegistry(library.db).taxonomy(actor, collection)
+    if not revision or not taxonomy.by_id:
+        return {}
+    # One row per active classified source; no repeated source body in the
+    # projection. Incomplete section-only results are not document summaries.
+    rows = library.db.execute("""SELECT s.id AS source_id,v.id AS version_id,
+        v.metadata,c.date_key,sc.summary,a.path AS accepted_path
+        FROM semantic_classifications sc JOIN sources s
+        ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.source_id,sc.version_id)
+        JOIN versions v ON v.id=sc.version_id
+        JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
+        JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
+        WHERE sc.collection=? AND s.visibility='active'
+        AND EXISTS (SELECT 1 FROM semantic_topic_assignments t
+                    WHERE (t.collection,t.source_id)=(sc.collection,sc.source_id))
+        ORDER BY c.date_key='',c.date_key,s.id LIMIT ?""",(collection,MAX_SOURCES+1)).fetchall()
+    if len(rows)>MAX_SOURCES:
+        raise CoreError("topic views exceed source budget")
+    by_source = {r["source_id"]:dict(r) for r in rows}
+    assignments: dict[str,set[str]] = defaultdict(set)
+    for r in library.db.execute("""SELECT a.source_id,a.topic_id FROM semantic_topic_assignments a
+        JOIN semantic_classifications sc ON (sc.collection,sc.source_id)=(a.collection,a.source_id)
+        JOIN sources s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.source_id,sc.version_id)
+        WHERE a.collection=? AND s.visibility='active' ORDER BY a.source_id,a.topic_id LIMIT ?""",
+        (collection,MAX_MEMBERSHIPS+1)):
+        if r["source_id"] not in by_source:
+            raise IntegrityError("topic membership lacks a current catalog source")
+        topic=taxonomy.by_id.get(r["topic_id"])
+        if topic is None:
+            raise IntegrityError("topic membership lacks taxonomy definition")
+        parts=topic.path.split("/")
+        for n in range(1,len(parts)+1):
+            assignments[r["source_id"]].add(taxonomy.by_path["/".join(parts[:n])].id)
+        if len(assignments[r["source_id"]])>len(taxonomy.by_id):
+            raise IntegrityError("invalid topic hierarchy")
+    authors: dict[str,dict[str,str]] = defaultdict(dict)
+    for row in library.db.execute("""SELECT u.source_id,u.author_key,u.display
+        FROM library_authors u JOIN semantic_classifications sc ON sc.source_id=u.source_id
+        JOIN sources s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.source_id,sc.version_id)
+        WHERE sc.collection=? AND s.visibility='active' ORDER BY u.source_id,u.author_key""",(collection,)):
+        if row["source_id"] in by_source:
+            authors[row["source_id"]][row["author_key"]]=row["display"]
+    groups: dict[tuple[str | None,str],list[dict]] = defaultdict(list)
+    displays={}
+    memberships=0
+    for source_id,row in by_source.items():
+        if not assignments[source_id]:
+            raise IntegrityError("missing topic membership")
+        library.read_markdown(actor,source_id,collection,version_id=row["version_id"])
+        row["path"]=visible_path(library,collection,source_id,row["version_id"],row["accepted_path"])
+        row["title"]=sx_line(json.loads(row["metadata"])["title"])
+        for key in authors[source_id]:
+            label=authors[source_id][key]
+            displays[key]=min(displays.get(key,label),label)
+        for tid in sorted(assignments[source_id]):
+            for key in (None,*authors[source_id]):
+                groups[(key,tid)].append(row)
+                memberships+=1
+                if memberships>MAX_MEMBERSHIPS or len(groups)>MAX_PAGES:
+                    raise CoreError("topic views exceed membership or page budget")
+    pages={}
+    total_bytes=0
+
+    def add(path: str, data: str) -> None:
+        nonlocal total_bytes
+        value=data.encode("utf-8")
+        total_bytes+=len(value)
+        if path in pages:
+            raise IntegrityError("duplicate topic view path")
+        if len(pages)>=MAX_PAGES or total_bytes>MAX_BYTES:
+            raise CoreError("topic views exceed output budget")
+        pages[path]=value
+
+    def folder(key: str | None) -> PurePosixPath:
+        return (collection_root(collection) if key is None else
+                PurePosixPath(collection)/"authors"/_slug(key)/"topics")
+
+    per_scope: dict[str | None,list[tuple[object,str,int]]] = defaultdict(list)
+    for (key,tid),members in sorted(groups.items(),key=lambda pair:(pair[0][0] is not None,pair[0][0] or "",taxonomy.by_id[pair[0][1]].path)):
+        topic=taxonomy.by_id[tid]
+        path=(folder(key)/_name(topic)).as_posix()
+        title=topic.label if key is None else topic.label+" — "+displays[key]
+        lines=[_header(title,topic=topic,author=key),
+               "**Topic:** "+markdown_text(topic.tag),
+               markdown_text(topic.description),
+               f"**Sources:** {len(members)} (including descendant topics)",
+               "Document summaries are generated semantic metadata, not primary evidence. Follow the source links for verification.",
+               "## Sources"]
+        for row in members:
+            lines.extend([
+                "<!-- docsrc-source: "+row["source_id"]+" "+row["version_id"]+" -->",
+                "### "+(row["date_key"] or "Unknown date")+" — "+markdown_text(row["title"]),
+                relative_wikilink(row["path"],path,"Original source")+" · Version "+row["version_id"],
+                markdown_text(row["summary"]),
+            ])
+        add(path,"\n\n".join(lines).rstrip()+"\n")
+        per_scope[key].append((topic,path,len(members)))
+
+    # Collection index also provides navigation to author topic indexes.
+    # No empty author folders or topic files for unassigned topics.
+    for key in [None,*sorted(displays)]:
+        items=per_scope.get(key,[])
+        if key is not None and not items:
+            continue
+        path=(folder(key)/"index.md").as_posix()
+        title="Topics" if key is None else "Topics — "+displays[key]
+        lines=[_header(title,author=key),f"**Topics with sources:** {len(items)}"]
+        for topic,target,count in items:
+            lines.append("- "+relative_wikilink(target,path,topic.label)+" — "+str(count)+" sources")
+        if key is None and displays:
+            lines.extend(["","## Author topics"])
+            for author in sorted(displays):
+                if per_scope.get(author):
+                    lines.append("- "+relative_wikilink((folder(author)/"index.md").as_posix(),path,displays[author]))
+        elif key is not None:
+            lines.extend(["",relative_wikilink((collection_root(collection)/"index.md").as_posix(),path,"All collection topics")])
+        add(path,"\n".join(lines).rstrip()+"\n")
+    return pages

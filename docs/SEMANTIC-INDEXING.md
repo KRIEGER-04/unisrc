@@ -18,7 +18,7 @@ Optional per-collection library organization, independent of admission classific
 3a. Indexing (implemented CLI foundation): explicitly authorized text-only OpenAI or OpenRouter API calls, bounded batches that discover topics and summarize together, exact current-version selection, validation and atomic addition of new topics and assignments. No model tools or direct vault access. Incremental runs select only unindexed current versions, record reported usage/cost, never retry an uncertain call, and publish native tags separately. The invoking CLI performs inference without the writer lock, using the existing local CLI/socket for prepare/complete/publish. Oversized sources are processed in resumable contiguous sections; only fully covered sources receive document-level tags and a final synthesis. A Codex CLI adapter is deferred until it can be isolated from the private vault and host files. No live provider qualification yet.
 3b. Taxonomy consolidation (implemented): one explicitly authorized taxonomy-only model job proposes conservative equivalent-topic merges; proposals are stored for digest-confirmed review, preserve surviving stable IDs and aliases, and atomically remap both document and section memberships. No rereading source text, no reclassification, and no downstream deliveries. Stale proposals cannot apply. Remaining indexing: selective reclassification and reuse across metadata-only source revisions. Automatic incremental scheduling is opt-in and persisted per collection (3c). Do not trigger indexing on enrichment.
 4a. Local retrieval (implemented): exact topic ID/path/label/alias filters with descendant expansion, native topic tags, deterministic taxonomy phrase/definition matching, FTS5 summary and source-text union, deduplicated candidate sources with per-signal match flags. Once a scope is indexed, query exports read only candidate files; original source excerpts are ranked with semantic section matches prioritized and a source-diversity first pass. Report coverage before topic filters, verify accepted bytes and preserve source-version citations. With no semantic indexing, preserve lexical export fallback. No query-time inference. Owner HTTP search accepts topic filters. 4b. Remote retrieval (implemented): a distinct collection-scoped reader credential and pinned read-only destination support the same search and corpus export core. Capture credentials cannot read; reader credentials cannot capture, stage, manage the service or use delivery. The typed HTTP research API also accepts owner sessions for future dashboard use. No remote checkpoints, arbitrary output paths or attachment downloads. Dashboard controls remain outstanding.
-5. Views: extend the existing generated-file manifest mechanism; author-specific views/authors/<author>/topics/ and collection views/topics/ contain linked summaries, dates and counts. Optional on-demand cited LLM dossier synthesis keyed by source version set and generation. Regenerate navigation deterministically, mark syntheses stale after additions, remove revoked-source material. Avoid rewriting unaffected pages.
+5a. Thematic navigation (implemented): extend the existing generated-file manifest; collection views/topics/ and existing authors/<author-slug>/topics/ contain linked summaries, dates, counts, descriptions and exact version IDs, with descendant membership and deduplication. Existing doc library views enables them. Semantic publication refreshes only topic pages; unchanged files are not rewritten. Before a source revision, withdrawal or deletion, affected manifested pages are removed even if their taxonomy membership is stale. Checkpoints preserve ownership; transferred collections can regenerate derived pages. Optional on-demand cited LLM synthesis and cache freshness remain outstanding (5b).
 6. Dashboard: index and research section, per-collection and per-author progress (indexed/pending/failed/outdated), taxonomy, configured model, token/cost data when reported, build/pause/retry/refresh, corpus export and dossier generation.
 
 ## Manual indexing workflow (development branch)
@@ -105,6 +105,22 @@ stdout with statistics on stderr. Redirect to a local file if desired; reference
 identify server sources and are not rebased into the client filesystem. The
 remote ceiling is one million estimated output tokens and 32 MiB JSON per reply.
 No remote checkpoint writes or server-side output paths are accepted.
+
+## Thematic views
+
+Enable the existing generated views with doc library views. Topic pages appear
+in the actual author tree (authors/<author-slug>/topics/) and collection-wide
+views/topics/, with readable filenames and stable topic IDs. Parent topics
+include descendant memberships without duplicate sources. The collection topic
+index links to author topic indexes. Pages list verified original source links,
+accepted version IDs, dates and document summaries; these are generated navigation,
+not an additional source registry. No new model inference is required.
+
+Successful semantic publication and consolidation refresh topic pages; source
+lifecycle operations invalidate affected pages before changing evidence visibility.
+Only changed owned files are rewritten; edited or untracked files are never
+overwritten. Use doc library views for explicit repair/rebuild. Optional
+cross-source LLM synthesis will be implemented separately.
 
 ## Acceptance
 

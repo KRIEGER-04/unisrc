@@ -283,5 +283,10 @@ def publish_pending(library, actor: Actor, collection: str, *, limit: int = 128)
             # A partially published intent must settle before more writes.
             if library.db.execute("SELECT 1 FROM semantic_note_intents WHERE collection=?", (collection,)).fetchone():
                 break
+    # Native projections retain the same visible path. Rebuild only topic
+    # navigation after a batch, not the existing author/year source bodies.
+    from .author_views import refresh_topics_enabled
+    views=refresh_topics_enabled(library,collection)
     return {"published": count, "failures": failures,
-            "pending": SemanticRegistry(library.db).status(actor, collection)["pending_publication"]}
+            "pending": SemanticRegistry(library.db).status(actor, collection)["pending_publication"],
+            "topic_views":views}
