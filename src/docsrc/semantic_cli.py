@@ -1,0 +1,151 @@
+"""Local indexing command orchestration; hosted requests never hold the writer lock."""
+from __future__ import annotations
+
+from dataclasses import asdict
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from .core.commands import CoreError, Conflict
+from .core.filesystem import read_regular
+from .core.semantic_provider import MAX_RESPONSE, decode_json, infer, key_for, ProviderError
+from .core.semantic_pipeline import SYSTEM
+from .core.semantic_registry import SemanticRegistry
+
+
+def configure(parser, filters) -> None:
+    actions = parser.add_subparsers(dest="index_action", required=True)
+    actions.add_parser("status")
+    actions.add_parser("topics")
+    run = actions.add_parser("run", help="explicitly authorize bounded hosted indexing batches")
+    prep = actions.add_parser("prepare", help="claim a local batch for a separate trusted inference worker")
+    for p in (run, prep):
+        filters(p)
+        p.add_argument("--model", required=True)
+        p.add_argument("--max-input-tokens", type=int, default=40000)
+        p.add_argument("--max-documents", type=int, default=64)
+    run.add_argument("--allow-hosted", action="store_true", required=True)
+    run.add_argument("--max-batches", type=int, default=1)
+    run.add_argument("--max-output-tokens", type=int, default=16384)
+    finish = actions.add_parser("complete", help="commit a prepared batch's local JSON result")
+    fail = actions.add_parser("fail", help="settle an unsuccessful or interrupted batch")
+    cancel = actions.add_parser("cancel", help="explicitly cancel an uncertain batch")
+    for p in (finish, fail, cancel):
+        p.add_argument("job_id")
+        p.add_argument("--expect-installation", required=True)
+    finish.add_argument("--response", type=Path, required=True)
+    fail.add_argument("--code", choices=("provider_error", "invalid_response", "budget_exceeded", "interrupted"), required=True)
+    pub = actions.add_parser("publish", help="publish or retry already indexed native Obsidian metadata")
+    pub.add_argument("--limit", type=int, default=128)
+    pub.add_argument("--expect-installation")
+
+
+def execute(library, actor, args, selection):
+    from .core import semantic_pipeline as pipeline
+    collection = args.collection
+    reg = SemanticRegistry(library.db)
+    action = args.index_action
+    if action == "status":
+        return {"installation_id": library.installation.id, "collection": collection, **reg.status(actor, collection)}
+    if action == "topics":
+        revision, taxonomy = reg.taxonomy(actor, collection)
+        return {"revision": revision, "items": [asdict(t) for t in sorted(taxonomy.by_id.values(), key=lambda t: t.path)]}
+    if action == "prepare":
+        return pipeline.prepare(library, actor, collection, selection(args), args.model,
+                                max_input_tokens=args.max_input_tokens, max_documents=args.max_documents)
+    expected = getattr(args, "expect_installation", None)
+    if expected is not None and expected != library.installation.id:
+        raise Conflict("semantic worker installation changed")
+    if action == "complete":
+        envelope = decode_json(read_regular(args.response.expanduser().absolute(), MAX_RESPONSE + 65536))
+        return pipeline.complete(library, actor, collection, args.job_id, envelope)
+    if action == "fail":
+        reg.fail(actor, collection, args.job_id, args.code)
+        return {"state": "failed", "job_id": args.job_id}
+    if action == "cancel":
+        reg.cancel(actor, collection, args.job_id)
+        return {"state": "cancelled", "job_id": args.job_id}
+    if action == "publish":
+        return pipeline.publish_pending(library, actor, collection, limit=args.limit)
+    raise CoreError("run hosted indexing from the invoking CLI, not the service writer")
+
+
+def _invoke(state: Path, collection: str | None, argv: list[str]) -> dict:
+    cmd = [sys.executable, "-m", "docsrc", "--installation", str(state)]
+    if collection is not None:
+        cmd += ["--collection", collection]
+    result = subprocess.run([*cmd, "index", *argv], capture_output=True, check=False)
+    if result.returncode:
+        # The child may have committed a durable claim; do not retry on an
+        # uncertain socket result or expose its output/source material.
+        raise CoreError("semantic writer command failed or outcome uncertain; inspect doc index status")
+    value = decode_json(result.stdout)
+    if not isinstance(value, dict):
+        raise CoreError("unexpected semantic writer response")
+    return value
+
+
+def run(args, *, invoke=_invoke, provider=infer) -> dict:
+    """Explicit bounded operation, usable while doc serve owns the registry.
+
+    Each child is an ordinary local CLI command; it uses the existing owner
+    socket if the service is running. The parent holds no registry connection
+    or writer lock during inference. No automatically retried hosted calls.
+    """
+    if not args.allow_hosted or args.destination is not None:
+        raise CoreError("hosted indexing requires explicit local owner consent")
+    if not 1 <= args.max_batches <= 100 or not 1024 <= args.max_output_tokens <= 16384:
+        raise ValueError("invalid indexing run limits")
+    key_for(args.model)
+    state = args.installation.expanduser().absolute()
+    collection = args.collection
+    selection = []
+    for name in ("author", "tag", "kind"):
+        for value in getattr(args, name):
+            selection.extend(["--" + name, value])
+    for name in ("since", "until"):
+        if value := getattr(args, name):
+            selection.extend(["--" + name, value])
+    prepared_args = ["prepare", "--model", args.model, "--max-input-tokens", str(args.max_input_tokens),
+                     "--max-documents", str(args.max_documents), *selection]
+    batches = []
+    pinned = None
+    oversized = []
+    for _ in range(args.max_batches):
+        prepared = invoke(state, collection, prepared_args)
+        if pinned is not None and prepared["installation_id"] != pinned:
+            raise Conflict("installation changed during semantic run")
+        pinned = prepared["installation_id"]
+        collection = prepared["collection"]
+        oversized = prepared["oversized"]
+        batch = prepared["batch"]
+        if batch is None:
+            return {"collection": collection, "batches": batches, "oversized": oversized,
+                    "scan_limited": prepared["scan_limited"], "more_possible": prepared["scan_limited"] or bool(oversized)}
+        job_id = batch["id"]
+        fence = ["--expect-installation", pinned]
+        try:
+            result = provider(args.model, SYSTEM, prepared["payload"], max_output_tokens=args.max_output_tokens)
+        except ProviderError:
+            invoke(state, collection, ["fail", job_id, *fence, "--code", "provider_error"])
+            return {"collection": collection, "batches": batches, "failed_job": job_id,
+                    "error_code": "provider_error", "oversized": oversized}
+        # A private local file prevents corpus output from appearing in argv,
+        # shell history, service logs or the library. No data is uploaded here.
+        with tempfile.TemporaryDirectory(prefix="docsrc-semantic-") as folder:
+            path = Path(folder) / "result.json"
+            path.write_text(json.dumps(asdict(result), ensure_ascii=False, allow_nan=False), encoding="utf-8")
+            path.chmod(0o600)
+            completion = invoke(state, collection, ["complete", job_id, *fence, "--response", str(path)])
+        batches.append(completion)
+        if completion["state"] != "succeeded":
+            return {"collection": collection, "batches": batches, "failed_job": job_id,
+                    "error_code": completion["error_code"], "oversized": oversized}
+        publication = invoke(state, collection, ["publish", *fence, "--limit", str(args.max_documents)])
+        completion["publication"] = publication
+        if publication["failures"]:
+            return {"collection": collection, "batches": batches, "error_code": "publication_failed",
+                    "oversized": oversized}
+    return {"collection": collection, "batches": batches, "oversized": oversized, "more_possible": True}

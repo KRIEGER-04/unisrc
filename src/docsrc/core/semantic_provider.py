@@ -1,0 +1,116 @@
+"""Explicit text-only semantic inference. No agent tools, filesystem access or retries."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+
+from docsrc.acquisition.tls import tls_context
+from .commands import CoreError
+
+MAX_RESPONSE = 4 * 1024 * 1024
+MAX_OUTPUT_TOKENS = 16384
+MODEL = re.compile(r"(openai|openrouter):([A-Za-z0-9][A-Za-z0-9_.:/-]{0,199})\Z")
+
+
+class ProviderError(CoreError):
+    """Do not retain remote errors, response text or credentials."""
+
+
+def parse_model(value: str) -> tuple[str, str]:
+    match = MODEL.fullmatch(value) if isinstance(value, str) else None
+    if not match:
+        raise ValueError("model must be openai:MODEL or openrouter:PROVIDER/MODEL")
+    return match.group(1), match.group(2)
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def decode_json(data: str | bytes):
+    return json.loads(data, object_pairs_hook=_unique,
+                      parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite JSON")))
+
+
+@dataclass(frozen=True)
+class Inference:
+    response: object
+    input_tokens: int | None
+    output_tokens: int | None
+    cost: float | None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ProviderError("semantic provider redirected request")
+
+
+def _load(request: urllib.request.Request) -> bytes:
+    opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPSHandler(context=tls_context()))
+    with opener.open(request, timeout=180) as stream:
+        return stream.read(MAX_RESPONSE + 1)
+
+
+def key_for(model: str) -> str:
+    provider, _ = parse_model(model)
+    name = "OPENAI_API_KEY" if provider == "openai" else "OPENROUTER_API_KEY"
+    key = os.environ.get(name)
+    if not key or any(ord(c) < 33 or ord(c) > 126 for c in key):
+        raise CoreError("configure " + name + " before authorizing hosted indexing")
+    return key
+
+
+def infer(model: str, system: str, payload: dict, *, max_output_tokens: int = MAX_OUTPUT_TOKENS,
+          load=None) -> Inference:
+    """Exactly one text-only request. Never sends attachments, tools or local paths."""
+    provider, name = parse_model(model)
+    key = key_for(model)
+    if type(max_output_tokens) is not int or not 1024 <= max_output_tokens <= MAX_OUTPUT_TOKENS:
+        raise ValueError("invalid semantic output token limit")
+    endpoint = ("https://api.openai.com/v1/chat/completions" if provider == "openai"
+                else "https://openrouter.ai/api/v1/chat/completions")
+    request_payload = {
+        "model": name,
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+        "response_format": {"type": "json_object"},
+    }
+    if provider == "openai":
+        request_payload["max_completion_tokens"] = max_output_tokens
+        request_payload["store"] = False
+    else:
+        request_payload["max_tokens"] = max_output_tokens
+        request_payload["provider"] = {"allow_fallbacks": False, "data_collection": "deny",
+                                       "require_parameters": True}
+    request = urllib.request.Request(endpoint, data=json.dumps(request_payload, ensure_ascii=False).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + key}, method="POST")
+    try:
+        raw = (load or _load)(request)
+        if not isinstance(raw, bytes) or len(raw) > MAX_RESPONSE:
+            raise ValueError("oversize response")
+        obj = decode_json(raw)
+        if not isinstance(obj, dict) or len(obj["choices"]) != 1:
+            raise ValueError("unexpected completion")
+        choice = obj["choices"][0]
+        if choice["finish_reason"] != "stop" or choice["message"].get("tool_calls"):
+            raise ValueError("incomplete or nontext completion")
+        result = decode_json(choice["message"]["content"])
+        usage = obj.get("usage") or {}
+        def count(name):
+            value = usage.get(name)
+            return value if type(value) is int and 0 <= value <= 10**9 else None
+        cost = usage.get("cost")
+        cost = float(cost) if type(cost) in (float, int) and 0 <= cost <= 10**6 else None
+        return Inference(result, count("prompt_tokens"), count("completion_tokens"), cost)
+    except (OSError, urllib.error.URLError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+        # No remote response bodies, URLs, exception text or keys in logs.
+        raise ProviderError("semantic inference failed; no automatic retry") from None

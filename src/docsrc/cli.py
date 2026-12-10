@@ -53,6 +53,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--destination", help="named remote capture destination; never falls back to the local registry").completer = completion.destinations
     p.add_argument("--collection", help="domain collection; otherwise infer from the library working directory or sole collection").completer = completion.collections
     commands = p.add_subparsers(dest="command", required=True)
+    from . import semantic_cli
+    semantic_cli.configure(commands.add_parser("index", help="semantic indexing and native Obsidian tags"), filters)
     model = commands.add_parser("model", help="prepare the default local Whisper model")
     model_actions = model.add_subparsers(dest="model_action", required=True)
     prepare_model = model_actions.add_parser("prepare", help="download pinned Whisper weights to the private user cache")
@@ -599,6 +601,7 @@ def metadata_read_command(args: argparse.Namespace) -> bool:
         or args.command=="connectors" and args.connector_action in {"list","catalogue","export"}
         or args.command=="review" and args.review_action=="capacity"
         or args.command=="search"
+        or args.command=="index" and args.index_action in {"status","topics"}
         or args.command=="library" and (args.action in {"list","withdrawn","authors","tags","versions"}
             or args.action=="tag-vocabulary" and not (args.add or args.remove))
     )
@@ -616,7 +619,10 @@ def execute_metadata_read(library: Library, args: argparse.Namespace) -> int:
     args.collection=select_collection(local_installation_actor(library.db).collections,args.collection,
                                       library=library.installation.library,cwd=Path.cwd())
     actor=local_collection_actor(library.db,args.collection)
-    if args.command=="review":
+    if args.command=="index":
+        from .semantic_cli import execute as execute_index
+        emit(execute_index(library,actor,args,selection))
+    elif args.command=="review":
         emit(Staging(library).capacity(actor,args.collection))
     elif args.command=="search":
         # Exact registered Markdown verification still fails closed if a
@@ -745,6 +751,10 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         return 0
     args.collection = select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
     actor = local_collection_actor(db,args.collection)
+    if args.command=="index":
+        from .semantic_cli import execute as execute_index
+        emit(execute_index(library,actor,args,selection))
+        return 0
     if args.command=="migrate-legacy":
         from .core.legacy_migration import migrate
         if not args.apply and (args.audit_dir is not None or args.baseline is not None or args.cleanup_plan is not None):
@@ -989,6 +999,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise CoreError("completion does not select a destination or collection")
             sys.stdout.write(completion.shellcode(args.shell))
             return 0
+        if args.command=="index" and args.index_action=="run":
+            from .semantic_cli import run
+            result=run(args)
+            emit(result)
+            return int("error_code" in result)
         if args.destination is not None or args.command in {"destinations","capture-status","retry-remote","discard-remote"}:
             from .remote_client import execute_remote
             if args.command!="destinations" and args.destination is None:

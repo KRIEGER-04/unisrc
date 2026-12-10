@@ -155,7 +155,8 @@ class SemanticRegistry:
             raise Conflict("semantic batch is not running")
         return job
 
-    def complete(self, actor: Actor, collection: str, job_id: str, response: object) -> int:
+    def complete(self, actor: Actor, collection: str, job_id: str, response: object, *,
+                 additions: tuple[Topic, ...] = (), usage: tuple = (None, None, None)) -> int:
         """Validate the complete response and publish all memberships atomically.
 
         This commits registry metadata only; accepted artifact hashes, source
@@ -173,8 +174,21 @@ class SemanticRegistry:
                             for r in items):
             raise Conflict("source changed during semantic batch")
         expected = tuple(r["version_id"] for r in items)
-        results = validate_batch(response, expected, taxonomy)
+        if (any(t.id in taxonomy.by_id or t.path in taxonomy.by_path for t in additions)
+                or len(taxonomy.by_id) + len(additions) > MAX_TOPICS):
+            raise ValueError("invalid semantic taxonomy additions")
+        combined = Taxonomy((*taxonomy.by_id.values(), *additions))
+        results = validate_batch(response, expected, combined)
         with self.db:
+            if additions:
+                for topic in additions:
+                    self.db.execute("INSERT INTO semantic_topics VALUES (?,?,?,?,?,?)",
+                                    (collection, topic.id, topic.path, topic.label, topic.description, _json(topic.aliases)))
+                self.db.execute("UPDATE semantic_taxonomies SET revision=? WHERE collection=?",
+                                (revision + 1, collection))
+                # Adding topics cannot invalidate an unchanged published note.
+                self.db.execute("""UPDATE semantic_note_projections SET taxonomy_revision=?
+                    WHERE collection=? AND taxonomy_revision=?""", (revision + 1, collection, revision))
             for item, result in zip(items, results, strict=True):
                 source_id = item["source_id"]
                 self.db.execute("DELETE FROM semantic_topic_assignments WHERE collection=? AND source_id=?",
@@ -185,8 +199,9 @@ class SemanticRegistry:
                     (collection, source_id, result.version_id, job_id, result.summary))
                 self.db.executemany("INSERT INTO semantic_topic_assignments VALUES (?,?,?)",
                                     ((collection, source_id, topic_id) for topic_id in result.topic_ids))
-            updated = self.db.execute("""UPDATE semantic_jobs SET state='succeeded',finished_at=?
-                WHERE collection=? AND id=? AND state='running'""", (_now(), collection, job_id)).rowcount
+            updated = self.db.execute("""UPDATE semantic_jobs SET state='succeeded',finished_at=?,
+                input_tokens=?,output_tokens=?,cost=?
+                WHERE collection=? AND id=? AND state='running'""", (_now(), *usage, collection, job_id)).rowcount
             if updated != 1:
                 raise Conflict("semantic batch changed during commit")
         return len(results)
@@ -260,8 +275,11 @@ class SemanticRegistry:
             LEFT JOIN semantic_classifications c ON (c.collection,c.source_id)=(p.collection,p.source_id)
             WHERE p.collection=? AND s.visibility='active'""",(revision,collection)).fetchone()
         intents = self.db.execute("SELECT count(*) FROM semantic_note_intents WHERE collection=?",(collection,)).fetchone()[0]
+        usage = dict(self.db.execute("""SELECT sum(input_tokens) AS input_tokens,sum(output_tokens) AS output_tokens,
+            sum(cost) AS reported_cost,count(input_tokens) AS measured_batches,count(cost) AS priced_batches
+            FROM semantic_jobs WHERE collection=? AND state='succeeded'""",(collection,)).fetchone())
         return {"taxonomy_revision": revision, "topics": len(taxonomy.by_id),
                 "active_sources": total, "indexed": indexed, "unindexed": total - indexed,
                 "published": published, "current_projections": current, "stale_projections": published-current,
                 "pending_publication": indexed-current, "publication_intents": intents,
-                "running_job": dict(running) if running else None, "jobs": counts}
+                "running_job": dict(running) if running else None, "jobs": counts, "usage": usage}

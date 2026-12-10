@@ -265,7 +265,7 @@ def sx_rank(rows,query,budget=None):
 def sx_render_entry(e,args):
     title=e['title'] or Path(e['path']).stem
     if args.author:
-        heading='## '+e['publication_display']
+        heading='## '+e.get('publication_display', e.get('display_date') or 'Unknown date')
         if e['kind']!='tweet': heading+=' — '+title
     elif args.timeline or args.query:
         heading=f"### {e['date'] or 'Unknown date'} — {e['kind'].title()}"
@@ -291,7 +291,7 @@ def assemble_export(rows: list[dict], args, previous: dict[str, str]):
     rows=[e for e in rows if previous.get(e['path'])!=e['fingerprint']]
     chronological=bool(args.author) or args.timeline
     if args.query: rows=sx_rank(rows,args.query,args.tokens)
-    elif args.author: rows.sort(key=lambda e:(e['publication_order'],e['path']))
+    elif args.author: rows.sort(key=lambda e:(e.get('publication_order', e['date'] or '9999'),e['path']))
     elif chronological: rows.sort(key=lambda e:(e['date'] or '9999',e['path']))
     else: rows.sort(key=lambda e:(SX_KINDS.index(e['kind']),e['date'] or '9999',e['path']))
     title='# '+('Author corpus: '+', '.join(args.author) if args.author else 'Source corpus')

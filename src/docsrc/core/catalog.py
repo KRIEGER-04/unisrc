@@ -174,12 +174,16 @@ class Catalog:
             (collection,)).fetchone()[0]
 
     def rows(self, actor: Actor, selection: Selection, collection: str = "reference",
-             *, query: str | None = None, limit: int = 100, offset: int = 0) -> list[dict]:
+             *, query: str | None = None, limit: int = 100, offset: int = 0,
+             semantic_unindexed: bool = False) -> list[dict]:
         actor.require(collection)
         if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid library page")
         conditions=["s.collection=?","s.visibility='active'"]
         args: list[Any]=[collection]
+        if semantic_unindexed:
+            conditions.append("""NOT EXISTS (SELECT 1 FROM semantic_classifications sc
+                WHERE sc.collection=s.collection AND sc.source_id=s.id AND sc.version_id=v.id)""")
         if selection.author:
             conditions.append("EXISTS (SELECT 1 FROM library_authors u WHERE u.source_id=s.id AND u.author_key IN ("+
                               ",".join("?" for _ in selection.author)+"))")
