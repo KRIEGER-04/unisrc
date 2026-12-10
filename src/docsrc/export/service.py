@@ -123,7 +123,7 @@ def prepare_export(library: Library, actor: Actor, options: ExportOptions,
             body=clean_tweet_body(body)
         meta=row["metadata"]
         publication_order,publication_display=publication_stamp(meta.get("published_at"),row["date_key"])
-        rows.append(dict(path=row["markdown_path"],kind=row["kind"],title=markdown_text(sx_line(meta["title"])),
+        rows.append(dict(path=row["visible_markdown_path"],kind=row["kind"],title=markdown_text(sx_line(meta["title"])),
                          date=row["date_key"],display_date=row["date_key"] or "Unknown date",
                          publication_order=publication_order,publication_display=publication_display,
                          author=markdown_text(sx_line(", ".join(meta["authors"]))),

@@ -26,6 +26,7 @@ def status(library: Library, actor: Actor, collection: str = "reference") -> dic
     batches = count("SELECT count(*) FROM connector_batches b JOIN connector_instances i ON i.id=b.instance_id WHERE i.collection=?")
     stage_cleanup = count("SELECT count(*) FROM stage_payloads WHERE collection=? AND status IN ('writing','cleanup')")
     reviews = count("SELECT count(*) FROM review_requests WHERE collection=? AND status='pending'")
+    semantic_intents = count("SELECT count(*) FROM semantic_note_intents WHERE collection=?")
     transfer=db.execute("SELECT state,transfer_id FROM collection_transfers WHERE collection=?",(collection,)).fetchone()
     return {"installation_id": installation.id, "library": str(installation.library), "collection":collection,
           "transfer":dict(transfer) if transfer else None,
@@ -40,11 +41,11 @@ def status(library: Library, actor: Actor, collection: str = "reference") -> dic
           "pending_connector_batches": batches,
           "staging": Staging(library).capacity(actor,collection),
           "pending_stage_payload_cleanup": stage_cleanup,
-          "pending_reviews": reviews,
+          "pending_reviews": reviews, "pending_semantic_note_intents": semantic_intents,
           "consumer_subscriptions": count("SELECT count(*) FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'"),
           "pending_deliveries": count("SELECT count(*) FROM consumer_deliveries WHERE collection=? AND state IN ('pending','leased')"),
           "acknowledged_deliveries": count("SELECT count(*) FROM consumer_deliveries WHERE collection=? AND state='acked'"),
-          "recovery_required": pending + cleanup + groups + deletions + batches + reviews + stage_cleanup > 0}
+          "recovery_required": pending + cleanup + groups + deletions + batches + reviews + stage_cleanup + semantic_intents > 0}
 
 
 def operations(library: Library, actor: Actor, collection: str = "reference") -> dict:
@@ -52,6 +53,8 @@ def operations(library: Library, actor: Actor, collection: str = "reference") ->
     health=status(library,actor,collection)
     db=library.db
     queries={
+        "semantic_notes": """SELECT id AS operation_id,source_id,version_id,phase FROM semantic_note_intents
+            WHERE collection=? ORDER BY id LIMIT 50""",
         "deliveries": """SELECT d.subscription_id,d.event_id,e.kind,d.state,d.attempts,d.due_at,d.lease_until
             FROM consumer_deliveries d JOIN delivery_events e ON e.id=d.event_id
             WHERE d.collection=? AND d.state IN ('pending','leased') ORDER BY e.sequence,d.subscription_id LIMIT 50""",

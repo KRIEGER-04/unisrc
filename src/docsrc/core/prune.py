@@ -128,8 +128,9 @@ def prune(library, actor, collection, *, confirm=None, discard_generated_conflic
              s.current_version_id=v.id AS current
         FROM artifacts a JOIN versions v ON a.version_id=v.id JOIN sources s ON s.id=v.source_id
         WHERE s.collection=?
-        UNION ALL SELECT path,sha256,size,NULL,NULL,0 FROM observation_artifacts WHERE collection=?""",
-        (collection,collection)))
+        UNION ALL SELECT path,sha256,size,NULL,NULL,0 FROM observation_artifacts WHERE collection=?
+        UNION ALL SELECT path,sha256,size,source_id,'markdown',1 FROM semantic_note_projections WHERE collection=?""",
+        (collection,collection,collection)))
     by_size=defaultdict(list)
     canonical={}
     for row in rows:

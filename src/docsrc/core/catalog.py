@@ -213,10 +213,11 @@ class Catalog:
             order="score,s.id"
         sql="""SELECT s.id AS source_id,s.namespace,s.external_id,v.id AS version_id,
                   v.coverage,v.metadata,v.accepted_at,c.kind,c.date_key,c.year,a.path AS markdown_path,
-                  a.sha256 AS markdown_sha256,"""+score+"""
+                  a.sha256 AS markdown_sha256,coalesce(p.path,a.path) AS visible_markdown_path,"""+score+"""
                FROM sources s JOIN versions v ON v.id=s.current_version_id
                JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
-               JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'"""+join+"""
+               JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
+               LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id,p.version_id)=(s.collection,s.id,v.id)"""+join+"""
                WHERE """+" AND ".join(conditions)+" ORDER BY "+order+" LIMIT ? OFFSET ?"
         return [{**dict(r),"metadata":json.loads(r["metadata"])}
                 for r in self.db.execute(sql,(*args,limit,offset))]

@@ -298,7 +298,8 @@ class Library:
         owners=self.db.execute("""SELECT a.role,a.sha256,a.size,s.collection
             FROM artifacts a JOIN versions v ON v.id=a.version_id JOIN sources s ON s.id=v.source_id
             WHERE a.path=? UNION ALL SELECT role,sha256,size,collection FROM observation_artifacts
-            WHERE path=?""",(path,path)).fetchall()
+            WHERE path=? UNION ALL SELECT 'markdown',sha256,size,collection FROM semantic_note_projections
+            WHERE path=?""",(path,path,path)).fetchall()
         if any(r["role"]==MARKDOWN_ROLE or r["collection"]!=collection or
                (r["sha256"],r["size"])!=(asset.digest,len(asset.data)) for r in owners):
             raise Conflict("adopted artifact has conflicting or mutable ownership: "+path)
@@ -445,6 +446,8 @@ class Library:
                 base = ""
             else:
                 current = source["current_version_id"]
+                from .semantic_notes import restore_current
+                restore_current(self,request.collection,source_id,current)
                 self._verify_version(current)
                 old = self.db.execute(
                     "SELECT * FROM artifacts WHERE version_id=? AND role='markdown'", (current,)
@@ -464,8 +467,8 @@ class Library:
             if adoption is not None:
                 markdown_path=adoption.markdown_path
                 base=str(PurePosixPath(markdown_path).parent)
-                if self.db.execute("SELECT 1 FROM artifacts WHERE path=? UNION ALL SELECT 1 FROM observation_artifacts WHERE path=?",
-                                   (markdown_path,markdown_path)).fetchone():
+                if self.db.execute("SELECT 1 FROM artifacts WHERE path=? UNION ALL SELECT 1 FROM observation_artifacts WHERE path=? UNION ALL SELECT 1 FROM semantic_note_projections WHERE path=?",
+                                   (markdown_path,markdown_path,markdown_path)).fetchone():
                     raise Conflict("legacy canonical note already has an owner")
                 verify(self._path(markdown_path),sha256(adoption.markdown),len(adoption.markdown))
         if markdown_path is None:
@@ -709,6 +712,8 @@ class Library:
             self.db.execute("UPDATE requests SET operation_id=NULL WHERE operation_id=? AND status IN ('saved','duplicate')", (op,))
 
     def recover(self) -> None:
+        from .semantic_notes import recover as recover_semantic_notes
+        recover_semantic_notes(self)
         from .deletion import recover_deletions
         recover_deletions(self)
         from docsrc.connectors.scheduler import recover_batches
@@ -724,9 +729,11 @@ class Library:
         actor.require(collection)
         rows = self.db.execute(
             """SELECT s.id AS source_id, s.namespace, s.external_id, v.id AS version_id,
-                      v.coverage,v.metadata,v.accepted_at,a.path AS markdown_path,a.sha256 AS markdown_sha256
+                      v.coverage,v.metadata,v.accepted_at,a.path AS markdown_path,a.sha256 AS markdown_sha256,
+                      coalesce(p.path,a.path) AS visible_markdown_path
                FROM sources s JOIN versions v ON s.current_version_id=v.id
                JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
+               LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id,p.version_id)=(s.collection,s.id,v.id)
                WHERE s.collection=? AND s.visibility='active' ORDER BY v.accepted_at DESC, s.id LIMIT 1000""", (collection,)
         )
         return [{**dict(row), "metadata": json.loads(row["metadata"])} for row in rows]
@@ -736,9 +743,11 @@ class Library:
         rows = self.db.execute(
             """SELECT v.id AS version_id,v.coverage,v.metadata,v.accepted_at,
                       (s.current_version_id=v.id) AS is_current,
-                      a.path AS markdown_path,a.sha256 AS markdown_sha256
+                      a.path AS markdown_path,a.sha256 AS markdown_sha256,
+                      coalesce(p.path,a.path) AS visible_markdown_path
                FROM sources s JOIN versions v ON v.source_id=s.id
                JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
+               LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id,p.version_id)=(s.collection,s.id,v.id)
                WHERE s.collection=? AND s.id=? AND s.visibility='active' ORDER BY v.accepted_at DESC,v.id""",
             (collection, source_id),
         ).fetchall()

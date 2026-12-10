@@ -49,6 +49,7 @@ DIRECT = (
     "consumer_subscriptions", "consumer_deliveries",
     "semantic_taxonomies", "semantic_topics", "semantic_jobs", "semantic_job_items",
     "semantic_classifications", "semantic_topic_assignments",
+    "semantic_note_projections", "semantic_note_intents",
 )
 SCOPE = {
     "collections": "id=?",
@@ -153,15 +154,16 @@ def _owned_files(db: sqlite3.Connection, collection: str) -> tuple[list[dict], l
             raise IntegrityError("conflicting transfer artifact ownership")
         entries[key] = entry
 
-    for table in ("artifacts", "observation_artifacts"):
+    for table in ("artifacts", "observation_artifacts", "semantic_note_projections"):
         for row in _rows(db, table, collection):
             add("library", row["path"], row["sha256"], row["size"])
     # Refuse a corrupt registry claiming another collection's file even if
     # the selected collection's path prefix looks correct.
     for row in db.execute("""SELECT a.path FROM artifacts a JOIN versions v ON v.id=a.version_id
         JOIN sources s ON s.id=v.source_id WHERE s.collection<>?
-        UNION ALL SELECT path FROM observation_artifacts WHERE collection<>?""",
-        (collection, collection)):
+        UNION ALL SELECT path FROM observation_artifacts WHERE collection<>?
+        UNION ALL SELECT path FROM semantic_note_projections WHERE collection<>?""",
+        (collection, collection, collection)):
         if ("library", row["path"]) in entries:
             raise IntegrityError("cross-collection artifact ownership")
 

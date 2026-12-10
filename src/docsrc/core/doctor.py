@@ -122,8 +122,9 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
           FROM artifacts a JOIN versions v ON a.version_id=v.id
           JOIN sources s ON v.source_id=s.id WHERE s.collection=?
         UNION ALL SELECT path,sha256,size,0,0 FROM observation_artifacts WHERE collection=?
+        UNION ALL SELECT path,sha256,size,1,0 FROM semantic_note_projections WHERE collection=?
         ORDER BY path
-    """, (collection, collection))
+    """, (collection, collection, collection))
     owned: dict[str, tuple[str, int, bool, bool]] = {}
     for row in records:
         path = row["path"]
@@ -261,15 +262,18 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
     # Generated annual pages repeat canonical tweet content. Do not count
     # an acknowledged unavailable original again in those derived pages.
     # Use only exact vault-root screenshot targets from verified active notes.
+    visible_paths={r["accepted_path"]:r["path"] for r in db.execute("""SELECT a.path AS accepted_path,p.path
+        FROM semantic_note_projections p JOIN artifacts a ON a.version_id=p.version_id AND a.role='markdown'
+        WHERE p.collection=?""",(collection,))}
     active_targets={target for path,digest,size in verified_notes if path not in generated
-                    for target in acks.get((path,digest),set())
-                    if path.startswith("reference/tweets/posts/")
+                    for target in acks.get((visible_paths.get(path,path),digest),set())
+                    if visible_paths.get(path,path).startswith("reference/tweets/posts/")
                     and target.startswith("reference/tweets/raw/")}
     for path,digest,size in verified_notes:
         try:
             body=verify(managed_path(root,path),digest,size).decode("utf-8")
             for code,target in audit_links(body,path,available):
-                if code=="unresolved_local_link" and (target in acks.get((path,digest),set())
+                if code=="unresolved_local_link" and (target in acks.get((visible_paths.get(path,path),digest),set())
                         or path in generated and target in active_targets):
                     acknowledged[code]+=1
                     acknowledged_by_note[path]+=1

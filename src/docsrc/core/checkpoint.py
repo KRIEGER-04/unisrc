@@ -299,8 +299,9 @@ def _registry_check(path: Path, value: dict):
                     or any(not isinstance(t,str) or not t for t in entry["targets"])):
                 raise IntegrityError("invalid checkpoint legacy link acknowledgement")
             if not db.execute("""SELECT 1 FROM sources s JOIN artifacts a ON a.version_id=s.current_version_id
+                LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id,p.version_id)=(s.collection,s.id,s.current_version_id)
                 WHERE s.collection='reference' AND s.visibility='active' AND a.role='markdown'
-                AND a.path=? AND a.sha256=?""",(entry["path"],entry["sha256"])).fetchone():
+                AND coalesce(p.path,a.path)=? AND a.sha256=?""",(entry["path"],entry["sha256"])).fetchone():
                 raise IntegrityError("legacy acknowledgement is not bound to current registered note")
             seen.add(entry["path"])
         missing=db.execute("""SELECT count(*) FROM sources s
@@ -356,8 +357,9 @@ def create(library: Library) -> dict:
                "stage_directories":dirs,"author_views":views,
                "legacy_adopted":os.path.lexists(installation.state/"legacy-adoption-reference.json")}
         from .legacy_cleanup import acknowledgements
-        active={(r["path"],r["sha256"]) for r in library.db.execute("""SELECT a.path,a.sha256
+        active={(r["path"],r["sha256"]) for r in library.db.execute("""SELECT coalesce(p.path,a.path) AS path,a.sha256
             FROM sources s JOIN artifacts a ON a.version_id=s.current_version_id
+            LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id,p.version_id)=(s.collection,s.id,s.current_version_id)
             WHERE s.collection='reference' AND s.visibility='active' AND a.role='markdown'""")}
         acks=[{"path":path,"sha256":digest,"targets":sorted(targets)}
               for (path,digest),targets in sorted(acknowledgements(library).items())

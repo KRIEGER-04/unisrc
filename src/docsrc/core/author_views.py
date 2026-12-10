@@ -141,11 +141,12 @@ def _render(library, collection: str) -> dict[str, bytes]:
     actor = local_collection_actor(library.db, collection)
     rows = library.db.execute("""
         SELECT u.author_key,u.display,c.kind,c.year,c.date_key,s.id AS source_id,
-               v.id AS version_id,v.metadata,a.path AS markdown_path
+               v.id AS version_id,v.metadata,coalesce(p.path,a.path) AS markdown_path
         FROM library_authors u JOIN library_catalog c ON c.source_id=u.source_id
         JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
         JOIN versions v ON v.id=c.version_id
         JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
+        LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id,p.version_id)=(s.collection,s.id,v.id)
         WHERE s.collection=? AND s.visibility='active'
         ORDER BY u.author_key,c.kind,c.date_key='',c.date_key,s.id
     """, (collection,))

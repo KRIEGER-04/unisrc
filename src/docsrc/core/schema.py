@@ -155,6 +155,35 @@ CREATE TABLE IF NOT EXISTS semantic_topic_assignments (
     FOREIGN KEY (collection,topic_id) REFERENCES semantic_topics(collection,id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS semantic_topic_lookup ON semantic_topic_assignments(collection,topic_id,source_id);
+
+-- A projection owns the visible note; artifacts retain exact accepted bytes.
+CREATE TABLE IF NOT EXISTS semantic_note_projections (
+    collection TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    sha256 TEXT NOT NULL,
+    size INTEGER NOT NULL CHECK (size >= 0),
+    taxonomy_revision INTEGER NOT NULL CHECK (taxonomy_revision > 0),
+    job_id TEXT NOT NULL,
+    PRIMARY KEY (collection,source_id),
+    FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id) ON DELETE CASCADE,
+    FOREIGN KEY (source_id,version_id) REFERENCES versions(source_id,id) ON DELETE CASCADE,
+    FOREIGN KEY (collection,job_id) REFERENCES semantic_jobs(collection,id)
+);
+CREATE TABLE IF NOT EXISTS semantic_note_intents (
+    collection TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    id TEXT NOT NULL UNIQUE,
+    digest TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN ('pending','cleanup')),
+    plan TEXT NOT NULL,
+    PRIMARY KEY (collection,source_id),
+    FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id),
+    FOREIGN KEY (source_id,version_id) REFERENCES versions(source_id,id)
+);
+
 CREATE TRIGGER IF NOT EXISTS semantic_source_changed
 AFTER UPDATE OF current_version_id,visibility ON sources
 WHEN OLD.current_version_id IS NOT NEW.current_version_id OR NEW.visibility<>'active'

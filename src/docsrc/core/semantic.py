@@ -160,6 +160,8 @@ def render_enrichment(accepted: bytes, classification: Classification, taxonomy:
     artifact ownership are the responsibility of the lifecycle integration.
     """
     text = accepted.decode("utf-8")
+    bom = "\ufeff" if text.startswith("\ufeff") else ""
+    text = text.removeprefix("\ufeff")
     lines = text.splitlines(keepends=True)
     newline = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
     if lines and lines[0].rstrip("\r\n") == "---":
@@ -200,4 +202,4 @@ def render_enrichment(accepted: bytes, classification: Classification, taxonomy:
             seen.add(tag)
     header[start:stop] = ["tags: " + json.dumps(merged, ensure_ascii=False) + newline]
     header.append(SUMMARY_FIELD + ": " + json.dumps(classification.summary, ensure_ascii=False) + newline)
-    return ("---" + newline + "".join(header) + close + body).encode("utf-8")
+    return (bom + "---" + newline + "".join(header) + close + body).encode("utf-8")

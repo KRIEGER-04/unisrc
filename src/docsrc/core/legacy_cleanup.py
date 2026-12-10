@@ -99,7 +99,7 @@ def _write_acknowledgements(library,notes):
         fsync_dir(target.parent)
 
 def _owned(library):
-    paths={r[0] for r in library.db.execute("SELECT path FROM artifacts UNION SELECT path FROM observation_artifacts")}
+    paths={r[0] for r in library.db.execute("SELECT path FROM artifacts UNION SELECT path FROM observation_artifacts UNION SELECT path FROM semantic_note_projections")}
     from .author_views import inventory
     for collection in list_collections(library.db):
         view=inventory(library,collection)
@@ -329,6 +329,8 @@ def cleanup(library, actor, collection, *, archive: Path, apply=False, confirm=N
     require_migration_ready(library.installation)
     require_collection_writable(library.db,collection)
     _quiescent(library,[collection])
+    if library.db.execute("SELECT 1 FROM semantic_note_projections WHERE collection=?",(collection,)).fetchone():
+        raise Conflict("restore semantic note projections before legacy link repair")
     vault=library.installation.library
     archive=normalized_root(archive)
     ensure_separate(archive,vault)

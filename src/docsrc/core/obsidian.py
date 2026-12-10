@@ -85,7 +85,9 @@ def local_embed(library, actor: Actor, collection: str, locator: str, *,
     path=None
     if root is not None and (library.installation.library==root or root in library.installation.library.parents):
         # Return the exact verified revision's path, not an unverified current note.
-        path=(library.installation.library/result.markdown_path).relative_to(root).as_posix()
+        from .semantic_notes import visible_path
+        note_path=visible_path(library,collection,result.source_id,result.version_id,result.markdown_path)
+        path=(library.installation.library/note_path).relative_to(root).as_posix()
         new={a["sha256"]:Path(os.path.relpath(library.installation.library/a["path"],base)).as_posix() for a in assets}
         logical=resolve_asset_links(logical,new)
     else:

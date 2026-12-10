@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+from pathlib import PurePosixPath
 import os
 from pathlib import Path
 import re
@@ -53,6 +54,7 @@ def _blockers(library: Library, collection: str) -> list[str]:
     db=library.db
     checks=[
         ("SELECT 1 FROM requests WHERE collection=? AND operation_id IS NOT NULL", "unfinished save or save cleanup"),
+        ("SELECT 1 FROM semantic_note_intents WHERE collection=?", "unfinished semantic note publication"),
         ("SELECT 1 FROM acquisition_groups WHERE collection=? AND completed_at IS NULL", "unfinished acquisition group"),
         ("SELECT 1 FROM stage_payloads WHERE collection=? AND status<>'owned'", "unfinished private payload cleanup"),
         ("SELECT 1 FROM stage_candidates WHERE collection=? AND (state IN ('promoting','promoted_cleanup','discarding') OR retrieval='acquiring')", "unfinished review action"),
@@ -86,6 +88,8 @@ def withdraw(library: Library, actor: Actor, source_id: str, expected_version: s
     if source["visibility"]!="active" or _blockers(library,collection):
         raise Conflict("settle unfinished operations before withdrawal")
     from .author_views import invalidate, refresh_enabled
+    from .semantic_notes import restore_current
+    restore_current(library,collection,source_id,expected_version)
     invalidate(library,collection,source_id=source_id)
     with library.db:
         # Historical receipts and exact bytes remain, but normal reads are fenced.
@@ -255,6 +259,27 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
                     re.escape(first["sha256"])+r"(?:\.[a-z0-9]+)?",parts[3]))
             if not native and not legacy_owned_path(collection,path):
                 blockers.append("unexpected registered artifact path: "+path)
+    # The visible enrichment is owned separately; include it in the same
+    # exact confirmation and durable quarantine/purge, not an untracked file.
+    projection=db.execute("SELECT * FROM semantic_note_projections WHERE collection=? AND source_id=?",
+                          (collection,source_id)).fetchone()
+    if projection:
+        path=projection["path"]
+        accepted=db.execute("""SELECT path FROM artifacts WHERE version_id=?
+            AND role='markdown' AND name='document.md'""",(projection["version_id"],)).fetchone()
+        p=PurePosixPath(path)
+        if (not p.parts or p.parts[0]!=collection or p.name.startswith(".") or p.suffix.lower()!=".md"
+                or accepted is None or accepted["path"]!=p.with_name(".version-"+projection["version_id"]+".md").as_posix()
+                or projection["version_id"]!=source["current_version_id"]):
+            blockers.append("unexpected semantic projection path: "+path)
+        if (path in paths or db.execute("SELECT 1 FROM artifacts WHERE path=? UNION ALL SELECT 1 FROM observation_artifacts WHERE path=?",
+                                       (path,path)).fetchone()):
+            blockers.append("semantic projection has conflicting ownership: "+path)
+        owner={"plane":"semantic","source_id":source_id,"collection":collection,
+               "owner":projection["version_id"],"actor":"","role":"semantic_markdown","name":"document.md",
+               "path":path,"sha256":projection["sha256"],"size":projection["size"]}
+        files.append({"root":"library","path":path,"sha256":projection["sha256"],"size":projection["size"],
+                      "owners":[owner],"action":"delete"})
     groups=[]
     group_keys=sorted({(r["actor"],r["parent_id"]) for r in requests if r["parent_id"]})
     for actor_id,parent in group_keys:

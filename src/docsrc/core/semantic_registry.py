@@ -49,6 +49,8 @@ class SemanticRegistry:
         if not actor.can_manage_identity:
             raise CoreError("semantic index management is not authorized")
         require_collection_writable(self.db, collection)
+        if self.db.execute("SELECT 1 FROM semantic_note_intents WHERE collection=?",(collection,)).fetchone():
+            raise Conflict("recover unfinished semantic note publication first")
 
     def taxonomy(self, actor: Actor, collection: str) -> tuple[int, Taxonomy]:
         actor.require(collection)
@@ -252,6 +254,14 @@ class SemanticRegistry:
             WHERE collection=? AND state='running'""", (collection,)).fetchone()
         counts = {r["state"]: r["n"] for r in self.db.execute(
             "SELECT state,count(*) AS n FROM semantic_jobs WHERE collection=? GROUP BY state", (collection,))}
+        published, current = self.db.execute("""SELECT count(p.source_id),
+            coalesce(sum(p.version_id=c.version_id AND p.job_id=c.job_id AND p.taxonomy_revision=?),0)
+            FROM semantic_note_projections p JOIN sources s ON (s.collection,s.id)=(p.collection,p.source_id)
+            LEFT JOIN semantic_classifications c ON (c.collection,c.source_id)=(p.collection,p.source_id)
+            WHERE p.collection=? AND s.visibility='active'""",(revision,collection)).fetchone()
+        intents = self.db.execute("SELECT count(*) FROM semantic_note_intents WHERE collection=?",(collection,)).fetchone()[0]
         return {"taxonomy_revision": revision, "topics": len(taxonomy.by_id),
                 "active_sources": total, "indexed": indexed, "unindexed": total - indexed,
+                "published": published, "current_projections": current, "stale_projections": published-current,
+                "pending_publication": indexed-current, "publication_intents": intents,
                 "running_job": dict(running) if running else None, "jobs": counts}
