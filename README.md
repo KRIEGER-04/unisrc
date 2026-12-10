@@ -17,7 +17,14 @@ Implementation is in development.
 
 ### Currently available (U1/U2 foundation)
 
-Install with `pip install -e .` (Python 3.12+). The unified CLI now supports a private installation, saving UTF-8 Markdown/text, PDF text layers, WebVTT, supplied HTML, public websites and explicit bookmarks, deterministic local batches, verified Markdown reads, and registry status:
+Install once as a user-wide CLI with an existing Python 3.12+ and uv. On macOS, `brew install uv` provides the installer if needed. From the checkout, run:
+
+```sh
+uv tool install --no-managed-python .
+uv tool update-shell
+```
+
+Open a new shell if PATH was updated; `doc --help` should work from any directory. No manual venv creation or activation, and no changes to system Python packages. The installer maintains the tool's private dependencies behind the scenes. To update after pulling a new revision, run `uv tool install --reinstall --no-managed-python .` from the checkout. For a specific installed interpreter, add `--python /absolute/path/to/python3.12`. Developers may still use `pip install -e .` inside their test environment. The unified CLI now supports a private installation, saving UTF-8 Markdown/text, PDF text layers, WebVTT, supplied HTML, public websites and explicit bookmarks, deterministic local batches, verified Markdown reads, and registry status:
 
 ```sh
 doc --installation /path/to/private-state init --library /path/to/library
@@ -112,7 +119,7 @@ The normal add/stage command infers author timelines from profile URLs; status U
 
 ### Live retrieval diagnostics
 
-If a provider fetch fails, the CLI reports the provider HTTP status, DNS/connection error, TLS verification failure or bounded response error where available. For a TLS certificate error, check the trust store of the Python interpreter used by `doc` (on macOS python.org distributions, run the matching Install Certificates.command if needed). Do not disable TLS verification. Direct provider connections validate all public DNS addresses and do not use ambient HTTP proxy settings. Re-run the same `doc add URL` after correcting the issue; a pre-save retrieval failure does not create a library document.
+If a provider fetch fails, the CLI reports the provider HTTP status, DNS/connection error, TLS verification failure or bounded response error where available. Python provider connections use the operating system's native trust store (macOS Keychain or Linux system CAs) via truststore, irrespective of the interpreter used by `doc`. Ordinary users do not need certifi or SSL_CERT_FILE. Explicit SSL_CERT_FILE/SSL_CERT_DIR locations can add operator-managed CA material. If verification fails, correct the host trust configuration; do not disable TLS or bypass certificate validation. Direct provider connections validate all public DNS addresses and do not use ambient HTTP proxy settings. Re-run the same `doc add URL` after correcting the issue; a pre-save retrieval failure does not create a library document.
 
 ### Extraction fidelity
 

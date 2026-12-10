@@ -68,3 +68,7 @@ Operator's initial macOS end-to-end test failed on a public tweet that the origi
 ### Extraction parity audit
 
 PR #25 restored original FxTwitter request semantics within the shared security boundary. The subsequent audit compares the actual original ingestor and helper sources at pre-extraction commit a2d349f3b108ebef7d8ef288346df3901fe66913, adds independent AST/behavior parity tests, restores deterministic author and supplied metadata handling, native retry/deadline behavior, original extracted prose, and containing-file-relative wikilinks. See [extraction audit](EXTRACTION-AUDIT.md) for the remaining gaps and explicitly retained boundaries. Do not mark local commissioning complete until tested with the operator's original inputs.
+
+### Native local CLI installation and system trust
+
+The operator confirmed the failed macOS tweet retrieval was a Python CA trust-store issue (the explicit certifi bundle fixed it). Install `doc` once as a user-wide uv tool using an existing compatible Python; its dependency isolation is transparent to the user and requires no shell activation. All Python provider TLS contexts use native OS trust with verified hostnames, without global SSL injection or an insecure fallback. Explicit CA locations remain configurable. Use the same executable under a server service account and restart after updates. A macOS CI job exercises the installed package outside the source checkout and TLS verification. Live operator verification remains required; service supervision and coordinated backups are separate remaining U6 work.

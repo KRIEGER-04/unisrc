@@ -4,7 +4,14 @@ This guide specifies the intended installation experience; implementation and ac
 
 ## Defaults
 
-Install the Python package with its locked dependencies. SQLite is included with Python. Optional extraction tools are installed only for selected capabilities. No separate database, container runtime or persistent process is needed.
+Install the CLI once from the repository checkout with an existing Python 3.12+ and uv:
+
+```sh
+uv tool install --no-managed-python .
+uv tool update-shell
+```
+
+If uv is absent on macOS, install it with `brew install uv`. Open a new shell after a PATH change. The `doc` executable is available from arbitrary working directories; no manual venv activation or global pip installation. Update by pulling the desired revision and running `uv tool install --reinstall --no-managed-python .`. Use `--python /absolute/path/to/python3.12` to select a particular existing interpreter. The CLI uses the host's native TLS trust store, with explicitly configured additional CAs allowed. SQLite is included with Python. Optional native extraction tools are installed only for selected capabilities. No separate database, container runtime or persistent process is needed.
 
 `doc init` creates a private state directory in the platform-appropriate application state location, a SQLite registry and a Markdown library at `~/Documents/Docsrc` by default. The user may select another root using `--library`, including their Obsidian vault. Explicit installation paths support multiple independent libraries. Use one default collection (`reference`); create additional domain collections as needed in the same SQLite registry. No connectors or consumers enabled initially.
 
@@ -25,6 +32,8 @@ doc get ...
 The CLI opens the shared core directly when no service is running and exits after its operation. No idle scheduler or HTTP listener is necessary.
 
 ## Use as a service
+
+Install the same CLI as a dedicated unprivileged service user; invoke its installed `doc` executable by absolute path from the service manager. Stop the service before updating its tool installation, then restart it against the same private state/library. No separate server package, shell activation or per-request environment setup is required. Native certificate updates are handled by the host trust store. 
 
 `doc serve` starts the HTTP API and dashboard, defaulting to loopback and port 8765. The dashboard configures connectors, intervals, per-item admission, review, saved history, consumer subscriptions and operational state. Continuous polling and delivery occur only for explicitly enabled instances/subscriptions.
 
