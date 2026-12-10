@@ -54,6 +54,17 @@ def parser() -> argparse.ArgumentParser:
     model_actions = model.add_subparsers(dest="model_action", required=True)
     prepare_model = model_actions.add_parser("prepare", help="download pinned Whisper weights to the private user cache")
     prepare_model.add_argument("--yes", action="store_true", help="authorize the approximately 1.61 GB model download without prompting")
+    config = commands.add_parser("config", help="manage private collection-local source preferences")
+    config_actions = config.add_subparsers(dest="config_action", required=True)
+    config_actions.add_parser("show")
+    setting = config_actions.add_parser("set")
+    setting.add_argument("key", choices=("vision-model","author-model","youtube-audio-fallback","keep-failed"))
+    setting.add_argument("value")
+    import_root = config_actions.add_parser("root",help="register a named external input directory")
+    import_root.add_argument("name")
+    import_root.add_argument("path",type=Path).completer=completion.directories
+    remove_root = config_actions.add_parser("remove-root")
+    remove_root.add_argument("name")
     shell = commands.add_parser("completion", help="print shell registration for tab completion")
     shell.add_argument("shell", choices=("zsh", "bash"))
     destinations = commands.add_parser("destinations",help="manage named remote capture destinations")
@@ -139,6 +150,7 @@ def parser() -> argparse.ArgumentParser:
     poll.add_argument("connector_id",nargs="?")
     save = commands.add_parser("add", aliases=["stage"], help="acquire and add documents, or privately stage inputs")
     save.add_argument("inputs", nargs="*").completer = completion.files
+    save.add_argument("--root", action="append", default=[], metavar="NAME", help="scan an explicitly selected configured import root")
     save.add_argument("--from-file", action="append", default=[], metavar="FILE",
                       help="one HTTP(S) URL per line; - reads stdin; blank/comment lines ignored").completer = completion.files
     profile = save.add_mutually_exclusive_group()
@@ -147,7 +159,7 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--tag", action="append", default=[]).completer = completion.tags
     save.add_argument("--tags-from-path", action="store_true", help="match selected-root directory names only against approved vocabulary")
     save.add_argument("--reprocess", action="store_true")
-    save.add_argument("--keep-failed", action="store_true", help="retain exact failed acquisition inputs privately for review and retry")
+    save.add_argument("--keep-failed", action=argparse.BooleanOptionalAction, default=None, help="retain exact failed acquisition inputs privately for review and retry")
     save.add_argument("--resave-deleted",metavar="SOURCE_ID",help="explicitly readmit one known deleted identity as a new source")
     save.add_argument("--request-id", default=None)
     save.add_argument("--preserve-layout", action="store_true", help="preserve PDF layout instead of prose reflow")
@@ -157,7 +169,7 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--language", help="YouTube caption language or local Whisper language (auto by default)")
     save.add_argument("--transcription-model", help="name of the locally configured Whisper model")
     save.add_argument("--download-model", action="store_true", help="authorize first-use default Whisper model download without prompting")
-    save.add_argument("--youtube-audio-fallback", action="store_true", help="if no matching YouTube captions exist, download audio only and transcribe locally")
+    save.add_argument("--youtube-audio-fallback", action=argparse.BooleanOptionalAction, default=None, help="if no matching YouTube captions exist, download audio only and transcribe locally")
     save.add_argument("--continuous-context", action="store_true", help="condition Whisper windows on previous text")
     save.add_argument("--caption-file", type=Path, help="explicitly supplied WebVTT for one YouTube URL; no retrieval").completer = completion.files
     save.add_argument("--caption-kind", choices=("creator", "automatic"), help="provenance of a supplied WebVTT track")
@@ -285,11 +297,25 @@ def emit(value: object) -> None:
 
 
 def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int:
+    from .core.source_preferences import load
+    prefs=load(library,args.collection)
+    for name in args.root:
+        if name not in prefs["roots"]:
+            raise ValueError("unknown named import root: "+name)
+        args.inputs.append(prefs["roots"][name])
     if not args.inputs:
         raise ValueError("select at least one input or a nonempty --from-file URL list")
     admission = AdmissionPolicy.STAGE if args.command == "stage" else AdmissionPolicy.AUTO_SAVE
     profile = "bookmark" if args.bookmark else args.profile
     args.inputs = [canonical_publication_url(value) if value.startswith(("pmid:", "doi:")) else value for value in args.inputs]
+    if profile in {"tweet-screenshot","clipping"} and args.vision_model is None:
+        args.vision_model=prefs["vision_model"]
+    if args.youtube_audio_fallback is None:
+        args.youtube_audio_fallback=prefs["youtube_audio_fallback"] and all(
+            value.lower().startswith(("https://","http://"))
+            and (url_profile(value) if profile=="auto" else profile)=="youtube" for value in args.inputs)
+    if args.keep_failed is None:
+        args.keep_failed=prefs["keep_failed"]
     tags = tuple(parse_cli_tags(args.tag))
     # Author timelines are bounded discovery batches, not a single acquired
     # document. Infer them using the same URL profile recognition as the core.
@@ -304,8 +330,8 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
         incompatible=("tags_from_path","resave_deleted","request_id","preserve_layout","page_markers",
                       "sections","vision_model","language","transcription_model","continuous_context",
                       "caption_file","caption_kind","record_file","transcript_file","episode","podcast_transcript",
-                      "youtube_audio_fallback","download_model","keep_failed")
-        if any(getattr(args,name,None) for name in incompatible):
+                      "youtube_audio_fallback","download_model")
+        if any(getattr(args,name,None) for name in incompatible) or args.root:
             raise ValueError("incompatible author timeline option; use date bounds and cursor to resume an author batch")
         from .core.author import save_authors
         result=save_authors(library,actor,args.collection,tuple(author_inputs),
@@ -601,6 +627,18 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         return 0
     args.collection = select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
     actor = local_collection_actor(db,args.collection)
+    if args.command=="config":
+        from .core import source_preferences as prefs
+        if args.config_action=="show":
+            result=prefs.load(library,args.collection)
+        elif args.config_action=="set":
+            result=prefs.set_value(library,args.collection,args.key,args.value)
+        elif args.config_action=="root":
+            result=prefs.set_root(library,args.collection,args.name,args.path)
+        else:
+            result=prefs.set_root(library,args.collection,args.name,None)
+        emit(result)
+        return 0
     if args.command=="consumers":
         from .core import delivery
         action=args.consumer_action
@@ -727,8 +765,8 @@ def main(argv: list[str] | None = None) -> int:
                 # Send exact URLs rather than a filename or stdin to a running service.
                 listed_urls = load_url_lists(args.from_file, sys.stdin.buffer)
                 args.inputs.extend(listed_urls)
-            if not args.inputs:
-                command_parser.error("select at least one input or a nonempty --from-file URL list")
+            if not args.inputs and not args.root:
+                command_parser.error("select at least one input, a named root or a nonempty --from-file URL list")
         from .acquisition.model_download import model_download_consent
         if args.command == "model":
             if args.destination is not None or args.collection is not None:
