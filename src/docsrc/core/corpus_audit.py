@@ -177,11 +177,23 @@ def clean_filename(name: str) -> str:
 def load_cleanup(path: Path) -> dict:
     with path.expanduser().open("r", encoding="utf-8") as stream:
         plan = json.load(stream)
-    if (not isinstance(plan,dict) or plan.get("format")!=CLEANUP_FORMAT
-            or plan.get("digest")!=_digest({k:v for k,v in plan.items() if k!="digest"})
-            or plan.get("can_apply") is not True or plan.get("issues")
-            or not isinstance(plan.get("renames"),list) or not isinstance(plan.get("edits"),list)):
-        raise AuditError("invalid or blocked filename cleanup plan")
+    if not isinstance(plan,dict) or plan.get("format")!=CLEANUP_FORMAT:
+        raise AuditError("unrecognized filename cleanup plan: "+str(path))
+    if plan.get("digest")!=_digest({k:v for k,v in plan.items() if k!="digest"}):
+        raise AuditError("filename cleanup plan digest mismatch; use the original saved plan: "+str(path))
+    issues=plan.get("issues")
+    if not isinstance(issues,list) or not isinstance(plan.get("renames"),list) or not isinstance(plan.get("edits"),list):
+        raise AuditError("malformed filename cleanup plan: "+str(path))
+    if plan.get("can_apply") is not True or issues:
+        details=[]
+        for issue in issues[:5]:
+            if isinstance(issue,dict):
+                location=issue.get("path") or issue.get("note") or ""
+                details.append((repr(location)+": " if location else "")+str(issue.get("reason","unknown blocker")))
+            else:
+                details.append(repr(issue))
+        preview="; ".join(details) or "plan is not marked applicable"
+        raise AuditError(f"filename cleanup blocked ({len(issues)} issue(s)): {preview}; inspect {path}")
     return plan
 
 
