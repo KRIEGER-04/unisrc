@@ -146,6 +146,7 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--tag", action="append", default=[]).completer = completion.tags
     save.add_argument("--tags-from-path", action="store_true", help="match selected-root directory names only against approved vocabulary")
     save.add_argument("--reprocess", action="store_true")
+    save.add_argument("--keep-failed", action="store_true", help="retain exact failed acquisition inputs privately for review and retry")
     save.add_argument("--resave-deleted",metavar="SOURCE_ID",help="explicitly readmit one known deleted identity as a new source")
     save.add_argument("--request-id", default=None)
     save.add_argument("--preserve-layout", action="store_true", help="preserve PDF layout instead of prose reflow")
@@ -229,6 +230,14 @@ def parser() -> argparse.ArgumentParser:
     views = actions.add_parser("views", help="enable and rebuild author/year Markdown projections")
     views.add_argument("--disable", action="store_true", help="remove only verified generated pages and disable automatic refresh")
     actions.add_parser("tags",help="tag counts")
+    audit_screenshots = actions.add_parser("audit-screenshots", help="audit screenshot dates and split candidates")
+    audit_screenshots.add_argument("--author")
+    reprocess_screenshot = actions.add_parser("reprocess-screenshot", help="stage a fresh extraction from a verified archived screenshot")
+    reprocess_screenshot.add_argument("source_id")
+    reprocess_screenshot.add_argument("--version", required=True)
+    reprocess_screenshot.add_argument("--image-sha256")
+    reprocess_screenshot.add_argument("--vision-model", required=True)
+    reprocess_screenshot.add_argument("--request-id")
     actions.add_parser("reconcile",help="verify current Markdown and rebuild indexes; no extraction")
     vocabulary = actions.add_parser("tag-vocabulary",help="approved path tag vocabulary")
     vocab = vocabulary.add_mutually_exclusive_group()
@@ -294,7 +303,7 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
         incompatible=("tags_from_path","resave_deleted","request_id","preserve_layout","page_markers",
                       "sections","vision_model","language","transcription_model","continuous_context",
                       "caption_file","caption_kind","record_file","transcript_file","episode","podcast_transcript",
-                      "youtube_audio_fallback","download_model")
+                      "youtube_audio_fallback","download_model","keep_failed")
         if any(getattr(args,name,None) for name in incompatible):
             raise ValueError("incompatible author timeline option; use date bounds and cursor to resume an author batch")
         from .core.author import save_authors
@@ -387,8 +396,11 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
     elif args.caption_kind is not None:
         raise ValueError("--caption-kind requires --caption-file")
 
+    def input_request_id(label: str) -> str:
+        return ("batch-" + fingerprint({"batch": root_id, "input": label})) if batch else root_id
+
     def submit(label: str, request: AcquisitionRequest) -> None:
-        request_id = ("batch-" + fingerprint({"batch": root_id, "input": label})) if batch else root_id
+        request_id = input_request_id(label)
         result = acquire(library, actor, IntakeRequest(
             request_id, args.collection, admission, request,args.resave_deleted))
         outcomes.append({"input": label, **asdict(result)})
@@ -410,7 +422,18 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
             # The durable request may exist: never misreport a questionable write.
             outcomes.append({"input": label, "status": "uncertain", "error": str(exc)})
         except (CoreError, ValueError) as exc:
-            outcomes.append({"input": label, "status": "failed", "error": str(exc)})
+            outcome={"input": label, "status": "failed", "error": str(exc)}
+            # Retain only a validated input with a reservation but no save
+            # intent/receipt or output group. Never create a retry for a
+            # questionable write or a retention/authorization conflict.
+            if args.keep_failed and admission==AdmissionPolicy.AUTO_SAVE and not args.resave_deleted:
+                try:
+                    candidate=Staging(library).retain_failed(actor,args.collection,input_request_id(label),request)
+                    if candidate is not None:
+                        outcome["retry_candidate"]=asdict(candidate)
+                except (CoreError,ValueError,OSError,sqlite3.Error):
+                    outcome["retry_candidate_error"]="failed input could not be retained safely"
+            outcomes.append(outcome)
 
     try:
         for value in args.inputs:
@@ -640,6 +663,15 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         emit(disable(library,args.collection) if args.disable else refresh(library,args.collection,enable=True))
     elif args.action == "tags":
         emit(Catalog(library).tags(actor,args.collection))
+    elif args.action == "audit-screenshots":
+        from .core.screenshot_maintenance import audit_screenshots
+        result=audit_screenshots(library,actor,args.collection,author=args.author)
+        emit(result)
+        return int(bool(result["date_count"] or result["unverified_count"]))
+    elif args.action == "reprocess-screenshot":
+        from .core.screenshot_maintenance import stage_reprocess
+        emit(asdict(stage_reprocess(library,actor,args.collection,args.source_id,args.version,
+                                   args.vision_model,args.request_id or uuid4().hex,args.image_sha256)))
     elif args.action == "reconcile":
         result=Catalog(library).rebuild(actor,args.collection)
         emit(result)
