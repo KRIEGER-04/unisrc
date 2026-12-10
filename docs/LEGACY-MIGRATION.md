@@ -179,3 +179,26 @@ doc --installation "$HOME/Library/Application Support/docsrc-restored" backup re
 
 Check `restore_ready` before restoring. If private staging payloads exist, the checkpoint records their hashes but never copies their bytes into the vault. Back up the private state's `staging/` separately; pass `--private-state /path/to/private-backup` to verification and restore. The backed-up payloads must match the recorded hashes. The checkpoint includes database metadata about private candidates. Restore preserves the installation ID and all accepted source/version IDs, restores generated-view ownership, pauses connectors and active consumer subscriptions, and requires credentials to be reissued. Reconfigure host-specific preferences and preserve old migration evidence separately. It does not restore a full operating-system installation or edit existing corpus files.
 
+## Post-adoption cleanup
+
+After the preservation audit and a verified checkpoint, retire the old ingestor and move its private .ingest state to a private archive. Legacy views may be archived separately after inspecting the replacement views.
+
+```sh
+doc library views
+# Generates reference/authors/ and enables automatic refresh.
+# Older Docsrc _authors pages are safely replaced using their exact manifest.
+ARCHIVE="$HOME/.local/share/docsrc-legacy/retained"
+DOCSRC_MAX_ARTIFACT_MIB=0 DOCSRC_MAX_PACKET_MIB=0 \
+  doc cleanup-legacy --archive "$ARCHIVE" --plan > "$AUDIT/final-cleanup.json"
+jq '{summary, retained, archives: [.archives[].path]}' "$AUDIT/final-cleanup.json"
+DOCSRC_MAX_ARTIFACT_MIB=0 DOCSRC_MAX_PACKET_MIB=0 \
+  doc cleanup-legacy --archive "$ARCHIVE" --apply \
+  --confirm "$(jq -er .digest "$AUDIT/final-cleanup.json")"
+doc doctor --deep
+doc backup
+doc backup verify --vault "$VAULT"
+```
+
+Stop Obsidian, the service and sync writers for plan/apply. Cleanup archives only unchanged, inventoried, unregistered legacy raw/asset files for which a conservative Markdown reference scan finds no references (including personal notes). Copies verify before originals are removed; linked or changed candidates remain in place. Archive files and the receipt outside the vault require a separate backup. There is no automatic deletion or re-ingestion.
+
+The plan identifies recoverable book links using already verified relocated original digests and unique raster image members in owned EPUB files. Confirmed repairs use ordinary Docsrc versioning: source identity and current canonical path stay unchanged, original note bytes survive in history, and recovered images are registered assets. No new network fetch or external book mutation is required. Existing unresolved legacy links that cannot safely be recovered are explicitly listed in the confirmed plan and then bound to current note path, hash and exact target. Doctor reports those separately from new failures. The verified checkpoint preserves the current acknowledgements. All historical artifacts still receive deep integrity checks. No repair can be inferred for an ambiguous EPUB member or unavailable original; such links remain unresolved.
