@@ -52,6 +52,81 @@ jobs:
           unset SSL_CERT_FILE SSL_CERT_DIR PYTHONPATH
           "$UV_TOOL_DIR/docsrc/bin/python" -m unittest discover -s tests -p 'test_tls.py' -v
           "$UV_TOOL_DIR/docsrc/bin/python" -m unittest discover -s tests -p 'test_completion.py' -v
+  uv-git-install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      DOCSRC_TEST_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+      DOCSRC_TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      DOCSRC_TEST_REF: ${{ github.head_ref || github.ref_name }}
+    steps:
+      # Deliberately no checkout: exercise the end-user distribution path.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install uv
+      - name: Isolate the user-wide tool directories
+        shell: bash
+        run: |
+          export UV_TOOL_DIR="$RUNNER_TEMP/remote-tools"
+          export UV_TOOL_BIN_DIR="$RUNNER_TEMP/remote-bin"
+          export UV_CACHE_DIR="$RUNNER_TEMP/remote-cache"
+          echo "UV_TOOL_DIR=$UV_TOOL_DIR" >> "$GITHUB_ENV"
+          echo "UV_TOOL_BIN_DIR=$UV_TOOL_BIN_DIR" >> "$GITHUB_ENV"
+          echo "UV_CACHE_DIR=$UV_CACHE_DIR" >> "$GITHUB_ENV"
+          echo "$UV_TOOL_BIN_DIR" >> "$GITHUB_PATH"
+      - name: Fresh GitHub install and corpus audit without initialization
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset VIRTUAL_ENV PYTHONPATH SSL_CERT_FILE SSL_CERT_DIR
+          cd "$RUNNER_TEMP"
+          source_url="git+https://github.com/${DOCSRC_TEST_REPO}.git"
+          uv tool install --python 3.12 "$source_url@$DOCSRC_TEST_SHA"
+          test "$(command -v doc)" = "$UV_TOOL_BIN_DIR/doc"
+          doc --version | grep -F "$DOCSRC_TEST_SHA"
+          doc -V | grep -F "$DOCSRC_TEST_SHA"
+          mkdir -p "$RUNNER_TEMP/audit-vault/reference"
+          printf 'Audit fixture\n' > "$RUNNER_TEMP/audit-vault/reference/fixture.md"
+          doc --installation "$RUNNER_TEMP/uninitialized" corpus-audit snapshot --vault "$RUNNER_TEMP/audit-vault" --output "$RUNNER_TEMP/before.json"
+          test ! -e "$RUNNER_TEMP/uninitialized"
+          doc corpus-audit verify "$RUNNER_TEMP/before.json"
+          doc --installation "$RUNNER_TEMP/upgrade-state" init --library "$RUNNER_TEMP/upgrade-library"
+          printf 'Persistent install fixture\n' > "$RUNNER_TEMP/install-fixture.txt"
+          doc --installation "$RUNNER_TEMP/upgrade-state" add "$RUNNER_TEMP/install-fixture.txt"
+      - name: Replace old pinned install, then upgrade the explicitly selected Git source
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset VIRTUAL_ENV PYTHONPATH SSL_CERT_FILE SSL_CERT_DIR
+          cd "$RUNNER_TEMP"
+          source_url="git+https://github.com/${DOCSRC_TEST_REPO}.git"
+          # Old pre-parity build reproduces the reported missing command.
+          uv tool install --upgrade --reinstall --python 3.12 "git+https://github.com/sigbrk/docsrc.git@4a6874c34bc0dfda384e352738c7f89dcc6805b4"
+          if doc corpus-audit --help >/dev/null 2>&1; then
+            echo "expected old CLI to lack corpus-audit" >&2
+            exit 1
+          fi
+          uv tool upgrade docsrc
+          if doc corpus-audit --help >/dev/null 2>&1; then
+            echo "tool upgrade unexpectedly switched the pinned source" >&2
+            exit 1
+          fi
+          uv tool install --upgrade --reinstall --python 3.12 "$source_url@$DOCSRC_TEST_SHA"
+          doc --version | grep -F "$DOCSRC_TEST_SHA"
+          uv tool upgrade docsrc --reinstall
+          doc --version | grep -F "$DOCSRC_TEST_SHA"
+          doc --installation "$RUNNER_TEMP/upgrade-state" get | grep -F 'Persistent install fixture'
+          # The moving named ref is separate from the reproducible commit test.
+          uv tool install --upgrade --reinstall --python 3.12 "$source_url@$DOCSRC_TEST_REF"
+          doc --version | grep -F "git $DOCSRC_TEST_REF @"
+          uv tool upgrade docsrc
+          doc --version | grep -F "git $DOCSRC_TEST_REF @"
+          doc corpus-audit --help
+          doc --installation "$RUNNER_TEMP/upgrade-state" get | grep -F 'Persistent install fixture'
   firefox:
     runs-on: ubuntu-24.04
     steps:
