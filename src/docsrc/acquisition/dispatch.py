@@ -144,15 +144,20 @@ def validate_request(request: AcquisitionRequest) -> str:
     if profile == "youtube":
         video_id(request.locator)
         caption_language(request)
-        supplied_captions(request)
+        tracks = supplied_captions(request)
+        if tracks and request.youtube_audio_fallback:
+            raise ValueError("supplied caption evidence is offline; audio fallback is not applicable")
+    elif request.youtube_audio_fallback:
+        raise ValueError("YouTube audio fallback requires a YouTube URL")
     elif any(a.role == "caption" for a in request.evidence):
         raise ValueError("supplied caption evidence requires a YouTube URL")
     if profile in {"audio", "video"}:
         if request.profile == "auto":
             raise CoreError("local transcription requires explicit --profile audio or --profile video")
         transcription_language(request)
-    elif request.transcription_model is not None or request.continuous_context:
-        raise ValueError("local transcription options require the audio or video profile")
+    elif (request.transcription_model is not None or request.continuous_context) and not (
+            profile == "youtube" and request.youtube_audio_fallback):
+        raise ValueError("local transcription options require audio, video or explicit YouTube audio fallback")
     if request.language is not None and profile not in {"youtube", "audio", "video", "podcast"}:
         raise ValueError("language option requires a caption or transcription profile")
     if request.vision_model is not None and profile not in VISION_PROFILES:
@@ -190,6 +195,7 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
         "episode": request.episode, "podcast_transcript": request.podcast_transcript,
         "tweet_thread":request.tweet_thread,"tweet_media":request.tweet_media,"tweet_image_max_bytes":request.tweet_image_max_bytes,
         "tweet_video_max_bytes":request.tweet_video_max_bytes,
+        **({"youtube_audio_fallback": True} if request.youtube_audio_fallback else {}),
     })
 
 
@@ -205,8 +211,19 @@ def acquisition_cache_key(request: AcquisitionRequest, profile: str) -> str | No
     if profile == "reddit":
         return request_fingerprint(replace(request, locator=canonical_reddit_url(request.locator)), profile)
     if profile == "youtube":
-        return request_fingerprint(replace(request, locator=canonical_video_url(request.locator),
-                                           language=caption_language(request)), profile)
+        key = request_fingerprint(replace(request, locator=canonical_video_url(request.locator),
+                                          language=caption_language(request)), profile)
+        if request.youtube_audio_fallback:
+            # Caption discovery must not download a model or require one.
+            # If installed, bind expensive fallback results to actual weights.
+            from .model_download import model_download_consent
+            with model_download_consent(lambda: False):
+                try:
+                    model = local_model(request.transcription_model)
+                except CoreError:
+                    return None
+            return fingerprint({"input": key, "model_revision": model.revision})
+        return key
     if request.file is not None:
         if profile in {"audio", "video"}:
             model = local_model(request.transcription_model)
