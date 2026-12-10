@@ -107,6 +107,10 @@ def _catalog(library, collection: str, source_id: str) -> dict:
 
 
 def _request_model(model: str, prompt: str) -> dict:
+    if model=="codex" or model.startswith("codex:"):
+        from docsrc.acquisition.codex_provider import request_codex
+        parsed,_=request_codex(prompt,model)
+        return parsed
     key=os.environ.get("OPENROUTER_API_KEY")
     if not key:
         raise CoreError("author resolution requires an operator-configured OPENROUTER_API_KEY")
