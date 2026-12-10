@@ -106,7 +106,7 @@ _MEDIA_SUFFIX = {
     "image/webp": ".webp", "image/avif": ".avif", "image/heic": ".heic",
     "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
     "video/x-matroska": ".mkv", "video/x-msvideo": ".avi", "audio/mpeg": ".mp3",
-    "audio/mp4": ".m4a", "audio/wav": ".wav", "audio/flac": ".flac",
+    "audio/mp4": ".m4a", "audio/webm": ".webm", "audio/wav": ".wav", "audio/flac": ".flac",
     "audio/aac": ".aac", "audio/ogg": ".ogg", "audio/opus": ".opus",
     "audio/aiff": ".aiff", "audio/x-caf": ".caf", "text/vtt": ".vtt",
 }
