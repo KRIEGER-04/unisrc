@@ -91,6 +91,7 @@ class PathCleanupTest(unittest.TestCase):
         self.assertIn("![[../"+NEW+"#Heading|Embed alias]]",personal)
         self.assertIn("[Source](<"+quote("../"+NEW,safe="/.-_~")+">)",personal)
         self.assertIn("[["+NEW[:-3]+"]]",personal)
+        self.assertIn("\x60[["+OLD[:-3]+"]]\x60",personal)
         self.assertIn("\x60\x60\x60md\n[["+OLD[:-3]+"]]\n\x60\x60\x60",personal)
         self.assertEqual((self.vault/"Projects/Untouched.md").read_bytes(),b"User-authored note.")
         with sqlite3.connect(self.db) as db:
@@ -120,7 +121,7 @@ class PathCleanupTest(unittest.TestCase):
         self.assertEqual(len(incomplete["incomplete_renames"]),1)
 
     def test_collision_and_non_note_names_are_blockers(self):
-        self.write(NEW.upper(),b"collision")
+        self.write(str(Path(NEW).with_name(Path(NEW).name.upper())),b"collision")
         self.write("reference/tweets/raw/bad\nname.png",b"raw source")
         plan=cleanup.plan(self.vault,directory=self.root/"blocked")
         self.assertFalse(plan["can_apply"])
