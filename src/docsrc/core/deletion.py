@@ -227,6 +227,9 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
     for row in owners:
         paths.setdefault(row["path"],[]).append(dict(row))
     files=[]
+    from .library import legacy_owned_path
+    adopted=bool(db.execute("""SELECT 1 FROM artifacts a JOIN versions v ON v.id=a.version_id
+                              WHERE v.source_id=? AND a.role='legacy_representation'""",(source_id,)).fetchone())
     for path,refs in sorted(paths.items()):
         first=refs[0]
         exclusive=all(r["source_id"]==source_id for r in refs)
@@ -239,14 +242,19 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
             if not exclusive or len(refs)!=1:
                 blockers.append("canonical Markdown has conflicting owners: "+path)
             parts=path_parts(path)
-            if (len(parts)!=4 or parts[0]!=collection or parts[2]!=source_id or
-                    parts[3] not in {"document.md",".version-"+first["owner"]+".md"}):
+            native=(len(parts)==4 and parts[0]==collection and parts[2]==source_id
+                    and parts[3] in {"document.md",".version-"+first["owner"]+".md"})
+            legacy=(adopted and legacy_owned_path(collection,path)
+                    and parts[-1].lower().endswith(".md")
+                    and (not parts[-1].startswith(".") or parts[-1]==".version-"+first["owner"]+".md"))
+            if not (native or legacy):
                 blockers.append("unexpected canonical Markdown path: "+path)
         else:
             parts=path_parts(path)
-            if len(parts)!=4 or parts[:3]!=(".docsrc","assets",collection) or not re.fullmatch(
-                    re.escape(first["sha256"])+r"(?:\.[a-z0-9]+)?",parts[3]):
-                blockers.append("unexpected content-addressed artifact path: "+path)
+            native=(len(parts)==4 and parts[:3]==(".docsrc","assets",collection) and re.fullmatch(
+                    re.escape(first["sha256"])+r"(?:\.[a-z0-9]+)?",parts[3]))
+            if not native and not legacy_owned_path(collection,path):
+                blockers.append("unexpected registered artifact path: "+path)
     groups=[]
     group_keys=sorted({(r["actor"],r["parent_id"]) for r in requests if r["parent_id"]})
     for actor_id,parent in group_keys:
