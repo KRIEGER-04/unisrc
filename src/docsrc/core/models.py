@@ -22,6 +22,16 @@ def fingerprint(value: object) -> str:
     return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
 
 
+def vision_models(value: str) -> tuple[str, ...]:
+    """An explicit ordered chain authorizes at most one call per listed model."""
+    models = tuple(value.split(","))
+    if (not 1 <= len(models) <= 3 or len(set(models)) != len(models)
+            or any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.:+-]{1,120}", model)
+                   for model in models)):
+        raise ValueError("vision model must be provider/model or up to three distinct comma-separated models")
+    return models
+
+
 class AdmissionPolicy(StrEnum):
     STAGE = "stage"
     AUTO_SAVE = "auto_save"
@@ -192,8 +202,8 @@ class AcquisitionRequest:
         object.__setattr__(self, "tags", tuple(dict.fromkeys(t for value in self.tags if (t := normalize_user_tag(value)))))
         if len(self.evidence) + len(self.observation_assets) > 63 or not all(isinstance(a, Artifact) for a in (*self.evidence, *self.observation_assets)):
             raise ValueError("invalid acquisition evidence")
-        if self.vision_model is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:+-]{1,120}", self.vision_model):
-            raise ValueError("vision model must be an explicit provider/model name")
+        if self.vision_model is not None:
+            vision_models(self.vision_model)
         if self.language is not None and not re.fullmatch(r"[A-Za-z]{2,32}(?:[- ][A-Za-z0-9]{1,32}){0,3}", self.language):
             raise ValueError("invalid language option")
         if self.episode is not None and (not self.episode.strip() or len(self.episode.encode()) > 2048 or any(ord(c) < 32 for c in self.episode)):
