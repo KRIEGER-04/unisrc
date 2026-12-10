@@ -68,6 +68,7 @@ def parser() -> argparse.ArgumentParser:
     mode.add_argument("--apply",action="store_true",help="import through normal durable Save with --confirm")
     migration.add_argument("--confirm",metavar="PLAN_DIGEST")
     migration.add_argument("--normalize-paths",action="store_true",help="prepare or apply explicit legacy Markdown filename cleanup before adoption")
+    migration.add_argument("--in-place",action="store_true",help="register existing files at their exact vault paths (library must be the vault root)")
     migration.add_argument("--cleanup-plan",type=Path,help="approved path cleanup plan to compare an earlier baseline against")
     migration.add_argument("--audit-dir",type=Path,help="external report directory; for --normalize-paths, create on plan and reuse on apply")
     migration.add_argument("--baseline",type=Path,help="earlier complete reference snapshot; require an exact match before applying")
@@ -669,7 +670,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             raise ValueError("--cleanup-plan requires --baseline")
         options=dict(vault=args.vault,db_path=args.db,roots=args.raw_root,
                      apply=args.apply,confirm=args.confirm,allow_partial=args.allow_partial,
-                     stage_failed=args.stage_failed,vision_model=args.vision_model)
+                     stage_failed=args.stage_failed,vision_model=args.vision_model,in_place=args.in_place)
         if args.apply:
             from .core.corpus_audit import migration_guard
             with migration_guard(args.vault,directory=args.audit_dir,baseline=args.baseline,
