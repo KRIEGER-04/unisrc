@@ -21,6 +21,19 @@ Optional per-collection library organization, independent of admission classific
 5. Views: extend the existing generated-file manifest mechanism; author-specific views/authors/<author>/topics/ and collection views/topics/ contain linked summaries, dates and counts. Optional on-demand cited LLM dossier synthesis keyed by source version set and generation. Regenerate navigation deterministically, mark syntheses stale after additions, remove revoked-source material. Avoid rewriting unaffected pages.
 6. Dashboard: index and research section, per-collection and per-author progress (indexed/pending/failed/outdated), taxonomy, configured model, token/cost data when reported, build/pause/retry/refresh, corpus export and dossier generation.
 
+## Manual indexing workflow (development branch)
+
+Configure the provider credential in the local process environment (OPENAI_API_KEY or OPENROUTER_API_KEY), and explicitly select a compatible model. This sends the selected document text and taxonomy to a hosted service; use only a provider/account permitted to process that material. OpenRouter is requested not to route to data-collection providers, but this is not a guarantee of zero retention.
+
+    doc --collection finance index run --author @haremfinacer --model openai:MODEL --allow-hosted --max-batches 10
+    doc --collection finance index status
+    doc --collection finance index topics
+    doc --collection finance index publish
+
+Run these commands on the machine hosting the installation, including while doc serve is active. The provider call happens in the invoking CLI process, outside the service writer. Subsequent runs select only unindexed accepted versions. Each batch has bounded input/output and document counts; oversized sources are reported, not truncated. Reported token usage and costs are incomplete when a provider omits them or an attempt fails.
+
+If a process stops with a running job, inspect status and explicitly settle the named job with index cancel JOB_ID --expect-installation INSTALLATION_ID before a new attempt. Use index publish to retry note publication without another inference. No continuous scheduling or remote dashboard controls yet.
+
 ## Acceptance
 
 Before enabling the feature, test fresh disposable installations, crash windows, source and semantic changes, legacy tag formats, unchanged-byte consumer delivery and backfill, reindex deduplication, scope/authentication, concurrent capture and reads, withdrawal/deletion including stale work and derived text, collection transfer and backup/restore, CLI/HTTP/dashboard parity. Use mock model responses in automated tests; live corpus classification requires explicit operator configuration. Measure retrieval recall, context reduction and incremental cost against representative full-corpus analyses of HF's corpus. Do not claim retrieval quality or production readiness until qualified.

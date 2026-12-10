@@ -134,6 +134,43 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(code,202,body)
         return json.loads(body)
 
+    def test_semantic_worker_commands_while_service_runs(self):
+        from docsrc.cli import parser
+        from docsrc.core.semantic_provider import Inference
+        from docsrc.semantic_cli import run
+        self.start(authentication="required")
+        first=self.root/"semantic-first.md"
+        first.write_text("Funding analysis.")
+        saved=self.cli("add",str(first))
+        self.assertEqual(saved.returncode,0,saved.stderr)
+        args=parser().parse_args(["--installation",str(self.state),"index","run","--model","openai:fixture",
+                                  "--allow-hosted","--max-batches","1"])
+        calls=[]
+        def provider(model,system,payload,*,max_output_tokens):
+            # The child prepares via the private service socket. During the
+            # external inference step an ordinary capture can still complete.
+            second=self.root/"semantic-second.md"
+            second.write_text("New document during semantic inference.")
+            added=self.cli("add",str(second))
+            self.assertEqual(added.returncode,0,added.stderr)
+            status=self.cli("index","status")
+            self.assertEqual(status.returncode,0,status.stderr)
+            self.assertIsNotNone(json.loads(status.stdout)["running_job"])
+            calls.append(1)
+            return Inference({"new_topics":[{"path":"funding","label":"Funding","description":"Funding markets","aliases":[]}],
+                "documents":[{"version_id":d["version_id"],"topics":["funding"],"summary":"Funding analysis."}
+                             for d in payload["documents"]]},100,30,None)
+        with patch.dict(os.environ,{"OPENAI_API_KEY":"fixture-key"}):
+            result=run(args,provider=provider)
+        self.assertEqual(calls,[1])
+        self.assertEqual(result["batches"][0]["indexed"],1)
+        self.assertEqual(result["batches"][0]["publication"]["published"],1)
+        status=json.loads(self.cli("index","status").stdout)
+        self.assertEqual(status["active_sources"],2)
+        self.assertEqual(status["indexed"],1)
+        self.assertEqual(status["unindexed"],1)
+        self.assertEqual(status["current_projections"],1)
+
     def test_consumer_http_independent_grants_and_acks(self):
         self.start(authentication="required")
         def cli_json(*args):

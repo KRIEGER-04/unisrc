@@ -26,6 +26,7 @@ def configure(parser, filters) -> None:
         p.add_argument("--model", required=True)
         p.add_argument("--max-input-tokens", type=int, default=40000)
         p.add_argument("--max-documents", type=int, default=64)
+    prep.add_argument("--expect-installation")
     run.add_argument("--allow-hosted", action="store_true", required=True)
     run.add_argument("--max-batches", type=int, default=1)
     run.add_argument("--max-output-tokens", type=int, default=16384)
@@ -52,12 +53,12 @@ def execute(library, actor, args, selection):
     if action == "topics":
         revision, taxonomy = reg.taxonomy(actor, collection)
         return {"revision": revision, "items": [asdict(t) for t in sorted(taxonomy.by_id.values(), key=lambda t: t.path)]}
-    if action == "prepare":
-        return pipeline.prepare(library, actor, collection, selection(args), args.model,
-                                max_input_tokens=args.max_input_tokens, max_documents=args.max_documents)
     expected = getattr(args, "expect_installation", None)
     if expected is not None and expected != library.installation.id:
         raise Conflict("semantic worker installation changed")
+    if action == "prepare":
+        return pipeline.prepare(library, actor, collection, selection(args), args.model,
+                                max_input_tokens=args.max_input_tokens, max_documents=args.max_documents)
     if action == "complete":
         envelope = decode_json(read_regular(args.response.expanduser().absolute(), MAX_RESPONSE + 65536))
         return pipeline.complete(library, actor, collection, args.job_id, envelope)
@@ -114,7 +115,7 @@ def run(args, *, invoke=_invoke, provider=infer) -> dict:
     pinned = None
     oversized = []
     for _ in range(args.max_batches):
-        prepared = invoke(state, collection, prepared_args)
+        prepared = invoke(state, collection, prepared_args + (["--expect-installation", pinned] if pinned else []))
         if pinned is not None and prepared["installation_id"] != pinned:
             raise Conflict("installation changed during semantic run")
         pinned = prepared["installation_id"]
