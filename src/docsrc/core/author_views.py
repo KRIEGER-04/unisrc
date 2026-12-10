@@ -30,7 +30,7 @@ def _manifest_path(library, collection: str) -> Path:
 
 
 def _prefix(collection: str) -> PurePosixPath:
-    return PurePosixPath(collection) / "_authors"
+    return PurePosixPath(collection) / "authors"
 
 
 def inventory(library, collection: str) -> dict | None:
@@ -46,7 +46,7 @@ def inventory(library, collection: str) -> dict | None:
         if not isinstance(item, dict) or set(item) != {"path", "sha256", "size"}:
             raise IntegrityError("invalid author-view entry")
         p = PurePosixPath(item["path"])
-        if (_prefix(collection) not in p.parents or p.as_posix() != item["path"]
+        if (not any(base in p.parents for base in (_prefix(collection), PurePosixPath(collection) / "_authors")) or p.as_posix() != item["path"]
                 or ".." in p.parts or "\\" in item["path"] or p.suffix != ".md"
                 or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
                 or type(item["size"]) is not int or item["size"] < 0 or item["path"] in seen):
