@@ -31,7 +31,7 @@ class MigrationTest(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root=Path(self.temp.name)
+        self.root=Path(self.temp.name).resolve()
         self.vault=self.root/"old-vault"
         self.vault.mkdir()
         (self.vault/".obsidian").mkdir()
@@ -252,6 +252,131 @@ class MigrationTest(unittest.TestCase):
             self.assertIn(digest(raw),str(plan["issues"]))
             self.write("reference/documents/raw/renamed.pdf",raw)
             original.write_bytes(b"wrong original bytes")
+            plan=migrate(lib,LOCAL_OWNER,"reference",**opts)
+            self.assertFalse(plan["can_apply"])
+            self.assertIn("hash differs",str(plan["issues"]))
+            self.assertEqual(lib.list(LOCAL_OWNER),[])
+
+    def test_reconcile_stale_preserves_notes_and_archives_deleted_ledger_rows(self):
+        from docsrc.core.corpus_audit import snapshot,compare
+        from docsrc.core.representation import read_packet
+        doc,note,raw=self.document()
+        tweet,tw,cap=self.tweet()
+        (self.vault/"reference/documents/raw/paper.pdf").unlink()
+        (self.vault/"reference/tweets/raw/shot.png").unlink()
+        stale="reference/transcripts/video/deleted.md"
+        self.insert("ingest_files",kind="video",sha256=digest(b"old video"),raw_path="reference/transcripts/raw/deleted.mp4",
+                    processed_at=WHEN,processor="video",output_path=stale)
+        self.use_vault_root()
+        before=snapshot(self.vault)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            opts={"vault":self.vault,"in_place":True}
+            strict=migrate(lib,LOCAL_OWNER,"reference",**opts)
+            self.assertFalse(strict["can_apply"])
+            opts["reconcile_stale"]=True
+            plan=migrate(lib,LOCAL_OWNER,"reference",**opts)
+            self.assertTrue(plan["can_apply"],plan["issues"])
+            self.assertEqual({e["note"] for e in plan["entries"]},{doc,tweet})
+            self.assertEqual([x["note"] for x in plan["reconciliation"]["missing_notes"]],[stale])
+            self.assertEqual(plan["reconciliation"]["archived_unmapped_accepted"]["processed_inputs"],1)
+            missing=plan["reconciliation"]["missing_evidence"]
+            self.assertEqual({x["sha256"] for x in missing},{digest(raw),digest(PNG+b"shot")})
+            result=migrate(lib,LOCAL_OWNER,"reference",**opts,apply=True,confirm=plan["digest"])
+            self.assertTrue(result["migration_complete"])
+            self.assertEqual(len(result["imported"]),2)
+            d=next(x for x in result["imported"] if x["legacy_note"]==doc)
+            t=next(x for x in result["imported"] if x["legacy_note"]==tweet)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,d["source_id"]),note)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,t["source_id"]),tw)
+            packet=read_packet(lib,d["source_id"],d["version_id"])
+            self.assertEqual(packet.identity,SourceIdentity("file",digest(raw)))
+            self.assertNotIn("original",{a.role for a in packet.assets})
+            evidence=json.loads(next(a.data for a in packet.assets if a.role=="legacy_registry"))
+            self.assertEqual(evidence["missing_evidence"][0]["sha256"],digest(raw))
+            archive=Path(result["legacy_database_archive"]["path"])
+            self.assertEqual(archive.read_bytes(),self.dbpath.read_bytes())
+            self.assertEqual(len(migrate(lib,LOCAL_OWNER,"reference",**opts,apply=True,confirm=plan["digest"])["imported"]),2)
+        self.assertTrue(compare(before,snapshot(self.vault))["ok"])
+        self.assertFalse((self.vault/stale).exists())
+
+    def test_reconcile_stale_retains_both_same_file_representations(self):
+        from docsrc.core.corpus_audit import snapshot,compare
+        from docsrc.core.representation import read_packet
+        doc,note,raw=self.document()
+        book="reference/books/paper.md"
+        book_note=b"# A separate book representation\n"
+        self.write(book,book_note)
+        self.insert("ingest_files",kind="book",sha256=digest(raw),raw_path="reference/books/raw/paper.pdf",
+                    raw_root="vault",raw_relpath="paper.pdf",processed_at=WHEN,output_path=book)
+        self.use_vault_root()
+        before=snapshot(self.vault)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            opts={"vault":self.vault,"in_place":True}
+            strict=migrate(lib,LOCAL_OWNER,"reference",**opts)
+            self.assertFalse(strict["can_apply"])
+            self.assertIn("same native identity",str(strict["issues"]))
+            opts["reconcile_stale"]=True
+            plan=migrate(lib,LOCAL_OWNER,"reference",**opts)
+            self.assertTrue(plan["can_apply"],plan["issues"])
+            decision=plan["reconciliation"]["shared_file_identities"][0]
+            self.assertEqual(decision["primary"],doc)
+            self.assertEqual(decision["additional"],[book])
+            result=migrate(lib,LOCAL_OWNER,"reference",**opts,apply=True,confirm=plan["digest"])
+            self.assertEqual(len(result["imported"]),2)
+            records={x["legacy_note"]:x for x in result["imported"]}
+            for rel,body in ((doc,note),(book,book_note)):
+                self.assertEqual(lib.read_markdown(LOCAL_OWNER,records[rel]["source_id"]),body)
+            d=read_packet(lib,records[doc]["source_id"],records[doc]["version_id"])
+            b=read_packet(lib,records[book]["source_id"],records[book]["version_id"])
+            self.assertEqual(d.identity,SourceIdentity("file",digest(raw)))
+            self.assertEqual(b.identity.namespace,"legacy_ingest")
+            self.assertEqual(json.loads(next(a.data for a in b.assets if a.role=="legacy_registry"))["shared_file_identity"]["external_id"],digest(raw))
+            for receipt in records.values():
+                originals=[a for a in lib._artifacts(receipt["version_id"]) if a["role"]=="original"]
+                self.assertEqual(len(originals),1)
+                self.assertEqual(originals[0]["path"],"reference/documents/raw/paper.pdf")
+            self.assertEqual(len(migrate(lib,LOCAL_OWNER,"reference",**opts,apply=True,confirm=plan["digest"])["imported"]),2)
+        self.assertTrue(compare(before,snapshot(self.vault))["ok"])
+
+    def test_reconcile_stale_does_not_bypass_hash_mismatch_or_external_read_failure(self):
+        from docsrc.core import legacy_migration
+        from docsrc.core.commands import IntegrityError
+        book="reference/books/external.md"
+        data=b"an externally retained book"
+        self.write(book,b"# Book\n\nExtracted text.\n")
+        external=self.root/"external"
+        external.mkdir()
+        original=external/"book.pdf"
+        original.write_bytes(data)
+        self.insert("ingest_files",kind="book",sha256=digest(data),raw_path="library:book.pdf",
+                    raw_root="library",raw_relpath="book.pdf",output_path=book,processed_at=WHEN)
+        self.use_vault_root()
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            opts={"vault":self.vault,"in_place":True,"reconcile_stale":True,"roots":["library="+str(external)]}
+            read=legacy_migration.read_regular
+            attempts=[]
+            def hydrated(path,*args):
+                if path==original:
+                    attempts.append(path)
+                    if len(attempts)==1:
+                        raise IntegrityError("file changed while reading or exceeds limit")
+                return read(path,*args)
+            with patch("docsrc.core.legacy_migration.read_regular",side_effect=hydrated):
+                plan=migrate(lib,LOCAL_OWNER,"reference",**opts)
+                self.assertTrue(plan["can_apply"],plan["issues"])
+                self.assertGreaterEqual(len(attempts),2)
+            def broken(path,*args):
+                if path==original:
+                    raise IntegrityError("file changed while reading or exceeds limit")
+                return read(path,*args)
+            with patch("docsrc.core.legacy_migration.read_regular",side_effect=broken):
+                plan=migrate(lib,LOCAL_OWNER,"reference",**opts)
+                self.assertFalse(plan["can_apply"])
+                self.assertIn(str(original),str(plan["issues"]))
+            original.write_bytes(b"corrupt or changed")
             plan=migrate(lib,LOCAL_OWNER,"reference",**opts)
             self.assertFalse(plan["can_apply"])
             self.assertIn("hash differs",str(plan["issues"]))
