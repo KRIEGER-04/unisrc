@@ -1,4 +1,4 @@
-"""Named capture-only remote CLI destinations and private exact retry outbox."""
+"""Named capture/research remote destinations and private exact capture retry outbox."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -71,7 +71,7 @@ def _token(profile: dict) -> str | None:
         raise CoreError("invalid credential environment variable")
     value = os.environ.get(env, "")
     if not TOKEN.fullmatch(value):
-        raise CoreError(f"set the capture credential in environment variable {env}")
+        raise CoreError(f"set the destination credential in environment variable {env}")
     return value
 
 
@@ -79,7 +79,8 @@ def _json(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
-def _request(profile: dict, path: str, body: bytes | None = None, *, discovery: bool = False) -> dict:
+def _request(profile: dict, path: str, body: bytes | None = None, *, discovery: bool = False,
+             expected_status: int | None = None, max_reply: int = MAX_REPLY) -> dict:
     origin = _origin(profile["origin"], allow_lan=profile["allow_lan"])
     parsed = urlsplit(origin)
     token = _token(profile)
@@ -102,12 +103,12 @@ def _request(profile: dict, path: str, body: bytes | None = None, *, discovery: 
     try:
         conn.request("POST" if body is not None else "GET", path, body=body, headers=headers)
         response = conn.getresponse()
-        if response.status != (202 if body is not None else 200):
+        if response.status != (expected_status if expected_status is not None else (202 if body is not None else 200)):
             raise RemoteError(f"remote HTTP {response.status}; inspect destination and pending request", response.status)
         if response.getheader("Content-Type", "").split(";")[0] != "application/json":
             raise RemoteError("unexpected remote response; outcome unconfirmed")
-        raw = response.read(MAX_REPLY+1)
-        if len(raw) > MAX_REPLY:
+        raw = response.read(max_reply+1)
+        if len(raw) > max_reply:
             raise RemoteError("remote response exceeds budget")
         try:
             result = json.loads(raw)
@@ -123,9 +124,25 @@ def _request(profile: dict, path: str, body: bytes | None = None, *, discovery: 
 
 
 def _discover(name: str, origin: str, collection: str | None, token_env: str | None,
-              allow_lan: bool) -> dict:
+              allow_lan: bool, *, read_only: bool = False) -> dict:
     profile = {"name": _name(name), "origin": _origin(origin, allow_lan=allow_lan),
                "allow_lan": allow_lan, "token_env": token_env}
+    if read_only:
+        if token_env is None:
+            raise CoreError("research destinations require a collection-scoped reader token")
+        profile["access"]="research"
+        caps=_request(profile,"/api/v2/research/capabilities",discovery=True)
+        if (caps.get("schema")!="DocsrcResearch/v1" or caps.get("read_only") is not True
+                or not isinstance(caps.get("installation_id"),str) or not HEX.fullmatch(caps["installation_id"])
+                or not isinstance(caps.get("principal_id"),str) or not re.fullmatch(r"reader-[0-9a-f]{32}",caps["principal_id"])):
+            raise CoreError("destination requires a current read-only research credential")
+        choices=caps.get("destinations")
+        if not isinstance(choices,list) or len(choices)!=1 or not isinstance(choices[0],str):
+            raise CoreError("reader credential must be scoped to one collection")
+        granted=validate_collection_id(choices[0])
+        if collection is not None and collection!=granted:
+            raise CoreError("reader credential does not authorize the selected collection")
+        return {**profile,"collection":granted,"installation":caps["installation_id"],"principal":caps["principal_id"]}
     caps = _request(profile, "/api/v2/capabilities", discovery=True)
     if (caps.get("schema") != "CaptureCapabilities/v2" or caps.get("capture_only") is not True
             or 2 not in caps.get("protocol_versions", [])
@@ -255,6 +272,34 @@ def _submit_body(args: argparse.Namespace, profile: dict) -> tuple[str, str, byt
     return key, "/captures", _json(body)
 
 
+def _research(args: argparse.Namespace, profile: dict) -> dict:
+    from .server.research import MAX_REPLY_BYTES,MAX_TOKENS,SCHEMA
+    if args.command not in {"search","get"}:
+        raise CoreError("read-only destination supports search and get only")
+    payload={"author":args.author,"tags":parse_cli_tags(args.tag),"kind":args.kind,
+             "since":args.since,"until":args.until,"topics":args.topic,"query":args.query}
+    if args.command=="search":
+        payload.update(limit=args.limit,offset=args.offset)
+        action="search"
+    else:
+        if args.checkpoint or args.new_since:
+            raise CoreError("remote research exports cannot create or advance checkpoints")
+        if args.output is not None:
+            raise CoreError("remote get writes Markdown to stdout; redirect locally if needed")
+        payload.update(tokens=args.tokens if args.tokens is not None else MAX_TOKENS,
+                       timeline=args.timeline,raw=args.raw,no_citations=args.no_citations)
+        action="export"
+    result=_request(profile,"/research/"+action,_json(payload),expected_status=200,max_reply=MAX_REPLY_BYTES)
+    if (result.get("schema")!=SCHEMA or result.get("installation_id")!=profile["installation"]
+            or result.get("principal_id")!=profile["principal"] or result.get("collection")!=profile["collection"]
+            or not isinstance(result.get("result"),dict)):
+        raise RemoteError("research response does not match pinned destination")
+    value=result["result"]
+    if action=="export" and not isinstance(value.get("markdown"),str):
+        raise RemoteError("invalid research export")
+    return value
+
+
 def execute_remote(args: argparse.Namespace) -> dict:
     with _store(args.installation) as (data, persist):
         profiles = data["profiles"]
@@ -277,7 +322,8 @@ def execute_remote(args: argparse.Namespace) -> dict:
                 return {"removed": name}
             if len(profiles) >= 32 and name not in profiles:
                 raise CoreError("destination profile limit reached")
-            updated = _discover(name, args.origin, args.collection, args.token_env, args.allow_lan)
+            updated = _discover(name, args.origin, args.collection, args.token_env, args.allow_lan,
+                                read_only=args.read_only)
             if name in profiles and profiles[name] != updated and not args.replace:
                 raise Conflict("destination changed; use --replace after reconciling old requests")
             profiles[name] = updated
@@ -289,6 +335,10 @@ def execute_remote(args: argparse.Namespace) -> dict:
             raise CoreError("unknown remote destination")
         if args.collection is not None and args.collection != profile["collection"]:
             raise Conflict("explicit collection differs from destination")
+        if profile.get("access")=="research":
+            return _research(args,profile)
+        if args.command in {"search","get"}:
+            raise CoreError("capture destination cannot read the library; connect a separate --read-only destination")
         if args.command == "capture-status":
             key = _uuid(args.capture_id)
             return _receipt(profile, key, _request(profile, "/captures/by-request/"+key))

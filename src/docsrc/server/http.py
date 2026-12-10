@@ -157,8 +157,8 @@ def snapshot_route(method,path):
     if scoped:
         route="/api/v2"+scoped[1]
     if method=="GET":
-        return route in _METADATA_GET or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions",route))
-    return method=="POST" and route=="/api/v2/library/search"
+        return route in _METADATA_GET or route=="/api/v2/research/capabilities" or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions",route))
+    return method=="POST" and route in {"/api/v2/library/search","/api/v2/research/search"}
 
 
 class HttpServer(ThreadingMixIn, HTTPServer):
@@ -452,6 +452,32 @@ class Handler(BaseHTTPRequestHandler):
                 raise AuthorizationError("collection not authorized")
             actor=replace(actor,collections=frozenset({scoped[1]}))
             path="/api/v2"+scoped[2]
+        if path.startswith("/api/v2/research/"):
+            from . import research
+            if principal.role not in {"owner","reader"}:
+                raise AuthorizationError("research access requires a reader or owner credential")
+            if parsed.query:
+                raise HttpError(404,"unknown research route")
+            if path=="/api/v2/research/capabilities" and not post:
+                self._json(200,research.capabilities(lib,actor))
+                return
+            if principal.role=="reader" and (not scoped or
+                    self.headers.get_all("X-Docsrc-Installation")!=[lib.installation.id] or
+                    self.headers.get_all("X-Docsrc-Principal")!=[actor.id]):
+                raise AuthorizationError("reader operations require pinned collection and identity")
+            collection=select_collection(actor.collections)
+            if path=="/api/v2/research/search" and post:
+                model=self._model(research.ResearchSearch)
+            elif path=="/api/v2/research/export" and post:
+                model=self._model(research.ResearchExport)
+            else:
+                raise HttpError(404,"unknown research route")
+            self._send(200,research.response(lib,actor,collection,model),"application/json")
+            return
+        # A reader cannot access capture receipts, acquisition, staging,
+        # dashboard administration or consumer delivery, even in trusted mode.
+        if principal.role=="reader":
+            raise AuthorizationError("reader credential is research-only")
         if path=="/api/v2/capabilities" and not post:
             self._json(200,{**capabilities(actor,capture_only=principal.role=="capture"),"installation_id":lib.installation.id,"principal_id":actor.id,
                             "authentication":app.authentication})

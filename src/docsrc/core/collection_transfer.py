@@ -307,6 +307,10 @@ def _new_bundle_registry(path: Path, source: sqlite3.Connection, collection: str
         target.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         target.commit()
         _copy_rows(source, target, collection)
+        # Classification triggers build summary FTS on insertion. Like the
+        # ordinary catalog, this is a disposable projection, not bundle data.
+        with target:
+            target.execute("DELETE FROM semantic_summary_keywords")
         _check_registry(target)
     fsync_dir(path.parent)
 

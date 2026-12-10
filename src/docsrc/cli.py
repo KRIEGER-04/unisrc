@@ -51,7 +51,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("-V", "--version", action=PrintVersion, default=argparse.SUPPRESS,
                    help="show installed package version and exact Git revision when available")
     p.add_argument("--installation", type=Path, default=default_state(), help="private state directory").completer = completion.directories
-    p.add_argument("--destination", help="named remote capture destination; never falls back to the local registry").completer = completion.destinations
+    p.add_argument("--destination", help="named remote capture or research destination; never falls back to the local registry").completer = completion.destinations
     p.add_argument("--collection", help="domain collection; otherwise infer from the library working directory or sole collection").completer = completion.collections
     commands = p.add_subparsers(dest="command", required=True)
     from . import semantic_cli
@@ -108,14 +108,15 @@ def parser() -> argparse.ArgumentParser:
     remove_root.add_argument("name")
     shell = commands.add_parser("completion", help="print shell registration for tab completion")
     shell.add_argument("shell", choices=("zsh", "bash"))
-    destinations = commands.add_parser("destinations",help="manage named remote capture destinations")
+    destinations = commands.add_parser("destinations",help="manage named remote capture or research destinations")
     destination_actions = destinations.add_subparsers(dest="destination_action",required=True)
     destination_actions.add_parser("list")
     connect = destination_actions.add_parser("connect")
     connect.add_argument("name")
     connect.add_argument("origin")
     connect.add_argument("--allow-lan",action="store_true",help="explicitly trust unencrypted HTTP to a private LAN origin")
-    connect.add_argument("--token-env",help="environment variable containing a scoped capture token (optional)")
+    connect.add_argument("--token-env",help="environment variable containing a scoped destination token")
+    connect.add_argument("--read-only",action="store_true",help="connect a research reader credential instead of a capture credential")
     connect.add_argument("--replace",action="store_true",help="explicitly replace an existing verified destination")
     remove = destination_actions.add_parser("remove")
     remove.add_argument("name").completer = completion.destinations
@@ -155,7 +156,7 @@ def parser() -> argparse.ArgumentParser:
     auth = commands.add_parser("auth",help="manage local service credentials")
     auth_actions = auth.add_subparsers(dest="auth_action",required=True)
     issue = auth_actions.add_parser("create")
-    issue.add_argument("--role",choices=("owner","capture"),required=True)
+    issue.add_argument("--role",choices=("owner","capture","reader"),required=True)
     issue.add_argument("--label",required=True)
     issue.add_argument("--rebind-principal",help="explicitly reissue a historical capture principal after collection activation")
     auth_actions.add_parser("list")
@@ -741,12 +742,12 @@ def execute(library: Library, args: argparse.Namespace) -> int:
     if args.command == "auth":
         from .server.auth import Credentials
         credentials=Credentials(db)
-        if args.collection is not None and (args.auth_action!="create" or args.role!="capture"):
-            raise CoreError("--collection applies only to capture credential creation")
+        if args.collection is not None and (args.auth_action!="create" or args.role not in {"capture","reader"}):
+            raise CoreError("--collection applies only to capture or reader credential creation")
         if args.auth_action=="create":
             emit(credentials.create(args.role,args.label,collection=(
                 select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
-                if args.role=="capture" else None),rebind_principal=args.rebind_principal))
+                if args.role in {"capture","reader"} else None),rebind_principal=args.rebind_principal))
         elif args.auth_action=="list":
             emit(credentials.list())
         elif args.auth_action=="revoke":
@@ -1011,7 +1012,13 @@ def main(argv: list[str] | None = None) -> int:
             from .remote_client import execute_remote
             if args.command!="destinations" and args.destination is None:
                 raise CoreError("select a named remote destination with --destination")
-            emit(execute_remote(args))
+            result=execute_remote(args)
+            if args.command=="get":
+                sys.stdout.write(result["markdown"])
+                sys.stdout.flush()
+                print(json.dumps({k:v for k,v in result.items() if k!="markdown"}),file=sys.stderr)
+            else:
+                emit(result)
             return 0
         if args.command in {"serve","inspect"} and args.collection is not None:
             raise CoreError("this command does not accept --collection")

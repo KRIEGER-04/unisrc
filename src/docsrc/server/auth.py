@@ -50,9 +50,9 @@ class Credentials:
 
     def create(self, role: str, label: str, *, collection: str | None = None,
                rebind_principal: str | None = None) -> dict:
-        if role not in {"owner","capture"} or not isinstance(label,str) or not label.strip() or len(label.encode())>120 or any(ord(c)<32 or ord(c)==127 for c in label):
+        if role not in {"owner","capture","reader"} or not isinstance(label,str) or not label.strip() or len(label.encode())>120 or any(ord(c)<32 or ord(c)==127 for c in label):
             raise ValueError("invalid credential role or label")
-        if role=="capture":
+        if role in {"capture","reader"}:
             collection=select_collection(local_installation_actor(self.db).collections,collection)
         elif collection is not None:
             raise ValueError("owner credential is installation-wide")
@@ -91,8 +91,12 @@ class Credentials:
     def _principal(self, row) -> Principal:
         # Owners represent the same local operator as offline CLI. Each
         # capture credential is a separate restricted request principal.
-        actor = local_installation_actor(self.db) if row["role"]=="owner" else Actor(
-            "capture-"+row["id"],frozenset({row["collection"]}),can_save=True,can_stage=True)
+        if row["role"]=="owner":
+            actor=local_installation_actor(self.db)
+        else:
+            capture=row["role"]=="capture"
+            actor=Actor(row["role"]+"-"+row["id"],frozenset({row["collection"]}),
+                        can_save=capture,can_stage=capture)
         return Principal(row["id"],row["role"],actor)
 
     def trusted_owner(self) -> Principal:

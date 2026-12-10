@@ -624,13 +624,13 @@ CREATE TABLE IF NOT EXISTS consumer_credentials (
 );
 CREATE TABLE IF NOT EXISTS service_credentials (
     id TEXT PRIMARY KEY,
-    role TEXT NOT NULL CHECK (role IN ('owner','capture')),
+    role TEXT NOT NULL CHECK (role IN ('owner','capture','reader')),
     label TEXT NOT NULL,
     token_digest TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
     revoked_at TEXT,
     collection TEXT REFERENCES collections(id),
-    CHECK ((role='owner' AND collection IS NULL) OR (role='capture' AND collection IS NOT NULL))
+    CHECK ((role='owner' AND collection IS NULL) OR (role IN ('capture','reader') AND collection IS NOT NULL))
 );
 CREATE TABLE IF NOT EXISTS save_intents (
     id TEXT PRIMARY KEY REFERENCES requests(operation_id),

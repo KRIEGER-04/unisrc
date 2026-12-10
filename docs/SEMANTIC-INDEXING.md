@@ -17,7 +17,7 @@ Optional per-collection library organization, independent of admission classific
 2b. Registry/publication (implemented core, qualification pending): registered visible projection at the original note path; adjacent hidden exact accepted snapshot; durable publish/restore intents and explicit recovery; no source-version or delivery event creation. New accepted revisions and withdrawal restore the original note before the ordinary lifecycle; deletion confirmation includes both owned files. Catalog and exports distinguish visible path from accepted artifact hash, author views retain stable links, and transfer/checkpoint/doctor/prune inventory recognizes both files. Status distinguishes stale and unpublished projections. Legacy link-repair maintenance currently requires restored projections. Deployment still requires the operator-approved safe v13 upgrade and end-to-end qualification.
 3a. Indexing (implemented CLI foundation): explicitly authorized text-only OpenAI or OpenRouter API calls, bounded batches that discover topics and summarize together, exact current-version selection, validation and atomic addition of new topics and assignments. No model tools or direct vault access. Incremental runs select only unindexed current versions, record reported usage/cost, never retry an uncertain call, and publish native tags separately. The invoking CLI performs inference without the writer lock, using the existing local CLI/socket for prepare/complete/publish. Oversized sources are processed in resumable contiguous sections; only fully covered sources receive document-level tags and a final synthesis. A Codex CLI adapter is deferred until it can be isolated from the private vault and host files. No live provider qualification yet.
 3b. Taxonomy consolidation (implemented): one explicitly authorized taxonomy-only model job proposes conservative equivalent-topic merges; proposals are stored for digest-confirmed review, preserve surviving stable IDs and aliases, and atomically remap both document and section memberships. No rereading source text, no reclassification, and no downstream deliveries. Stale proposals cannot apply. Remaining indexing: selective reclassification and reuse across metadata-only source revisions. Automatic incremental scheduling is opt-in and persisted per collection (3c). Do not trigger indexing on enrichment.
-4a. Local retrieval (implemented): exact topic ID/path/label/alias filters with descendant expansion, native topic tags, deterministic taxonomy phrase/definition matching, FTS5 summary and source-text union, deduplicated candidate sources with per-signal match flags. Once a scope is indexed, query exports read only candidate files; original source excerpts are ranked with semantic section matches prioritized and a source-diversity first pass. Report coverage before topic filters, verify accepted bytes and preserve source-version citations. With no semantic indexing, preserve lexical export fallback. No query-time inference. Owner HTTP search accepts topic filters. Remote corpus export, read-only named destination authorization and dashboard controls remain outstanding.
+4a. Local retrieval (implemented): exact topic ID/path/label/alias filters with descendant expansion, native topic tags, deterministic taxonomy phrase/definition matching, FTS5 summary and source-text union, deduplicated candidate sources with per-signal match flags. Once a scope is indexed, query exports read only candidate files; original source excerpts are ranked with semantic section matches prioritized and a source-diversity first pass. Report coverage before topic filters, verify accepted bytes and preserve source-version citations. With no semantic indexing, preserve lexical export fallback. No query-time inference. Owner HTTP search accepts topic filters. 4b. Remote retrieval (implemented): a distinct collection-scoped reader credential and pinned read-only destination support the same search and corpus export core. Capture credentials cannot read; reader credentials cannot capture, stage, manage the service or use delivery. The typed HTTP research API also accepts owner sessions for future dashboard use. No remote checkpoints, arbitrary output paths or attachment downloads. Dashboard controls remain outstanding.
 5. Views: extend the existing generated-file manifest mechanism; author-specific views/authors/<author>/topics/ and collection views/topics/ contain linked summaries, dates and counts. Optional on-demand cited LLM dossier synthesis keyed by source version set and generation. Regenerate navigation deterministically, mark syntheses stale after additions, remove revoked-source material. Avoid rewriting unaffected pages.
 6. Dashboard: index and research section, per-collection and per-author progress (indexed/pending/failed/outdated), taxonomy, configured model, token/cost data when reported, build/pause/retry/refresh, corpus export and dossier generation.
 
@@ -86,6 +86,25 @@ Search returns native semantic tags, summaries, signal flags and coverage.
 Query exports contain original text, not generated summaries. Coverage is measured
 before topic filters so unindexed sources are not hidden. Estimated token budgets
 may omit candidates/passages; query exports do not advance checkpoints.
+
+## Remote research
+
+On the server, create a dedicated reader credential:
+
+    doc --collection finance auth create --role reader --label research-client
+
+Set the returned token in a private environment variable on the client. A research profile requires an explicit token even on a trusted listener. It is separate from capture profiles and pins installation, collection and principal. Only the environment variable name is persisted.
+
+    doc --collection finance destinations connect research http://127.0.0.1:8765 --read-only --token-env DOCSRC_RESEARCH_TOKEN
+    doc --destination research search "dollar liquidity stress" --author @haremfinacer
+    doc --destination research get --author @haremfinacer --topic monetary/dollar-liquidity --tokens 40000
+
+For a private LAN origin, explicitly supply --allow-lan. LAN HTTP is unencrypted;
+use only a trusted private network or tunnel. Remote exports write Markdown to
+stdout with statistics on stderr. Redirect to a local file if desired; references
+identify server sources and are not rebased into the client filesystem. The
+remote ceiling is one million estimated output tokens and 32 MiB JSON per reply.
+No remote checkpoint writes or server-side output paths are accepted.
 
 ## Acceptance
 
