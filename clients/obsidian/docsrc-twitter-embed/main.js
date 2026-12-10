@@ -120,7 +120,7 @@ const MEDIA_KINDS=Object.freeze({
     mp4:"video",mov:"video",webm:"video",mkv:"video",avi:"video",
     mp3:"audio",m4a:"audio",wav:"audio",flac:"audio",aac:"audio",ogg:"audio",opus:"audio",aiff:"audio",caf:"audio"
 });
-const MEDIA_EMBED_SELECTOR=".internal-embed,.file-embed,.image-embed,.media-embed,.markdown-embed,.embed-error";
+const MEDIA_EMBED_SELECTOR=".internal-embed,.file-embed,.image-embed,.media-embed,.markdown-embed,.embed-error,.docsrc-hidden-media";
 const MEDIA_FALLBACK_LIMIT=32*1024*1024;
 const IMAGE_MIME={jpg:"image/jpeg",jpeg:"image/jpeg",png:"image/png",gif:"image/gif",
     webp:"image/webp",avif:"image/avif",heic:"image/heic",tiff:"image/tiff"};
@@ -178,14 +178,16 @@ function targetFromElement(el,sourcePath) {
         const target=hiddenMediaTarget(el.getAttribute(name),sourcePath);
         if(target)return target;
     }
-    const own=el.getAttribute("data-docsrc-target");
-    if(own){
-        const target=hiddenMediaTarget(own,sourcePath);
-        if(target)return target;
-    }
     const message=(el.textContent||"").trim();
     const missing=message.match(/^[“"‘']([^”"’'\r\n]+)[”"’']\s+could not be found\.?$/i);
-    return missing?hiddenMediaTarget(missing[1],sourcePath):null;
+    if(missing)return hiddenMediaTarget(missing[1],sourcePath);
+    // A recycled widget must not reuse a stale target after Obsidian
+    // supplies a different native src. Only reuse our own target while
+    // our corresponding media element is still attached.
+    if(["src","data-src","data-href","alt"].some(name=>el.getAttribute(name)))return null;
+    const own=el.getAttribute("data-docsrc-target");
+    const target=hiddenMediaTarget(own,sourcePath);
+    return target&&el.querySelector?.("[data-docsrc-media]")?.getAttribute("data-docsrc-media")===target.path?target:null;
 }
 
 function sourceForElement(el,defaultPath) {
@@ -210,7 +212,8 @@ async function renderImageFallback(media,adapter,target,attempt,alive) {
         if(!mime)return;
         objectUrl=win.URL.createObjectURL(new win.Blob([bytes],{type:mime}));
         if(!alive())return;
-        attempt.dispose=()=>win.URL.revokeObjectURL(objectUrl);
+        const mountedUrl=objectUrl;
+        attempt.dispose=()=>win.URL.revokeObjectURL(mountedUrl);
         // The fallback is in memory only. No extra file in the vault.
         media.setAttribute("src",objectUrl);
         objectUrl=null;
@@ -242,7 +245,7 @@ async function renderHiddenMedia(el,sourcePath,adapter,attempts,alive=()=>true) 
         if(!url){attempt.failed=true;return;}
         // Markdown post-processors may run before their DOM is mounted.
         // Render into the owned section even if it is still detached.
-        if(!stillCurrent())return;
+        if(!stillCurrent()||el.querySelector("[data-docsrc-media]")?.getAttribute("data-docsrc-media")===target.path)return;
         const media=el.ownerDocument.createElement(target.kind);
         media.setAttribute("data-docsrc-media",target.path);
         media.style.maxWidth="100%";
