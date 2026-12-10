@@ -46,8 +46,8 @@ def selection(args: argparse.Namespace) -> Selection:
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="doc")
-    from .version import version_text
-    p.add_argument("-V", "--version", action="version", version=version_text(),
+    from .version import PrintVersion
+    p.add_argument("-V", "--version", action=PrintVersion, default=argparse.SUPPRESS,
                    help="show installed package version and exact Git revision when available")
     p.add_argument("--installation", type=Path, default=default_state(), help="private state directory").completer = completion.directories
     p.add_argument("--destination", help="named remote capture destination; never falls back to the local registry").completer = completion.destinations
