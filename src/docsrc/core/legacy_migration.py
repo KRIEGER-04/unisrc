@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -18,6 +18,7 @@ import re
 import sqlite3
 import stat
 import tempfile
+import unicodedata
 from urllib.parse import unquote, urlsplit
 
 from docsrc.acquisition.attribution import parse_frontmatter_text, supplied_metadata, first_meta_string
@@ -29,7 +30,10 @@ from .catalog import date_bounds
 from .collections import require_collection_writable
 from .commands import Conflict, CoreError, IntakeRequest, Actor
 from .filesystem import artifact_limit, read_regular
-from .library import packet_fingerprint
+from .library import AdoptedPaths, legacy_owned_path, packet_fingerprint
+from .representation import LEGACY_FORMAT, LEGACY_ROLE
+from . import corpus_audit
+from .filesystem import fsync_dir, write_new, verify
 from .models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, SourceIdentity, Provenance, AdmissionPolicy, fingerprint, sha256
 from .retention import require_identity, require_active
 
@@ -161,8 +165,15 @@ def snapshot(source: Path):
 
 
 class Inventory:
-    def __init__(self,vault: Path,rows: dict,external: dict[str,Path]):
+    def __init__(self,vault: Path,rows: dict,external: dict[str,Path],reference_snapshot=None):
         self.vault=vault
+        self.reference_snapshot=reference_snapshot
+        self.actual_paths=defaultdict(list)
+        if reference_snapshot is not None:
+            for rel,entry in reference_snapshot["entries"].items():
+                if entry["kind"]=="file":
+                    value="reference/"+rel
+                    self.actual_paths[unicodedata.normalize("NFC",value).casefold()].append(value)
         self.rows=rows
         self.external=external
         self.roots=(vault,*external.values())
@@ -240,7 +251,18 @@ class Inventory:
                     value=extended
         if PurePosixPath(value).suffix.lower()!=".md":
             raise ValueError("legacy indexed note is not Markdown: "+repr(value))
-        return value
+        return self.actual_reference_path(value)
+
+    def actual_reference_path(self,value: str) -> str:
+        if self.reference_snapshot is None or not value.startswith("reference/"):
+            return value
+        exact=self.reference_snapshot["entries"].get(value[len("reference/"):])
+        if exact is not None and exact["kind"]=="file":
+            return value
+        candidates=self.actual_paths.get(unicodedata.normalize("NFC",value).casefold(),[])
+        if len(candidates)>1:
+            raise Conflict("ambiguous case/Unicode legacy locator: "+repr(value))
+        return candidates[0] if candidates else value
 
     def canonical(self,value: str,*,catalog=False) -> str:
         value=self.note_relative(value,catalog=catalog)
@@ -346,7 +368,7 @@ class Inventory:
         return _safe_file(p if p.is_absolute() else self.vault/_relative(value),self.roots)
 
     def note_file(self,rel):
-        p=_safe_file(self.vault/_relative(rel),(self.vault,))
+        p=_safe_file(self.vault/_relative(self.actual_reference_path(rel)),(self.vault,))
         if p.suffix.lower()!=".md" or not rel.startswith("reference/"):
             raise ValueError("legacy indexed note is outside reference Markdown: "+rel)
         return p
@@ -398,6 +420,9 @@ class Inventory:
         file_manifest=[]
         def add(path,role,expected=None):
             path=_safe_file(path,self.roots)
+            if _under(path,self.vault/"reference"):
+                exact=self.actual_reference_path(path.relative_to(self.vault).as_posix())
+                path=_safe_file(self.vault/exact,self.roots)
             if path in by_path:
                 digest=by_path[path]
                 if expected and digest!=expected:
@@ -523,7 +548,7 @@ class Inventory:
             else:
                 value=target.lstrip("/")
                 candidates=[self.vault/value,note.parent/value]
-                if not PurePosixPath(value).suffix:
+                if not value.lower().endswith(".md"):
                     candidates += [p.with_name(p.name+".md") for p in list(candidates)]
             matches=set()
             for candidate in candidates:
@@ -537,6 +562,8 @@ class Inventory:
                 return by_path[path]
             if _under(path,self.vault/".obsidian") or _under(path,self.vault/"reference"/".ingest"):
                 warnings.append("private/internal link left unchanged: "+target);return None
+            if not _under(path,self.vault/"reference") and not any(_under(path,r) for r in self.external.values()):
+                warnings.append("non-corpus link left unchanged: "+target);return None
             if path.suffix.lower()==".md":
                 if not {"chapters","sections","assets"}.intersection(path.parts):
                     warnings.append("cross-note link left unchanged: "+target);return None
@@ -636,6 +663,42 @@ class Inventory:
         packet_fingerprint(packet)
         return packet,evidence
 
+    def prepare(self,rel,*,in_place=False):
+        packet,evidence=self.build(rel)
+        if not in_place:
+            return packet,evidence,None
+        if not legacy_owned_path("reference",rel):
+            raise Conflict("legacy canonical path is outside the approved source layout: "+repr(rel))
+        original=[a for a in packet.assets if a.role=="legacy_note"]
+        if len(original)!=1:
+            raise Conflict("missing exact legacy canonical note")
+        note=original[0]
+        # Exact existing canonical bytes are the first registered Markdown,
+        # so no redundant legacy_note copy is necessary. A small logical
+        # projection permits normal native re-versioning and link rebasing.
+        projection={"format":LEGACY_FORMAT,"identity":asdict(packet.identity),
+                    "markdown_sha256":note.digest,"logical_markdown":packet.markdown.decode("utf-8"),
+                    "legacy_path":rel}
+        assets=tuple(a for a in packet.assets if a.role!="legacy_note")
+        assets=(*assets,Artifact(LEGACY_ROLE,"representation.json","application/json",_json(projection)))
+        packet=replace(packet,assets=assets)
+        candidates=defaultdict(list)
+        for file in evidence["files"]:
+            path=Path(file["path"])
+            if not _under(path,self.vault/"reference"):
+                continue
+            relative=self.actual_reference_path(path.relative_to(self.vault).as_posix())
+            if (not legacy_owned_path("reference",relative) or relative in self.kinds
+                    or any(c in relative for c in "[]|")):
+                continue
+            candidates[(file["role"],file["sha256"],file["bytes"])].append(relative)
+        mapping={}
+        for asset in packet.assets:
+            paths=candidates.get((asset.role,asset.digest,len(asset.data)),[])
+            if paths:
+                mapping[(asset.role,asset.name)]=sorted(set(paths))[0]
+        return packet,evidence,AdoptedPaths(rel,note.data,mapping)
+
 
 def failed_request(inventory: Inventory,row: dict,vision_model: str | None):
     """Freeze a retry candidate without running the old or new extractor."""
@@ -671,10 +734,70 @@ def external_roots(values: list[str]) -> dict[str,Path]:
     return result
 
 
+def _adoption_manifest(adoption: AdoptedPaths|None):
+    if adoption is None:
+        return None
+    return {"markdown_path":adoption.markdown_path,"markdown_sha256":sha256(adoption.markdown),
+            "assets":[{"role":role,"name":name,"path":path}
+                      for (role,name),path in sorted(adoption.assets.items())]}
+
+
+def _reference_inventory(before,entries):
+    """Account for the complete tree, even files that are not source objects."""
+    claimed={e["note"] for e in entries}
+    claimed.update(a["path"] for e in entries for a in e["adoption"]["assets"])
+    evidence={f["path"] for e in entries for f in e["files"]}
+    vault=Path(before["vault"])
+    retained=[]
+    counts=defaultdict(int)
+    bytes_by_kind=defaultdict(int)
+    for rel,value in sorted(before["entries"].items()):
+        if value["kind"]=="directory":
+            continue
+        path="reference/"+rel
+        parts=PurePosixPath(rel).parts
+        if path in claimed:
+            reason="registered_in_place"
+        elif parts[0]==".ingest":
+            reason="legacy_state"
+        elif parts[0]=="views" or parts[:2]==("tweets","authors"):
+            reason="legacy_generated_view"
+        elif str(vault/path) in evidence:
+            reason="retained_evidence_copy_or_duplicate"
+        elif "raw" in parts[:-1] or "assets" in parts[:-1] or "sections" in parts[:-1] or "chapters" in parts[:-1]:
+            reason="retained_unassociated_raw_or_sidecar"
+        elif PurePosixPath(rel).name.startswith("."):
+            reason="retained_infrastructure"
+        else:
+            reason="retained_unassociated"
+        counts[reason]+=1
+        bytes_by_kind[reason]+=value.get("bytes",0)
+        if reason!="registered_in_place":
+            retained.append({"path":path,"classification":reason,**value})
+    return {"digest":before["digest"],"summary":corpus_audit.summary(before),
+            "counts":dict(counts),"bytes_by_classification":dict(bytes_by_kind),"retained":retained}
+
+
+def _archive_registry(library,source: Path,dbhash: str):
+    """A second exact private copy of the old index, independent of .ingest."""
+    target=library.installation.state/"legacy-reference-index.sqlite"
+    if os.path.lexists(target):
+        if sha256(read_regular(target,None))!=dbhash:
+            raise Conflict("private legacy database archive already contains a different snapshot")
+    else:
+        with tempfile.TemporaryDirectory(prefix="legacy-registry-",dir=library.installation.state) as folder:
+            copy=Path(folder)/"index.sqlite"
+            if _db_snapshot(source,copy)!=dbhash:
+                raise Conflict("legacy registry changed before final verification")
+            write_new(target,read_regular(copy,None))
+    verify(target,dbhash,target.stat().st_size)
+    return {"path":str(target),"sha256":dbhash,"bytes":target.stat().st_size}
+
+
 def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|None=None,
             roots: list[str]|None=None,apply: bool=False,confirm: str|None=None,
             allow_partial: bool=False, stage_failed: bool=False,
-            vision_model: str|None=None) -> dict:
+            vision_model: str|None=None,in_place: bool=False) -> dict:
     actor.require(collection,save=apply)
     if not actor.can_manage_identity:
         raise CoreError("migration requires local owner permission")
@@ -684,18 +807,28 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
     source=_safe_file(db_path.expanduser().absolute() if db_path else vault/"reference"/".ingest"/"index.sqlite",
                       (vault,db_path.expanduser().absolute().parent) if db_path else (vault,))
     ext=external_roots(roots or [])
-    for target in (library.installation.state,library.installation.library):
-        # A new Docsrc subfolder in the same vault is permitted, but never
-        # overlay old reference, Obsidian config, DB, or external raw trees.
-        if _under(vault,target) or any(_under(target,r) or _under(r,target)
+    if in_place and (collection!="reference" or library.installation.library!=vault):
+        raise CoreError("in-place migration requires the existing vault as library root and collection reference")
+    targets=(library.installation.state,) if in_place else (library.installation.state,library.installation.library)
+    for target in targets:
+        if _under(vault,target) or _under(target,vault/"reference") or any(_under(target,r) or _under(r,target)
                 for r in (vault/"reference",vault/".obsidian",source,*ext.values())):
-            raise CoreError("target overlaps the legacy vault, database, or raw roots; initialize a separate library")
+            raise CoreError("target overlaps legacy data; use a separate private state and the correct library root")
+    if in_place and any(_under(r,vault/".docsrc") or _under(vault/".docsrc",r) for r in ext.values()):
+        raise CoreError("external raw roots must not overlap Docsrc infrastructure")
+    if in_place and allow_partial:
+        raise CoreError("in-place adoption requires a complete plan; partial copy imports are separate")
     if apply and not confirm:
         raise ValueError("--apply requires the exact dry-run digest")
     if not apply and confirm:
         raise ValueError("--confirm requires --apply")
+    reference_before=corpus_audit.snapshot(vault) if in_place else None
+    if in_place:
+        from .author_views import inventory as author_inventory
+        if author_inventory(library,collection) is not None:
+            raise Conflict("disable generated Docsrc author views before in-place adoption")
     with snapshot(source) as (dbhash,rows):
-        inventory=Inventory(vault,rows,ext)
+        inventory=Inventory(vault,rows,ext,reference_before)
         entries=[]
         issues=list(inventory.issues)
         seen=defaultdict(list)
@@ -703,12 +836,22 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
         covered=defaultdict(set)
         for rel in sorted(inventory.kinds):
             try:
-                packet,evidence=inventory.build(rel)
+                packet,evidence,adoption=inventory.prepare(rel,in_place=in_place)
                 identity=asdict(packet.identity)
-                key="legacy-"+fingerprint({"vault":str(vault),"note":rel})
+                key=("adopt-" if in_place else "legacy-")+fingerprint({"vault":str(vault),"note":rel})
                 entry={"note":rel,"identity":identity,"request_id":key,"fingerprint":packet_fingerprint(packet),
                        "files":evidence["files"],"warnings":evidence["warnings"],"kind":inventory.kinds[rel],
-                       "assets":len(packet.assets)}
+                       "assets":len(packet.assets),
+                       **({"adoption":_adoption_manifest(adoption)} if in_place else {})}
+                if in_place:
+                    if reference_before["entries"].get(rel[len("reference/"):],{}).get("sha256")!=sha256(adoption.markdown):
+                        raise Conflict("canonical note differs from full corpus snapshot")
+                    for file in evidence["files"]:
+                        fp=Path(file["path"])
+                        if _under(fp,vault/"reference"):
+                            original=reference_before["entries"].get(fp.relative_to(vault/"reference").as_posix())
+                            if not original or (original.get("sha256"),original.get("bytes"))!=(file["sha256"],file["bytes"]):
+                                raise Conflict("evidence differs from full corpus snapshot: "+str(fp))
                 entries.append(entry)
                 seen[(identity["namespace"],identity["external_id"])].append(rel)
                 covered_by_note[rel]={table:{_json(r) for r in values}
@@ -744,7 +887,19 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
                         "fingerprint":request_fp,"row":row})
                 except (CoreError,ValueError,OSError,TypeError,KeyError) as exc:
                     issues.append({"failed_input":row["sha256"],"reason":str(exc)})
+        ref_inventory=_reference_inventory(reference_before,entries) if in_place else None
+        if in_place and ref_inventory["counts"].get("retained_unassociated",0):
+            # Everything is accounted for, but not every arbitrary file
+            # is necessarily a canonical source. Unassociated active notes
+            # must be reconciled before calling adoption complete.
+            unclaimed=[x["path"] for x in ref_inventory["retained"] if x["classification"]=="retained_unassociated"
+                       and PurePosixPath(x["path"]).suffix.lower()==".md"]
+            if unclaimed:
+                issues.append({"reason":"unassociated Markdown outside recognized source/sidecar layout",
+                               "paths":unclaimed})
         content={"format":FORMAT,"legacy_db_sha256":dbhash,"vault":str(vault),"db":str(source),
+                 "mode":"in_place" if in_place else "copy",
+                 **({"reference_inventory":ref_inventory} if in_place else {}),
                  "raw_roots":{k:str(v) for k,v in sorted(ext.items())},
                  "target_installation":library.installation.id,"collection":collection,"allow_partial":allow_partial,
                  "entries":entries,"issues":issues,"legacy_counts":{k:len(v) for k,v in rows.items()},
@@ -752,6 +907,17 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
                  "unmapped":unmapped,"legacy_registry_meta":rows["tweet_registry_meta"]}
         digest=fingerprint(content)
         conflicts=[]
+        if in_place:
+            planned={e["request_id"] for e in entries}
+            for row in library.db.execute("""SELECT s.id,r.id AS request_id FROM sources s
+                LEFT JOIN requests r ON r.version_id=s.current_version_id AND r.actor=?
+                AND r.id LIKE 'adopt-%' WHERE s.collection=?""",(actor.id,collection)):
+                if row["request_id"] not in planned:
+                    conflicts.append({"source_id":row["id"],"reason":"existing non-adoption source or revised adopted note; use a fresh dedicated installation"})
+            if library.db.execute("SELECT 1 FROM connector_instances WHERE collection=? AND enabled=1",(collection,)).fetchone():
+                conflicts.append({"reason":"pause active connectors before adoption"})
+            if library.db.execute("SELECT 1 FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'",(collection,)).fetchone():
+                conflicts.append({"reason":"use an installation without active consumer subscriptions for adoption"})
         for e in entries:
             try:
                 identity=SourceIdentity(**e["identity"])
@@ -759,6 +925,15 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
                 old=library._source(collection,identity)
                 prior=library.db.execute("SELECT version_id FROM requests WHERE actor=? AND collection=? AND id=?",
                                          (actor.id,collection,e["request_id"])).fetchone()
+                if in_place:
+                    path=e["adoption"]["markdown_path"]
+                    owner=library.db.execute("""SELECT a.role,v.source_id FROM artifacts a JOIN versions v ON v.id=a.version_id
+                        WHERE a.path=?""",(path,)).fetchall()
+                    if any(not old or x["source_id"]!=old["id"] or x["role"]!="markdown" for x in owner):
+                        raise Conflict("canonical path already belongs to another registered artifact")
+                    for asset in e["adoption"]["assets"]:
+                        if library.db.execute("SELECT 1 FROM artifacts WHERE path=? AND role='markdown'",(asset["path"],)).fetchone():
+                            raise Conflict("legacy attachment is another source's canonical note")
                 if old is not None:
                     require_active(library.db,old["id"],collection)
                     if not prior or not prior["version_id"]:
@@ -781,10 +956,14 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
         # immediately before its ordinary durable Save. A failed run is
         # resumable with the same request IDs; no legacy file is changed.
         for e in entries:
-            packet,ev=inventory.build(e["note"])
-            if packet_fingerprint(packet)!=e["fingerprint"] or ev["files"]!=e["files"]:
+            packet,ev,adoption=inventory.prepare(e["note"],in_place=in_place)
+            if (packet_fingerprint(packet)!=e["fingerprint"] or ev["files"]!=e["files"]
+                    or in_place and _adoption_manifest(adoption)!=e["adoption"]):
                 raise Conflict("legacy file changed during migration: "+e["note"])
-            receipt=library.save(actor,IntakeRequest(e["request_id"],collection,AdmissionPolicy.AUTO_SAVE,packet))
+            receipt=library.save(actor,IntakeRequest(e["request_id"],collection,AdmissionPolicy.AUTO_SAVE,packet),
+                                 adoption=adoption)
+            if in_place and (receipt.markdown_path!=e["note"] or receipt.markdown_sha256!=e["adoption"]["markdown_sha256"]):
+                raise Conflict("adopted note receipt differs from its original path or bytes")
             library._verify_version(receipt.version_id)
             report["imported"].append({"legacy_note":e["note"],**asdict(receipt)})
         if failed_entries:
@@ -796,4 +975,32 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
                     raise Conflict("failed legacy input changed during migration")
                 receipt=staging.stage(actor,IntakeRequest(e["request_id"],collection,AdmissionPolicy.STAGE,request))
                 report["staged_failures"].append({"legacy_sha256":e["sha256"],**asdict(receipt)})
+        if in_place:
+            if any(r[0]!="ok" for r in library.db.execute("PRAGMA quick_check")) or library.db.execute("PRAGMA foreign_key_check").fetchone():
+                raise Conflict("new registry integrity verification failed")
+            indexed=library.db.execute("""SELECT count(*) FROM library_catalog c JOIN sources s ON s.id=c.source_id
+                WHERE s.collection=? AND s.current_version_id=c.version_id AND s.visibility='active'""",(collection,)).fetchone()[0]
+            total=library.db.execute("SELECT count(*) FROM sources WHERE collection=? AND visibility='active'",(collection,)).fetchone()[0]
+            if indexed!=len(entries) or total!=len(entries) or len(report["imported"])!=len(entries):
+                raise Conflict("adopted registry/catalog count does not match the confirmed inventory")
+            legacy_paths=[r[0] for r in library.db.execute("""SELECT DISTINCT a.path FROM artifacts a JOIN versions v ON v.id=a.version_id
+                JOIN sources s ON s.id=v.source_id WHERE s.collection=? AND a.path LIKE 'reference/.ingest/%'
+                UNION SELECT path FROM observation_artifacts WHERE collection=? AND path LIKE 'reference/.ingest/%'""",(collection,collection))]
+            if legacy_paths:
+                raise Conflict("managed artifacts still depend on legacy .ingest paths")
+            report["legacy_database_archive"]=_archive_registry(library,source,dbhash)
+            report["verification"]={"active_sources":total,"catalog_entries":indexed,
+                                    "verified_receipts":len(report["imported"]),"legacy_state_artifact_paths":legacy_paths}
+            report["migration_complete"]=True
+            # Preserve exact full-tree report (including unowned legacy files)
+            # privately so later health checks have a pre-cutover inventory.
+            target=library.installation.state/"legacy-adoption-reference.json"
+            payload=_json({"format":FORMAT,"migration_digest":digest,"collection":collection,
+                           "reference_inventory":ref_inventory,"verification":report["verification"],
+                           "legacy_database_archive":report["legacy_database_archive"]})
+            if os.path.lexists(target):
+                if read_regular(target,None)!=payload:
+                    raise Conflict("existing adoption inventory differs from confirmed migration")
+            else:
+                write_new(target,payload)
         return report
