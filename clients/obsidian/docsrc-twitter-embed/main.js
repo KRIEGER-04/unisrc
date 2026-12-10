@@ -105,6 +105,7 @@ function replaceSpans(text,matches,values) {
     return text;
 }
 function protectedNote(editor,file) {
+    if(file && file.path.startsWith("reference/"))return true;
     const text=editor.getValue();
     const header=text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
     return !!(header && /^(?:docsrc_source_id|docsrc_version_id|generated_by):/m.test(header[1])) ||
