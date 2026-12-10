@@ -72,7 +72,7 @@ def _current(library: Library, source) -> tuple[DocumentPacket, dict | None]:
 
 
 def _screenshots(assets: tuple[Artifact, ...]) -> tuple[Artifact, ...]:
-    return tuple(a for a in assets if a.role in {"vision_response", "screenshot_extraction"} or
+    return tuple(a for a in assets if a.role in {"vision_response", "screenshot_extraction", "vision_attempts"} or
                  (a.role == "original" and a.media_type.startswith("image/")))
 
 
