@@ -41,7 +41,13 @@ def log(message: str) -> None:
 
 def run(argv: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
     # The original conversion functions expect the subprocess.run result shape.
-    output = bounded_stdout([str(arg) for arg in argv])
+    # Respect the enclosing conversion budget. A second hidden 45-second
+    # cap broke slow but valid local Pandoc/Calibre/Poppler conversions.
+    remaining = _deadline.get()-time.monotonic()
+    timeout = min(remaining,180.0)
+    if timeout<=0:
+        raise TimeoutError("extraction tool timed out")
+    output = bounded_stdout([str(arg) for arg in argv],timeout=timeout)
     return subprocess.CompletedProcess(argv, 0, output.decode("utf-8", errors="replace") if capture else None, "")
 
 
@@ -107,7 +113,7 @@ def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ART
             except subprocess.TimeoutExpired as exc:
                 raise TimeoutError("extraction tool timed out") from exc
             if status != 0:
-                raise CoreError("extraction tool failed")
+                raise CoreError(f"{Path(argv[0]).name}: extraction tool failed (exit status {status})")
             check_files()
             return bytes(output)
         finally:

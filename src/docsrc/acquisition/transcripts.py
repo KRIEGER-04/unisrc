@@ -341,7 +341,7 @@ def transcribe(request: AcquisitionRequest, profile: str) -> DocumentPacket:
             f"Decoded first audio track, duration {_timestamp(duration)}. "
             + ("No visual analysis was performed.\n\n" if profile == "video" else "\n\n")
             + f"[Original media](docsrc-asset:{original.digest}) · [Timed transcript JSON](docsrc-asset:{transcript.digest})\n\n"
-            + markdown_text(text) + "\n")
+            + text + "\n")
     return DocumentPacket(SourceIdentity("file", original.digest), DocumentMetadata(PurePath(original.name).stem),
                           body.encode(), (original, transcript, info), "transcript",
                           Provenance("native-mlx-whisper", datetime.now(timezone.utc),

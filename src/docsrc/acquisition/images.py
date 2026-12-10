@@ -300,7 +300,7 @@ def image(original: Artifact) -> DocumentPacket:
         path = Path(folder) / ("image" + PurePath(original.name).suffix.lower())
         path.write_bytes(original.data)
         text = ocr_text(path)
-    body = markdown_text(text) if text else "_No text recognized by local OCR._"
+    body = text if text else "_No text recognized by local OCR._"
     return DocumentPacket(SourceIdentity("file", original.digest),
                           DocumentMetadata(PurePath(original.name).stem),
                           (body + "\n\n" + _source_image(original) + "\n").encode(),

@@ -23,8 +23,8 @@ YTDLP = (
     "yt-dlp", "--ignore-config", "--no-playlist", "--skip-download",
     "--no-cookies", "--no-cookies-from-browser", "--no-plugin-dirs",
     "--no-remote-components", "--no-cache-dir", "--proxy", "",
-    "--socket-timeout", "15", "--retries", "0", "--extractor-retries", "0",
-    "--fragment-retries", "0",
+    # Use the native downloader's established retry/socket behavior;
+    # the owning subprocess deadline and byte budget bound the whole call.
 )
 
 

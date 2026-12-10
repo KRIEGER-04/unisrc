@@ -29,6 +29,7 @@ from .native_io import conversion_budget
 from .pdf_native import extract_pdf_asset_stage, extract_pdf_pages
 from .pdf_text import render_pdf_pages
 from .render import markdown_text
+from .attribution import deterministic_document_author
 from .tweet_fetch import live_media_extension
 
 MAX_ZIP_MEMBERS = 10000
@@ -77,9 +78,12 @@ def _short(value: str, n: int) -> str:
     return value.encode()[:n].decode("utf-8", "ignore").strip()
 
 
-def _metadata(name: str, fields: dict) -> DocumentMetadata:
+def _metadata(name: str, fields: dict, body: str = "") -> DocumentMetadata:
     title = next(iter(fields.get("title", ())), "") or PurePosixPath(name).stem
     authors = tuple(dict.fromkeys(_short(x, 512) for x in fields.get("creator", ()) if x.strip()))[:256]
+    if not authors:
+        inferred=deterministic_document_author(source_name=name,body=body)
+        authors=(inferred,) if inferred else ()
     published = next(iter(fields.get("date", ())), None)
     return DocumentMetadata(_short(title, 4096), authors=authors, published_at=_short(published, 128) if published else None)
 
@@ -245,21 +249,20 @@ def structured_document(original: Artifact, *, book: bool = False,
             notes.append(reason)
             outline = read_pdf_outline(raw)
             plan = derive_pdf_structure_plan(raw, pages, preserve_layout=preserve_layout,
-                                             outline_result=outline, assets_by_page=by_page,
-                                             text_transform=markdown_text)
+                                             outline_result=outline, assets_by_page=by_page)
             plan["outline"] = outline["entries"]
             plan["outline_reason"] = outline["reason"]
             if book:
                 prepare_book_navigation(plan)
                 body = render_pdf_book_body(pages, preserve_layout=preserve_layout,
                                             explicit_page_headings=page_markers, assets_by_page=by_page,
-                                            structure_plan=plan, text_transform=markdown_text)
+                                            structure_plan=plan)
                 contents = render_book_structure_contents(plan)
                 if contents:
                     body = contents + "\n\n" + body
             else:
                 body = render_pdf_pages(pages, preserve_layout=preserve_layout, page_markers=page_markers,
-                                        assets_by_page=by_page, text_transform=markdown_text)
+                                        assets_by_page=by_page)
                 if plan["ok"]:
                     contents = render_book_structure_contents(plan)
                     if contents:
@@ -315,6 +318,6 @@ def structured_document(original: Artifact, *, book: bool = False,
     all_assets = (original, *assets, *derived)
     if len(all_assets) > 64 or sum(len(a.data) for a in all_assets) + len(body.encode()) > MAX_PACKET_BYTES:
         raise CoreError("structured document exceeds packet budget")
-    return DocumentPacket(SourceIdentity("file", original.digest), _metadata(original.name, fields),
+    return DocumentPacket(SourceIdentity("file", original.digest), _metadata(original.name, fields, body),
                           (body.strip() + "\n").encode(), all_assets, "partial",
                           Provenance(producer, now, _short("; ".join(notes), 4096)))

@@ -9,6 +9,7 @@ from docsrc.core.commands import CoreError
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
 from .network import Redirect, clean_url, fetch
 from .render import markdown_text
+from .attribution import deterministic_web_author
 from .documents import document, readable_text
 
 MAX_WEB_BYTES = 8 * 1024 * 1024
@@ -70,15 +71,19 @@ def website(request: AcquisitionRequest) -> DocumentPacket:
         body = readable_text(data).strip()
     else:
         decoded = readable_text(data)
-        parser = PageText(prefer_article=True)
+        parser = PageText()
         parser.feed(decoded)
         parser.close()
         if not parser.has_markup:
             raise ValueError("response is not recognizable HTML")
-        body = _visible(parser.main) or _visible(parser.text)
+        # Preserve the original inert HTML extractor's complete visible text.
+        # Main/article selection must not silently discard body context.
+        body = _visible(parser.text)
         title = (parser.metadata.get("og:title") or " ".join("".join(parser.title).split())
                  or title)
         author = parser.metadata.get("author") or parser.metadata.get("article:author")
+        if not author:
+            author = deterministic_web_author({"title":title,"source":url or ""},body)
         authors = (author,) if author and len(author.encode()) <= 512 else ()
         published = parser.metadata.get("article:published_time") or parser.metadata.get("date")
     if not body or "\x00" in body:

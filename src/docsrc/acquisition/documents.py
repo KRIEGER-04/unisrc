@@ -7,7 +7,7 @@ import re
 
 from docsrc.core.commands import CoreError
 from docsrc.core.models import Artifact, Coverage, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
-from .render import markdown_text
+from .attribution import parse_frontmatter_text, supplied_metadata
 from .vtt import parse_webvtt, webvtt_to_prose
 from .structured import structured_document
 
@@ -41,8 +41,12 @@ def document(asset: Artifact, *, preserve_layout: bool = False, page_markers: bo
     text = readable_text(asset.data)
     if text.startswith("WEBVTT") and re.search(r"(?m)^\d{2}:\d{2}.* --> ", text):
         raise ValueError("subtitle content requires the WebVTT format")
-    body = text if suffix != ".txt" else markdown_text(text)
-    return _packet(asset, body, "full_text", "supplied-document")
+    meta, body = parse_frontmatter_text(text) if suffix in {".md",".markdown"} else ({},text)
+    metadata = supplied_metadata(asset.name,meta,body)
+    if not body.strip():
+        raise CoreError("no readable content extracted")
+    return DocumentPacket(SourceIdentity("file",asset.digest),metadata,body.encode(),(asset,),
+                          "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
 
 
 def _timestamp(seconds: float) -> str:
@@ -68,5 +72,5 @@ def subtitles(asset: Artifact) -> DocumentPacket:
     timing = f'{_timestamp(min(c["start"] for c in cues))} – {_timestamp(max(c["end"] for c in cues))}'
     body = ("**Caption interval:** " + timing + "\n\n"
             "Exact individual cue timings are retained in the original WebVTT artifact.\n\n"
-            + markdown_text(prose) + "\n")
+            + prose + "\n")
     return _packet(asset, body, "transcript", "webvtt")
