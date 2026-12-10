@@ -49,6 +49,20 @@ class Inference:
     cost: float | None
 
 
+def validate_envelope(envelope: object) -> tuple[object,tuple]:
+    """Validate untrusted locally returned model JSON and bounded usage."""
+    if not isinstance(envelope,dict) or set(envelope)!={"response","input_tokens","output_tokens","cost"}:
+        raise ValueError("invalid inference envelope")
+    for key in ("input_tokens","output_tokens"):
+        value=envelope[key]
+        if value is not None and (type(value) is not int or not 0<=value<=10**9):
+            raise ValueError("invalid inference usage")
+    cost=envelope["cost"]
+    if cost is not None and (type(cost) not in (int,float) or not 0<=cost<=10**6):
+        raise ValueError("invalid inference cost")
+    return envelope["response"],(envelope["input_tokens"],envelope["output_tokens"],cost)
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise ProviderError("semantic provider redirected request")

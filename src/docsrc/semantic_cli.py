@@ -19,6 +19,22 @@ def configure(parser, filters) -> None:
     actions = parser.add_subparsers(dest="index_action", required=True)
     actions.add_parser("status")
     actions.add_parser("topics")
+    actions.add_parser("proposals",help="inspect pending taxonomy merge proposals")
+    consolidate=actions.add_parser("consolidate",help="propose equivalent topic merges; no source text sent")
+    prep_tax=actions.add_parser("prepare-consolidation",help="claim a bounded taxonomy-only model job")
+    for p in (consolidate,prep_tax):
+        p.add_argument("--model",required=True)
+        p.add_argument("--max-input-tokens",type=int,default=40000)
+    consolidate.add_argument("--allow-hosted",action="store_true",required=True)
+    consolidate.add_argument("--max-output-tokens",type=int,default=16384)
+    finish_tax=actions.add_parser("complete-consolidation",help="validate and store a taxonomy merge proposal")
+    finish_tax.add_argument("job_id")
+    finish_tax.add_argument("--expect-installation",required=True)
+    finish_tax.add_argument("--response",type=Path,required=True)
+    for name in ("apply-taxonomy","discard-proposal"):
+        action=actions.add_parser(name)
+        action.add_argument("proposal_id")
+        action.add_argument("--confirm",required=True)
     run = actions.add_parser("run", help="explicitly authorize bounded hosted indexing batches")
     prep = actions.add_parser("prepare", help="claim a local batch for a separate trusted inference worker")
     for p in (run, prep):
@@ -53,14 +69,23 @@ def execute(library, actor, args, selection):
     if action == "topics":
         revision, taxonomy = reg.taxonomy(actor, collection)
         return {"revision": revision, "items": [asdict(t) for t in sorted(taxonomy.by_id.values(), key=lambda t: t.path)]}
+    from .core import semantic_consolidation as consolidation
+    if action=="proposals":
+        return consolidation.proposals(library,actor,collection)
+    if action=="prepare-consolidation":
+        return consolidation.prepare(library,actor,collection,args.model,max_input_tokens=args.max_input_tokens)
+    if action in {"apply-taxonomy","discard-proposal"}:
+        return consolidation.apply(library,actor,collection,args.proposal_id,args.confirm,discard=action=="discard-proposal")
     expected = getattr(args, "expect_installation", None)
     if expected is not None and expected != library.installation.id:
         raise Conflict("semantic worker installation changed")
     if action == "prepare":
         return pipeline.prepare(library, actor, collection, selection(args), args.model,
                                 max_input_tokens=args.max_input_tokens, max_documents=args.max_documents)
-    if action == "complete":
+    if action in {"complete","complete-consolidation"}:
         envelope = decode_json(read_regular(args.response.expanduser().absolute(), MAX_RESPONSE + 65536))
+        if action=="complete-consolidation":
+            return consolidation.complete(library,actor,collection,args.job_id,envelope)
         return pipeline.complete(library, actor, collection, args.job_id, envelope)
     if action == "fail":
         reg.fail(actor, collection, args.job_id, args.code)
@@ -153,3 +178,32 @@ def run(args, *, invoke=_invoke, provider=infer) -> dict:
             return {"collection": collection, "batches": batches, "error_code": "publication_failed",
                     "oversized": oversized}
     return {"collection": collection, "batches": batches, "oversized": oversized, "more_possible": True}
+
+
+def run_consolidation(args, *, invoke=_invoke, provider=infer) -> dict:
+    """Make a single explicitly authorized taxonomy-only request outside writer ownership."""
+    from .core.semantic_consolidation import SYSTEM as CONSOLIDATION_SYSTEM
+    if not args.allow_hosted or args.destination is not None:
+        raise CoreError("hosted consolidation requires explicit local owner consent")
+    if not 1024<=args.max_output_tokens<=16384:
+        raise ValueError("invalid consolidation output token budget")
+    key_for(args.model)
+    state=args.installation.expanduser().absolute()
+    prepared=invoke(state,args.collection,["prepare-consolidation","--model",args.model,
+        "--max-input-tokens",str(args.max_input_tokens)])
+    if prepared["job_id"] is None:
+        return prepared
+    collection=prepared["collection"]
+    job_id=prepared["job_id"]
+    fence=["--expect-installation",prepared["installation_id"]]
+    try:
+        result=provider(args.model,CONSOLIDATION_SYSTEM,prepared["payload"],
+                        max_output_tokens=args.max_output_tokens)
+    except ProviderError:
+        invoke(state,collection,["fail",job_id,*fence,"--code","provider_error"])
+        return {"state":"failed","job_id":job_id,"error_code":"provider_error"}
+    with tempfile.TemporaryDirectory(prefix="docsrc-consolidation-") as folder:
+        path=Path(folder)/"result.json"
+        path.write_text(json.dumps(asdict(result),ensure_ascii=False,allow_nan=False),encoding="utf-8")
+        path.chmod(0o600)
+        return invoke(state,collection,["complete-consolidation",job_id,*fence,"--response",str(path)])

@@ -11,7 +11,7 @@ from .commands import Actor, Conflict, CoreError, IntegrityError
 from .semantic import MAX_DOCUMENT_TOPICS, Taxonomy, Topic, validate_batch
 from . import semantic_sections as sections
 from .semantic_registry import MAX_BATCH, MAX_TOPICS, SemanticRegistry
-from .semantic_provider import parse_model
+from .semantic_provider import parse_model, validate_envelope
 
 MAX_NEW_TOPICS = 32
 MAX_INPUT_TOKENS = 100000
@@ -233,24 +233,17 @@ def complete(library, actor: Actor, collection: str, job_id: str, envelope: obje
     reg = SemanticRegistry(library.db)
     reg._write(actor, collection)
     job = reg._running(collection, job_id)
+    if job["kind"]!="classify":
+        raise Conflict("job is not a source classification")
     revision, taxonomy = reg.taxonomy(actor, collection)
     if job["taxonomy_revision"] != revision:
         raise Conflict("taxonomy changed during semantic batch")
     versions = tuple(row[0] for row in library.db.execute("""SELECT version_id FROM semantic_job_items
         WHERE collection=? AND job_id=? ORDER BY ordinal""", (collection, job_id)))
     try:
-        if not isinstance(envelope, dict) or set(envelope) != {"response", "input_tokens", "output_tokens", "cost"}:
-            raise ValueError("invalid inference envelope")
-        for key in ("input_tokens", "output_tokens"):
-            value = envelope[key]
-            if value is not None and (type(value) is not int or not 0 <= value <= 10**9):
-                raise ValueError("invalid inference usage")
-        cost = envelope["cost"]
-        if cost is not None and (type(cost) not in (int, float) or not 0 <= cost <= 10**6):
-            raise ValueError("invalid inference cost")
-        additions, response = discovery_response(envelope["response"], versions, taxonomy)
-        count = reg.complete(actor, collection, job_id, response, additions=additions,
-                             usage=(envelope["input_tokens"], envelope["output_tokens"], cost))
+        raw,usage=validate_envelope(envelope)
+        additions, response = discovery_response(raw, versions, taxonomy)
+        count = reg.complete(actor, collection, job_id, response, additions=additions,usage=usage)
     except (ValueError, TypeError):
         reg.fail(actor, collection, job_id, "invalid_response")
         return {"state": "failed", "job_id": job_id, "error_code": "invalid_response"}

@@ -111,6 +111,7 @@ CREATE TABLE IF NOT EXISTS semantic_jobs (
     id TEXT NOT NULL,
     taxonomy_revision INTEGER NOT NULL CHECK (taxonomy_revision > 0),
     model TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'classify' CHECK (kind IN ('classify','consolidate')),
     state TEXT NOT NULL CHECK (state IN ('running','succeeded','failed','cancelled')),
     created_at TEXT NOT NULL,
     finished_at TEXT,
@@ -123,6 +124,20 @@ CREATE TABLE IF NOT EXISTS semantic_jobs (
     CHECK ((state='running') = (finished_at IS NULL)),
     CHECK ((state IN ('failed','cancelled')) = (error_code IS NOT NULL))
 );
+CREATE TABLE IF NOT EXISTS semantic_taxonomy_proposals (
+    collection TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    taxonomy_revision INTEGER NOT NULL CHECK (taxonomy_revision > 0),
+    digest TEXT NOT NULL,
+    merges TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending','applied','discarded')),
+    applied_revision INTEGER,
+    PRIMARY KEY (collection,job_id),
+    FOREIGN KEY (collection,job_id) REFERENCES semantic_jobs(collection,id) ON DELETE CASCADE,
+    CHECK ((state='applied')=(applied_revision IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS semantic_one_pending_proposal
+    ON semantic_taxonomy_proposals(collection) WHERE state='pending';
 CREATE UNIQUE INDEX IF NOT EXISTS semantic_one_running_job
     ON semantic_jobs(collection) WHERE state='running';
 CREATE TABLE IF NOT EXISTS semantic_job_items (

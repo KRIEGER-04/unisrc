@@ -63,7 +63,8 @@ class SemanticRegistry:
         return (state[0] if state else 0), Taxonomy(topics)
 
     def replace_taxonomy(self, actor: Actor, collection: str, expected_revision: int,
-                         taxonomy: Taxonomy, *, merges: dict[str, str] | None = None) -> int:
+                         taxonomy: Taxonomy, *, merges: dict[str, str] | None = None,
+                         proposal_id: str | None = None) -> int:
         """Apply an explicit consolidation without reclassifying retained IDs.
 
         Every removed topic with assignments needs a declared replacement.
@@ -83,6 +84,8 @@ class SemanticRegistry:
         if any(source not in removed or target not in taxonomy.by_id for source, target in merges.items()):
             raise ValueError("merge must map a removed topic to a retained or new topic")
         if revision and old.by_id == taxonomy.by_id and not merges:
+            if proposal_id is not None:
+                raise Conflict("consolidation proposal has no changes")
             return revision
         if self.db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
                            (collection,)).fetchone():
@@ -113,6 +116,12 @@ class SemanticRegistry:
                     WHERE collection=? AND topic_id=?""", (target, collection, source))
             self.db.executemany("DELETE FROM semantic_topics WHERE collection=? AND id=?",
                                 ((collection, topic_id) for topic_id in sorted(removed)))
+            if proposal_id is not None:
+                settled=self.db.execute("""UPDATE semantic_taxonomy_proposals SET state='applied',applied_revision=?
+                    WHERE collection=? AND job_id=? AND taxonomy_revision=? AND state='pending'""",
+                    (revision+1,collection,proposal_id,revision)).rowcount
+                if settled!=1:
+                    raise Conflict("consolidation proposal changed during commit")
         return revision + 1
 
     def claim(self, actor: Actor, collection: str, expected_revision: int,
@@ -183,6 +192,8 @@ class SemanticRegistry:
         """
         self._write(actor, collection)
         job = self._running(collection, job_id)
+        if job["kind"]!="classify":
+            raise Conflict("job is not a source classification")
         revision, taxonomy = self.taxonomy(actor, collection)
         if job["taxonomy_revision"] != revision:
             raise Conflict("taxonomy changed during semantic batch")
@@ -307,7 +318,7 @@ class SemanticRegistry:
             ON (c.collection,c.source_id,c.version_id)=(s.collection,s.id,s.current_version_id)
             WHERE s.collection=? AND s.visibility='active' AND s.current_version_id IS NOT NULL""",
             (collection,)).fetchone()
-        running = self.db.execute("""SELECT id,model,taxonomy_revision,created_at FROM semantic_jobs
+        running = self.db.execute("""SELECT id,model,kind,taxonomy_revision,created_at FROM semantic_jobs
             WHERE collection=? AND state='running'""", (collection,)).fetchone()
         counts = {r["state"]: r["n"] for r in self.db.execute(
             "SELECT state,count(*) AS n FROM semantic_jobs WHERE collection=? GROUP BY state", (collection,))}
@@ -320,6 +331,8 @@ class SemanticRegistry:
         usage = dict(self.db.execute("""SELECT sum(input_tokens) AS input_tokens,sum(output_tokens) AS output_tokens,
             sum(cost) AS reported_cost,count(input_tokens) AS measured_batches,count(cost) AS priced_batches
             FROM semantic_jobs WHERE collection=? AND state='succeeded'""",(collection,)).fetchone())
+        pending_proposals=self.db.execute("""SELECT count(*) FROM semantic_taxonomy_proposals
+            WHERE collection=? AND state='pending'""",(collection,)).fetchone()[0]
         section_counts = dict(self.db.execute("""SELECT count(*) AS completed_sections,
             count(DISTINCT CASE WHEN c.source_id IS NULL THEN p.source_id END) AS partial_sources
             FROM semantic_sections p JOIN semantic_jobs j ON (j.collection,j.id)=(p.collection,p.job_id)
@@ -329,4 +342,5 @@ class SemanticRegistry:
                 "active_sources": total, "indexed": indexed, "unindexed": total - indexed,
                 "published": published, "current_projections": current, "stale_projections": published-current,
                 "pending_publication": indexed-current, "publication_intents": intents,
-                "running_job": dict(running) if running else None, "jobs": counts, "usage": usage}
+                "running_job": dict(running) if running else None, "jobs": counts, "usage": usage,
+                "pending_taxonomy_proposals":pending_proposals}

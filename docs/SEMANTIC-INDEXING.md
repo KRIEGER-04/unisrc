@@ -16,7 +16,7 @@ Optional per-collection library organization, independent of admission classific
 2a. Registry state (implemented): schema v14, collection-owned taxonomy, version-bound classifications, memberships, durable single-batch claim/commit/cancel/fail, exact taxonomy revision and job fences, explicit merge/remap without reclassification, source-change/withdrawal invalidation, scoped transfer, checkpoint quiescence, and registry-level status and topic membership queries. The registry does not call a model or modify accepted bytes. Existing v13 registries fail closed; no automatic upgrade is included.
 2b. Registry/publication (implemented core, qualification pending): registered visible projection at the original note path; adjacent hidden exact accepted snapshot; durable publish/restore intents and explicit recovery; no source-version or delivery event creation. New accepted revisions and withdrawal restore the original note before the ordinary lifecycle; deletion confirmation includes both owned files. Catalog and exports distinguish visible path from accepted artifact hash, author views retain stable links, and transfer/checkpoint/doctor/prune inventory recognizes both files. Status distinguishes stale and unpublished projections. Legacy link-repair maintenance currently requires restored projections. Deployment still requires the operator-approved safe v13 upgrade and end-to-end qualification.
 3a. Indexing (implemented CLI foundation): explicitly authorized text-only OpenAI or OpenRouter API calls, bounded batches that discover topics and summarize together, exact current-version selection, validation and atomic addition of new topics and assignments. No model tools or direct vault access. Incremental runs select only unindexed current versions, record reported usage/cost, never retry an uncertain call, and publish native tags separately. The invoking CLI performs inference without the writer lock, using the existing local CLI/socket for prepare/complete/publish. Oversized sources are processed in resumable contiguous sections; only fully covered sources receive document-level tags and a final synthesis. A Codex CLI adapter is deferred until it can be isolated from the private vault and host files. No live provider qualification yet.
-3b. Remaining indexing: global model-assisted taxonomy consolidation, selective reclassification, reuse across metadata-only source revisions, persistent scheduling/pause and retry controls. Do not trigger indexing on enrichment.
+3b. Taxonomy consolidation (implemented): one explicitly authorized taxonomy-only model job proposes conservative equivalent-topic merges; proposals are stored for digest-confirmed review, preserve surviving stable IDs and aliases, and atomically remap both document and section memberships. No rereading source text, no reclassification, and no downstream deliveries. Stale proposals cannot apply. Remaining indexing: selective reclassification, reuse across metadata-only source revisions, persistent scheduling/pause and retry controls. Do not trigger indexing on enrichment.
 4. Retrieval: extend doc get/search with author, topic, date and collection filters, descendant expansion, taxonomy aliases/definitions, summary and full-text search union, deduplicated verified source export with citations and truthful indexing coverage/omissions. Preserve lexical fallback. Remote get/search via scoped read-only authorization and the existing named destination identity fence; no capture-token escalation. No mandatory query-time inference.
 5. Views: extend the existing generated-file manifest mechanism; author-specific views/authors/<author>/topics/ and collection views/topics/ contain linked summaries, dates and counts. Optional on-demand cited LLM dossier synthesis keyed by source version set and generation. Regenerate navigation deterministically, mark syntheses stale after additions, remove revoked-source material. Avoid rewriting unaffected pages.
 6. Dashboard: index and research section, per-collection and per-author progress (indexed/pending/failed/outdated), taxonomy, configured model, token/cost data when reported, build/pause/retry/refresh, corpus export and dossier generation.
@@ -33,6 +33,22 @@ Configure the provider credential in the local process environment (OPENAI_API_K
 Run these commands on the machine hosting the installation, including while doc serve is active. The provider call happens in the invoking CLI process, outside the service writer. Subsequent runs select only unindexed accepted versions. Each batch has bounded input/output and document counts. Oversized sources use exact contiguous section ranges and persist completed section summaries and topic memberships. A final summary call uses section summaries, while the program unions all section topics; no partial document is published. Completed ranges are not repeated after restart. A too-small final summary budget, section-count limit or excessive topic union is reported instead of silently dropping content. Increase the input budget or consolidate topics as indicated. Reported token usage and costs are incomplete when a provider omits them or an attempt fails.
 
 If a process stops with a running job, inspect status and explicitly settle the named job with index cancel JOB_ID --expect-installation INSTALLATION_ID before a new attempt. Use index publish to retry note publication without another inference. No continuous scheduling or remote dashboard controls yet.
+
+## Taxonomy consolidation
+
+After discovery, run a bounded taxonomy-only consolidation call. Review the
+returned merges and reasons before applying the exact proposal. No source text
+or attachments are sent for this call. Existing document/section memberships
+are remapped rather than reclassified, old aliases are preserved, and updated
+native tags are published without another inference.
+
+    doc --collection finance index consolidate --model openai:MODEL --allow-hosted
+    doc --collection finance index proposals
+    doc --collection finance index apply-taxonomy PROPOSAL_ID --confirm DIGEST
+    doc --collection finance index publish
+
+Use index discard-proposal PROPOSAL_ID --confirm DIGEST for a rejected or
+stale proposal. The current taxonomy revision fences every application.
 
 ## Acceptance
 
