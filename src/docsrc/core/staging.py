@@ -273,7 +273,9 @@ class Staging:
         profile=validate_request(request)
         from docsrc.acquisition.dispatch import request_fingerprint
         binding=fingerprint({"input":request_fingerprint(request,profile),
-                             "admission":AdmissionPolicy.AUTO_SAVE.value,"resave_of":None})
+                             "admission":AdmissionPolicy.AUTO_SAVE.value,
+                             "reprocess":request.reprocess,"relative_path":request.relative_path,
+                             "resave_of":None})
         # Do not infer failure from an exception alone: the reservation must
         # exist, and no receipt or multi-output group may have started.
         args=(actor.id,collection,request_id)
