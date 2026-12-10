@@ -129,6 +129,15 @@ class PathCleanupTest(unittest.TestCase):
         self.assertIn("malformed non-note path",str(plan["issues"]))
         self.assertTrue((self.vault/OLD).exists())
         self.assertEqual((self.vault/"reference/tweets/raw/bad\nname.png").read_bytes(),b"raw source")
+        with self.assertRaisesRegex(audit.AuditError, "filename cleanup blocked .*normalized filename collision"):
+            audit.load_cleanup(self.root/"blocked"/"plan.json")
+        # Integrity failures are distinguished from an authentic blocked plan.
+        saved=self.root/"blocked"/"plan.json"
+        altered=json.loads(saved.read_text())
+        altered["can_apply"]=True
+        saved.write_text(json.dumps(altered))
+        with self.assertRaisesRegex(audit.AuditError, "plan digest mismatch"):
+            audit.load_cleanup(saved)
 
     def test_tampered_payload_and_unapproved_corpus_change_refuse_apply(self):
         folder,plan=self.prepare()
