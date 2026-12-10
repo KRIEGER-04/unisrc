@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import json
+import os
 import re
 from pathlib import Path
 import sqlite3
@@ -639,7 +640,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     command_parser = parser()
-    if "_ARGCOMPLETE" in completion.environ:
+    if "_ARGCOMPLETE" in os.environ:
         completion.autocomplete(command_parser)
     args = command_parser.parse_args(argv)
     try:

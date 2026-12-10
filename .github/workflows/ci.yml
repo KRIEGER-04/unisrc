@@ -51,6 +51,7 @@ jobs:
         run: |
           unset SSL_CERT_FILE SSL_CERT_DIR PYTHONPATH
           "$UV_TOOL_DIR/docsrc/bin/python" -m unittest discover -s tests -p 'test_tls.py' -v
+          "$UV_TOOL_DIR/docsrc/bin/python" -m unittest discover -s tests -p 'test_completion.py' -v
   firefox:
     runs-on: ubuntu-24.04
     steps:
