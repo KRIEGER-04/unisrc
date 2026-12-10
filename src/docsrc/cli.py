@@ -258,6 +258,11 @@ def parser() -> argparse.ArgumentParser:
     audit = commands.add_parser("doctor", help="read-only dependency, registry and managed-file audit")
     audit.add_argument("--deep", action="store_true", help="hash all retained originals, observations and historical versions")
     audit.add_argument("--all", action="store_true", help="report up to 10000 findings instead of the first 100")
+    prune = commands.add_parser("prune",help="offline removal of verified redundant files; no new archive")
+    prune_mode=prune.add_mutually_exclusive_group(required=True)
+    prune_mode.add_argument("--plan",action="store_true",help="preview verified redundant files and retained candidates")
+    prune_mode.add_argument("--confirm",metavar="PLAN_DIGEST",help="delete only files in the exact reviewed plan")
+    prune.add_argument("--discard-generated-conflicts",action="store_true",help="also discard recognized divergent generated views; may contain edits")
     cleanup = commands.add_parser("cleanup-legacy", help="offline post-adoption archive and recoverable legacy book link repair")
     cleanup.add_argument("--archive",type=Path,required=True,help="private external archive directory")
     cleanup_mode=cleanup.add_mutually_exclusive_group(required=True)
@@ -806,6 +811,11 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         from .core.status import status
         emit(status(library,actor,args.collection))
         return 0
+    if args.command == "prune":
+        from .core.prune import prune
+        emit(prune(library,actor,args.collection,confirm=args.confirm,
+                   discard_generated_conflicts=args.discard_generated_conflicts))
+        return 0
     if args.command == "cleanup-legacy":
         from .core.legacy_cleanup import cleanup
         emit(cleanup(library,actor,args.collection,archive=args.archive,apply=args.apply,confirm=args.confirm))
@@ -1024,7 +1034,7 @@ def main(argv: list[str] | None = None) -> int:
                 with model_download_consent(lambda: _approve_model_download(getattr(args, "download_model", False))):
                     return execute(Library(installation,db),args)
         except WriterActive:
-            if args.command in {"transfer","migrate-legacy","backup","cleanup-legacy"}:
+            if args.command in {"transfer","migrate-legacy","backup","cleanup-legacy","prune"}:
                 raise CoreError("stop this installation's service before offline transfer, legacy migration, cleanup or checkpoint")
             from .server.local import DESCRIPTOR, route_cli
             if not os.path.lexists(args.installation.expanduser()/DESCRIPTOR):
