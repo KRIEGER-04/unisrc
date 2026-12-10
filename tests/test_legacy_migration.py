@@ -1,0 +1,211 @@
+"""Offline legacy schema fixtures and non-destructive migration assertions."""
+from __future__ import annotations
+from datetime import datetime,timezone
+from pathlib import Path
+import base64
+import hashlib
+import json
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from docsrc.core.commands import CoreError,Conflict,LOCAL_OWNER,IntakeRequest
+from docsrc.core.installation import initialize,open_installation
+from docsrc.core.library import Library
+from docsrc.core.legacy_migration import migrate
+from docsrc.core.models import Artifact,DocumentPacket,DocumentMetadata,Provenance,SourceIdentity,AdmissionPolicy
+from docsrc.core.catalog import Catalog,Selection
+from docsrc.core.obsidian import local_embed,public_preview
+from docsrc.core.intake import acquire
+
+PNG=base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l2sAAAAASUVORK5CYII=")
+WHEN="2024-03-02T12:30:00+00:00"
+URL="https://x.com/alice/status/123"
+def digest(data):return hashlib.sha256(data).hexdigest()
+
+
+class MigrationTest(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        self.vault=self.root/"old-vault"
+        self.vault.mkdir()
+        (self.vault/".obsidian").mkdir()
+        self.dbpath=self.vault/"reference"/".ingest"/"index.sqlite"
+        self.dbpath.parent.mkdir(parents=True)
+        with sqlite3.connect(self.dbpath) as db:
+            db.executescript((Path(__file__).parent/"fixtures"/"legacy-ingest-schema.sql").read_text())
+        self.state=self.root/"state"
+        self.library=self.vault/"Docsrc"
+        initialize(self.state,self.library)
+
+    def write(self,rel,data):
+        p=self.vault/rel;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(data);return p
+
+    def insert(self,table,**row):
+        with sqlite3.connect(self.dbpath) as db:
+            db.execute("INSERT INTO "+table+"("+",".join(row)+") VALUES ("+",".join("?" for _ in row)+")",tuple(row.values()))
+
+    def document(self):
+        raw=b"original PDF bytes not reparsed"
+        rel="reference/documents/paper.md"
+        source="reference/documents/raw/paper.pdf"
+        note=b'---\ntype: document\ntitle: "Old paper"\nauthor: "Alice"\ntags: [research]\n---\n# Old paper\n\nExact old text.\n\n[[reference/documents/raw/paper.pdf|Original]]\n'
+        self.write(rel,note);self.write(source,raw)
+        self.insert("ingest_files",kind="document",sha256=digest(raw),raw_path=source,processed_at=WHEN,
+                    processor="document-pdf:v2",output_path=rel,raw_root="vault",raw_relpath="paper.pdf")
+        self.insert("note_tags",note_path=rel,tag="history",origin="markdown")
+        self.insert("author_source_index",note_path=rel,mtime_ns=1,size_bytes=len(note),source_kind="document",
+                    author_key="alice",author_display="Alice",title="Old paper",source_date="2024",
+                    indexed_at=WHEN)
+        return rel,note,raw
+
+    def tweet(self):
+        rel="reference/tweets/posts/canonical.md";alias="reference/tweets/posts/alias.md"
+        note=b'---\nauthor: Alice\nauthor_key: alice\ntweet_url: https://x.com/alice/status/123\ntweet_date_iso: 2024-03-02T12:30\n---\n# Tweet by Alice\n\n> An archived tweet.\n\n![[reference/tweets/assets/photo.png|600]]\n'
+        self.write(rel,note);self.write(alias,b"Alias note with an annotation.\n")
+        media="reference/tweets/assets/photo.png";self.write(media,PNG)
+        shot="reference/tweets/raw/shot.png";self.write(shot,PNG+b"shot")
+        capture={"schema_version":1,"status_id":"123","tweet_url":URL,
+                 "normalized":{"url":URL,"tweet_text":"An archived tweet."},
+                 "capture":{"media":[{"local_path":media,"sha256":digest(PNG)}]}}
+        data=json.dumps(capture).encode()
+        capname="live-123-"+digest(data)+".json";cap="reference/tweets/raw/"+capname
+        self.write(cap,data)
+        self.insert("tweet_note_index",note_path=rel,mtime_ns=1,size_bytes=len(note),source_kind="plugin",
+                    author="Alice",handle="@alice",author_key="alice",timestamp_minute="2024-03-02T12:30",
+                    timestamp_date="2024-03-02",year="2024",sortkey="2024-03-02T12:30",
+                    display_date="Mar 2, 2024",tweet_url=URL,status_id="123",text="An archived tweet.",indexed_at=WHEN)
+        self.insert("tweet_catalog",note_path=rel,author="Alice",handle="@alice",year="2024",display_date="Mar 2, 2024",
+                    source_kind="plugin",tweet_url=URL,text="An archived tweet.",author_key="alice")
+        self.insert("tweet_aliases",alias_path=alias,canonical_path=rel,reason="same-status-id")
+        self.insert("tweet_live_captures",sha256=digest(data),source_path=cap,status_id="123",author_key="alice",
+                    timestamp_date="2024-03-02",text="An archived tweet.")
+        self.insert("tweet_capture_refs",note_path=rel,name=capname)
+        self.insert("tweet_source_links",screenshot_sha256=digest(PNG+b"shot"),source_path=shot,note_path=rel,
+                    match_reason="same text",similarity=1)
+        self.insert("tweet_evidence",source_kind="live",source_id=digest(data),source_path=cap,note_path=rel)
+        self.insert("tweet_evidence",source_kind="screenshot",source_id=digest(PNG+b"shot"),source_path=shot,note_path=rel)
+        return rel,note,data
+
+    def test_confirmed_import_alias_and_evidence_idempotent_and_source_unchanged(self):
+        doc,note,raw=self.document()
+        tweet,tw,cap=self.tweet()
+        before={str(p.relative_to(self.vault)):digest(p.read_bytes()) for p in (self.vault/"reference").rglob("*") if p.is_file()}
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            with patch("docsrc.core.intake.produce",side_effect=AssertionError("migration must not retrieve or extract")):
+                plan=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault)
+                self.assertTrue(plan["can_apply"],plan["issues"])
+                self.assertEqual(len(plan["entries"]),2)
+                self.assertEqual(lib.list(LOCAL_OWNER),[])
+                result=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault,apply=True,confirm=plan["digest"])
+                self.assertEqual(len(result["imported"]),2)
+                replay=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault,apply=True,confirm=plan["digest"])
+                self.assertEqual([x["version_id"] for x in result["imported"]],[x["version_id"] for x in replay["imported"]])
+            self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],2)
+            by_note={r["legacy_note"]:r for r in result["imported"]}
+            d=by_note[doc];t=by_note[tweet]
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,d["source_id"],d["version_id"],"legacy_note","paper.md"),note)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,d["source_id"],d["version_id"],"original","paper.pdf"),raw)
+            text=lib.read_markdown(LOCAL_OWNER,d["source_id"]).decode()
+            self.assertIn("Exact old text.",text)
+            self.assertNotIn("[[reference/documents/raw/paper.pdf",text)
+            self.assertEqual(db.execute("SELECT external_id FROM sources WHERE id=?",(t["source_id"],)).fetchone()[0],"123")
+            roles={a["role"] for a in lib._artifacts(t["version_id"])}
+            self.assertTrue({"legacy_capture","legacy_alias","original","media","legacy_registry"}<=roles)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,t["source_id"],t["version_id"],"legacy_note","canonical.md"),tw)
+            self.assertEqual(len(Catalog(lib).rows(LOCAL_OWNER,Selection(tags=("history",)),"reference")),1)
+        after={str(p.relative_to(self.vault)):digest(p.read_bytes()) for p in (self.vault/"reference").rglob("*") if p.is_file()}
+        self.assertEqual(before,after)
+
+    def test_changed_plan_missing_hash_conflict(self):
+        rel,note,raw=self.document()
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            plan=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault)
+            self.write(rel,note+b"edit")
+            with self.assertRaisesRegex(Conflict,"plan changed"):
+                migrate(lib,LOCAL_OWNER,"reference",vault=self.vault,apply=True,confirm=plan["digest"])
+            self.write("reference/documents/raw/paper.pdf",b"bad")
+            blocked=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault)
+            self.assertFalse(blocked["can_apply"])
+            self.assertIn("hash differs",str(blocked["issues"]))
+            self.assertEqual(lib.list(LOCAL_OWNER),[])
+
+    def test_failed_input_frozen_without_processing(self):
+        data=b"failed text";rel="reference/documents/raw/failure.txt"
+        self.write(rel,data)
+        self.insert("ingest_files",kind="document",sha256=digest(data),raw_path=rel,processor="old",
+                    error="old failure",failure_count=1)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            plan=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault,stage_failed=True)
+            self.assertTrue(plan["can_apply"],plan["issues"])
+            self.assertEqual(len(plan["failed_entries"]),1)
+            with patch("docsrc.core.intake.produce",side_effect=AssertionError("no extraction")):
+                applied=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault,stage_failed=True,apply=True,confirm=plan["digest"])
+            self.assertEqual(applied["staged_failures"][0]["status"],"staged")
+            self.assertEqual(lib.list(LOCAL_OWNER),[])
+
+    def test_external_book_root_and_unsupported_screenshot_date(self):
+        books=self.root/"external-books";books.mkdir()
+        data=b"book";(books/"book.pdf").write_bytes(data)
+        book="reference/books/book.md"
+        self.write(book,b"---\ntype: book\n---\n# Old book\n\nBook contents.\n")
+        self.insert("ingest_files",kind="book",sha256=digest(data),raw_path="external:book.pdf",
+                    output_path=book,processed_at=WHEN,raw_root="external",raw_relpath="book.pdf")
+        fp="a"*64
+        rel="reference/tweets/posts/screenshot.md"
+        self.write(rel,b"---\nauthor: Alice\nauthor_key: alice\nsource_type: screenshot\n"
+                   b"tweet_date_iso: 2024-05-01\ningest_fingerprint: "+fp.encode()+b"\n---\n# Screenshot\n\nTweet.\n")
+        shot="reference/tweets/raw/screen.png";self.write(shot,PNG)
+        self.insert("tweets",fingerprint=fp,author="Alice",handle="@alice",author_key="alice",
+                    timestamp_iso="2024-05-01",timestamp_raw="May 1",text="Tweet.",
+                    first_seen_at=WHEN,updated_at=WHEN)
+        self.insert("tweet_note_fingerprints",note_path=rel,fingerprint=fp)
+        self.insert("tweet_sources",fingerprint=fp,screenshot_sha256=digest(PNG),source_path=shot)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            blocked=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault)
+            self.assertFalse(blocked["can_apply"])
+            opts={"vault":self.vault,"roots":["external="+str(books)]}
+            plan=migrate(lib,LOCAL_OWNER,"reference",**opts)
+            self.assertTrue(plan["can_apply"],plan["issues"])
+            result=migrate(lib,LOCAL_OWNER,"reference",**opts,apply=True,confirm=plan["digest"])
+            record=next(x for x in lib.list(LOCAL_OWNER) if x["namespace"]=="tweet_screenshot")
+            self.assertIsNone(record["metadata"]["published_at"])
+
+
+class ObsidianBridgeTest(unittest.TestCase):
+    def test_preview_and_save_replay_scoped_stage(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);state=root/"state";vault=root/"vault";vault.mkdir()
+            initialize(state,vault/"Docsrc")
+            media=Artifact("media","photo.png","image/png",PNG)
+            packet=DocumentPacket(SourceIdentity("tweet_status","123"),DocumentMetadata("Tweet by Alice",source_url=URL,authors=("Alice",)),
+                ("Tweet body.\n\n![[docsrc-asset:"+media.digest+"]]\n").encode(),(media,),"partial",
+                Provenance("fixture",datetime.now(timezone.utc)))
+            with open_installation(state) as (i,db):
+                lib=Library(i,db)
+                with patch("docsrc.core.obsidian.tweet",return_value=packet) as provider:
+                    preview=public_preview(URL)
+                    self.assertEqual(preview["status_id"],"123")
+                    self.assertEqual(provider.call_args.kwargs,{"media_mode":"all","preview":True})
+                self.assertEqual(lib.list(LOCAL_OWNER),[])
+                opts={"action":"save","request_id":"plugin-one","expected_installation":i.id,"media":"all","vault":vault,"note":"notes/test.md"}
+                with patch("docsrc.core.intake.produce",return_value=packet) as provider:
+                    result=local_embed(lib,LOCAL_OWNER,"reference",URL,**opts)
+                    replay=local_embed(lib,LOCAL_OWNER,"reference",URL,**opts)
+                    self.assertEqual(result,replay)
+                    self.assertEqual(provider.call_count,1)
+                self.assertTrue(result["vault_path"].startswith("Docsrc/reference/"))
+                self.assertIn("../Docsrc/.docsrc/assets/",result["markdown"])
+                with self.assertRaises(Conflict):
+                    local_embed(lib,LOCAL_OWNER,"reference",URL,**{**opts,"expected_installation":"0"*32})
+                staged=local_embed(lib,LOCAL_OWNER,"reference","https://x.com/i/status/456",
+                    action="stage",request_id="stage-plugin",expected_installation=i.id,media="none")
+                self.assertEqual(staged["status"],"staged")
+                self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
