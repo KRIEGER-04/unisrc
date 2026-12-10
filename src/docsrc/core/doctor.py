@@ -1,0 +1,130 @@
+"""Read-only scoped library audit. Never repair, retrieve, or delete."""
+from __future__ import annotations
+
+from collections import Counter
+import os
+from pathlib import PurePosixPath
+import shutil
+import stat
+
+from .catalog import Catalog
+from .commands import Actor, CoreError
+from .filesystem import managed_path, verify
+from .library import Library
+from .status import status
+
+TOOLS = ("pdftotext", "pdfinfo", "pdfimages", "mutool", "pandoc", "ebook-convert",
+         "mac-ocr", "tesseract", "sips", "ffmpeg", "ffprobe", "mlx_whisper", "yt-dlp")
+MAX_FINDINGS = 10000
+
+
+def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = False,
+           all_findings: bool = False) -> dict:
+    health = status(library, actor, collection)
+    db = library.db
+    root = library.installation.library
+    scope = (PurePosixPath(collection), PurePosixPath(".docsrc/assets") / collection)
+    limit = MAX_FINDINGS if all_findings else 100
+    findings: list[dict] = []
+    counts: Counter = Counter()
+
+    def finding(code: str, path: str | None = None) -> None:
+        counts[code] += 1
+        if len(findings) < limit:
+            findings.append({"code": code, **({"path": path} if path is not None else {})})
+
+    # Database health is installation-wide; expose only the result, never other
+    # collections' rows. All file and catalog findings are collection-scoped.
+    if any(row[0] != "ok" for row in db.execute("PRAGMA quick_check")):
+        finding("registry_integrity")
+    if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        finding("registry_foreign_key")
+    if Catalog(library).missing_count(actor, collection):
+        finding("missing_catalog_projection")
+    if health["recovery_required"]:
+        finding("pending_recovery")
+    if health["uncertain_vision_attempts"]:
+        finding("uncertain_vision_attempt")
+
+    records = db.execute("""
+        SELECT a.path,a.sha256,a.size,
+               (a.role='markdown' AND s.current_version_id=v.id) AS current_markdown
+          FROM artifacts a JOIN versions v ON a.version_id=v.id
+          JOIN sources s ON v.source_id=s.id WHERE s.collection=?
+        UNION ALL SELECT path,sha256,size,0 FROM observation_artifacts WHERE collection=?
+        ORDER BY path
+    """, (collection, collection))
+    owned: dict[str, tuple[str, int, bool]] = {}
+    for row in records:
+        path = row["path"]
+        value = (row["sha256"], row["size"], bool(row["current_markdown"]))
+        previous = owned.get(path)
+        if previous is not None:
+            if previous[:2] != value[:2]:
+                finding("conflicting_artifact_manifests", path)
+            value = (value[0], value[1], value[2] or previous[2])
+        owned[path] = value
+
+    hashed = 0
+    for path, (digest, size, current) in owned.items():
+        relative = PurePosixPath(path)
+        if not any(base in relative.parents for base in scope):
+            # Never read outside the selected collection even if the registry is corrupt.
+            finding("out_of_scope_artifact", path)
+            continue
+        try:
+            file = managed_path(root, path)
+            mode = file.lstat()
+            if not stat.S_ISREG(mode.st_mode):
+                finding("unsafe_artifact", path)
+            elif mode.st_size != size:
+                finding("artifact_size_mismatch", path)
+            elif deep or current:
+                verify(file, digest, size)
+                hashed += 1
+        except (CoreError, OSError):
+            finding("artifact_missing_or_unverified", path)
+
+    # Untracked objects are review candidates, never deletion instructions.
+    # This intentionally does not interpret arbitrary user Markdown links.
+    def scan(base: PurePosixPath) -> None:
+        directory = root.joinpath(*base.parts)
+        if not os.path.lexists(directory):
+            return
+        try:
+            # Validate all ancestors as well as the scan root; do not follow
+            # symlinks to another collection or an external directory.
+            managed_path(root, (base / "probe").as_posix())
+        except (CoreError, OSError):
+            finding("unsafe_scan_root", base.as_posix())
+            return
+        for parent, dirs, files in os.walk(directory, followlinks=False,
+                                           onerror=lambda _: finding("directory_unreadable")):
+            dirs.sort()
+            files.sort()
+            for name in dirs[:]:
+                path = os.path.join(parent, name)
+                if os.path.islink(path):
+                    dirs.remove(name)
+                    finding("untracked_symlink", os.path.relpath(path, root))
+            for name in files:
+                path = os.path.relpath(os.path.join(parent, name), root)
+                if path not in owned:
+                    finding("untracked_file", path)
+
+    for base in scope:
+        scan(base)
+    duplicate_groups = db.execute("""
+        SELECT count(*) FROM (
+            SELECT a.sha256 FROM artifacts a JOIN sources s ON s.current_version_id=a.version_id
+            WHERE s.collection=? AND s.visibility='active' AND a.role='original'
+            GROUP BY a.sha256 HAVING count(DISTINCT s.id)>1
+        )
+    """, (collection,)).fetchone()[0]
+    return {"collection": collection, "deep": deep, "status": health,
+            "registered_files": len(owned), "hashed_files": hashed,
+            "dependencies": {tool: shutil.which(tool) is not None for tool in TOOLS},
+            "duplicate_original_review_groups": duplicate_groups,
+            "finding_counts": dict(counts), "findings": findings,
+            "omitted_findings": sum(counts.values())-len(findings),
+            "ok": not counts}
