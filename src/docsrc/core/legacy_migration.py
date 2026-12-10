@@ -61,10 +61,16 @@ def _under(path: Path, root: Path) -> bool:
 
 
 def _relative(value: str) -> PurePosixPath:
+    # Legacy plugin filenames can contain interior line breaks, tabs and
+    # Unicode (including decomposed macOS names). These are legal POSIX
+    # filenames. Do not strip or sanitize source paths; keep traversal,
+    # absolute paths, NUL and ambiguous path spellings forbidden.
+    if not isinstance(value,str) or "\x00" in value:
+        raise ValueError("unsafe legacy relative path: "+repr(value))
     p=PurePosixPath(value)
     if (p.is_absolute() or not p.parts or p.as_posix()!=value or ".." in p.parts
-            or "\\" in value or any(ord(c)<32 for c in value)):
-        raise ValueError("unsafe legacy relative path: "+str(value))
+            or "\\" in value):
+        raise ValueError("unsafe legacy relative path: "+repr(value))
     return p
 
 
@@ -160,7 +166,9 @@ class Inventory:
         self.rows=rows
         self.external=external
         self.roots=(vault,*external.values())
-        self.aliases={r["alias_path"]:r["canonical_path"] for r in rows["tweet_aliases"]}
+        self.aliases={}
+        self.invalid_aliases=set()
+        self.issues=[]
         self.groups=defaultdict(lambda:defaultdict(list))
         self.kinds={}
         self.raw_by_hash=defaultdict(list)
@@ -176,47 +184,125 @@ class Inventory:
             self.sources_by_fp[row["fingerprint"]].append(row)
         for row in rows["tweet_live_captures"]:
             self.captures_by_status[row["status_id"]].append(row)
+        # Build aliases first, validating each edge independently so a bad
+        # registry row never aborts the rest of a large corpus inventory.
+        for row in rows["tweet_aliases"]:
+            alias=row["alias_path"]
+            try:
+                alias=self.note_relative(alias)
+                target=self.note_relative(row["canonical_path"])
+                if alias in self.aliases and self.aliases[alias]!=target:
+                    raise Conflict("multiple legacy alias targets")
+                self.aliases[alias]=target
+            except (CoreError,ValueError,OSError,TypeError) as exc:
+                if isinstance(alias,str):
+                    self.invalid_aliases.add(alias)
+                self.issue("tweet_aliases",row["alias_path"],exc)
         for table in NOTE_TABLES:
             for row in rows[table]:
-                self.groups[self.canonical(row["note_path"])][table].append(row)
+                self.associate(table,row,"note_path")
         for row in rows["tweet_aliases"]:
-            self.groups[self.canonical(row["canonical_path"])]["tweet_aliases"].append(row)
+            # Do not admit a malformed edge as evidence for a valid target.
+            if row["alias_path"] in self.aliases and row["alias_path"] not in self.invalid_aliases:
+                self.associate("tweet_aliases",row,"canonical_path")
         for row in rows["ingest_files"]:
             if row.get("output_path"):
-                self.groups[self.canonical(row["output_path"])]["ingest_files"].append(row)
+                self.associate("ingest_files",row,"output_path")
         self.scan()
         for path in self.groups:
             self.kinds.setdefault(path,self.kind(path,self.groups[path]))
 
-    def canonical(self,value: str) -> str:
-        _relative(value)
-        seen=set()
-        while value in self.aliases:
-            if value in seen:
-                raise CoreError("cycle in legacy tweet_aliases: "+value)
-            seen.add(value);value=self.aliases[value];_relative(value)
+    def issue(self,table,value,exc):
+        item={"table":table,"note":value,"reason":str(exc)}
+        if item not in self.issues:
+            self.issues.append(item)
+
+    def note_relative(self,value: str,*,catalog=False) -> str:
+        p=_relative(value)
+        if not value.startswith("reference/"):
+            raise ValueError("legacy note outside reference: "+repr(value))
+        if catalog:
+            # Original refresh_tweet_catalog stores r["rel"], obtained
+            # with Path.with_suffix(""). Append, never replace, the .md
+            # suffix: stems often contain dots. Accept full legacy paths
+            # too, but never guess when both candidate notes exist.
+            if not value.startswith("reference/tweets/posts/"):
+                raise ValueError("legacy tweet catalog path outside posts: "+repr(value))
+            extended=value+".md"
+            if p.suffix.lower()!=".md":
+                value=extended
+            else:
+                exact=os.path.lexists(self.vault/value)
+                appended=os.path.lexists(self.vault/extended)
+                if exact and appended:
+                    raise Conflict("ambiguous legacy tweet catalog path: "+repr(value))
+                if appended:
+                    value=extended
+        if PurePosixPath(value).suffix.lower()!=".md":
+            raise ValueError("legacy indexed note is not Markdown: "+repr(value))
         return value
 
+    def canonical(self,value: str,*,catalog=False) -> str:
+        value=self.note_relative(value,catalog=catalog)
+        seen=set()
+        while True:
+            if value in self.invalid_aliases:
+                raise Conflict("invalid legacy tweet alias: "+repr(value))
+            if value not in self.aliases:
+                return value
+            if value in seen:
+                raise Conflict("cycle in legacy tweet_aliases: "+repr(value))
+            seen.add(value)
+            value=self.aliases[value]
+
+    def associate(self,table,row,key):
+        try:
+            self.groups[self.canonical(row[key],catalog=table=="tweet_catalog")][table].append(row)
+        except (CoreError,ValueError,OSError,TypeError,KeyError) as exc:
+            self.issue(table,row.get(key),exc)
+
     def scan(self):
+        def add(path,kind):
+            rel=path.relative_to(self.vault).as_posix()
+            try:
+                self.kinds[self.canonical(rel)]=kind
+            except (CoreError,ValueError,OSError,TypeError) as exc:
+                self.issue("filesystem",rel,exc)
+        def base_for(folder):
+            base=self.vault/"reference"/folder
+            if not os.path.lexists(base):
+                return None
+            if base.resolve(strict=True)!=base or not base.is_dir():
+                raise ValueError("legacy source directory is not a real directory: "+repr(str(base)))
+            return base
+        def walk_error(exc):
+            self.issue("filesystem",str(exc.filename),exc)
         for folder,kind in DIRECT.items():
-            base=self.vault/"reference"/folder
-            if base.is_dir() and not base.is_symlink():
-                for path in sorted(base.glob("*.md")):
-                    rel=path.relative_to(self.vault).as_posix()
-                    self.kinds[self.canonical(rel)]=kind
+            try:
+                base=base_for(folder)
+                if base is not None:
+                    # iterdir raises permission errors rather than silently
+                    # suppressing them (as glob may do on newer Python).
+                    for path in sorted(base.iterdir()):
+                        if path.suffix.lower()==".md":
+                            add(path,kind)
+            except (OSError,ValueError) as exc:
+                self.issue("filesystem","reference/"+folder,exc)
         for folder,kind in TREES.items():
-            base=self.vault/"reference"/folder
-            if not base.is_dir() or base.is_symlink():
-                continue
-            for directory,dirs,files in os.walk(base,followlinks=False):
-                parent=Path(directory)
-                dirs[:]=sorted(d for d in dirs if not d.startswith(".") and d not in {"raw","assets","chapters"}
-                               and not (parent/d).is_symlink())
-                for name in sorted(files):
-                    if name.startswith(".") or not name.lower().endswith(".md"):
-                        continue
-                    rel=(parent/name).relative_to(self.vault).as_posix()
-                    self.kinds[self.canonical(rel)]=kind
+            try:
+                base=base_for(folder)
+                if base is None:
+                    continue
+                for directory,dirs,files in os.walk(base,followlinks=False,onerror=walk_error):
+                    parent=Path(directory)
+                    dirs[:]=sorted(d for d in dirs if not d.startswith(".") and d not in {"raw","assets","chapters"}
+                                   and not (parent/d).is_symlink())
+                    for name in sorted(files):
+                        if name.startswith(".") or not name.lower().endswith(".md"):
+                            continue
+                        add(parent/name,kind)
+            except (OSError,ValueError) as exc:
+                self.issue("filesystem","reference/"+folder,exc)
 
     def kind(self,path,group):
         if any(group.get(t) for t in ("tweet_note_index","tweet_catalog","tweet_aliases","tweet_evidence",
@@ -324,8 +410,9 @@ class Inventory:
             media=mimetypes.guess_type(path.name)[0] or "application/octet-stream"
             if path.suffix.lower()==".md":media="text/markdown"
             name=path.name
-            if name.startswith(".") or len(name.encode())>150 or any(ord(c)<32 or c in "\\/" for c in name):
-                name=digest+path.suffix[:12]
+            if name.startswith(".") or len(name.encode())>150 or any(ord(c)<32 or ord(c)==127 or c in "\\/" for c in name):
+                suffix=path.suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,10}",path.suffix) else ""
+                name=digest+suffix
             if (role,name) in known and known[(role,name)]!=digest:
                 name=digest+"-"+name.encode()[:100].decode("utf-8","ignore")
             if (role,digest) not in {(a.role,a.digest) for a in assets}:
@@ -610,8 +697,9 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
     with snapshot(source) as (dbhash,rows):
         inventory=Inventory(vault,rows,ext)
         entries=[]
-        issues=[]
+        issues=list(inventory.issues)
         seen=defaultdict(list)
+        covered_by_note={}
         covered=defaultdict(set)
         for rel in sorted(inventory.kinds):
             try:
@@ -623,14 +711,17 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
                        "assets":len(packet.assets)}
                 entries.append(entry)
                 seen[(identity["namespace"],identity["external_id"])].append(rel)
-                for table,values in evidence["rows"].items():
-                    covered[table].update(_json(r) for r in values)
+                covered_by_note[rel]={table:{_json(r) for r in values}
+                                      for table,values in evidence["rows"].items()}
             except (CoreError,ValueError,OSError,TypeError,KeyError,UnicodeError) as exc:
                 issues.append({"note":rel,"reason":str(exc)})
         duplicates={rel for values in seen.values() if len(values)>1 for rel in values}
         for rel in sorted(duplicates):
             issues.append({"note":rel,"reason":"several unaliased legacy notes claim the same native identity; review before import"})
         entries=[e for e in entries if e["note"] not in duplicates]
+        for entry in entries:
+            for table,values in covered_by_note[entry["note"]].items():
+                covered[table].update(values)
         # Do not invent notes for dangling legacy ledger/tweet records. Preserve
         # complete row details in the dry-run report and leave source DB intact.
         unmapped={t:[r for r in rows[t] if _json(r) not in covered[t]]
