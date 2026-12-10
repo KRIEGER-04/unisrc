@@ -86,7 +86,7 @@ def withdraw(library: Library, actor: Actor, source_id: str, expected_version: s
     if source["visibility"]!="active" or _blockers(library,collection):
         raise Conflict("settle unfinished operations before withdrawal")
     from .author_views import invalidate, refresh_enabled
-    invalidate(library,collection)
+    invalidate(library,collection,source_id=source_id)
     with library.db:
         # Historical receipts and exact bytes remain, but normal reads are fenced.
         for row in library.db.execute("SELECT id FROM versions WHERE source_id=?",(source_id,)).fetchall():
@@ -332,7 +332,7 @@ def delete(library: Library, actor: Actor, source_id: str, digest: str, collecti
     if not plan["can_delete"]:
         raise Conflict("deletion has blockers; resolve them and inspect a new plan")
     from .author_views import invalidate
-    invalidate(library,collection)
+    invalidate(library,collection,source_id=source_id)
     operation=uuid4().hex
     with db:
         db.execute("INSERT INTO deletion_operations VALUES (?,?,?,?,'pending',?,?,?,NULL)",
