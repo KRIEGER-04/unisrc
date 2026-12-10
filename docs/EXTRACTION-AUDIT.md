@@ -45,3 +45,6 @@ Restored local workflows and remaining limitations:
 - A source audit and synthetic fixture suite cannot establish live provider behavior, machine-specific dependencies/trust stores or exact equivalence on every private document. Run the original user's failing case and representative original inputs using a fresh disposable local installation, then inspect the Markdown and originals before moving onto service mode.
 
 Record each further observed discrepancy, compare the original routine, and fix the smallest interface boundary responsible. Never rewrite a working source algorithm to satisfy a mock. No regressions can be declared absent merely because the existing legacy regression wrappers call the shared code.
+
+
+PR #30 implements the [Docsrc Twitter Embed plugin](../clients/obsidian/docsrc-twitter-embed/README.md) and [non-destructive legacy migration command](LEGACY-MIGRATION.md). Actual vault/database qualification and plugin deployment remain outstanding; fixture success does not establish complete legacy-data coverage. The disabled legacy ingest-source GUI is deferred from MVP.
