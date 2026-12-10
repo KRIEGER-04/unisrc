@@ -593,6 +593,7 @@ def metadata_read_command(args: argparse.Namespace) -> bool:
         or args.command=="consumers" and args.consumer_action=="list"
         or args.command=="connectors" and args.connector_action in {"list","catalogue","export"}
         or args.command=="review" and args.review_action=="capacity"
+        or args.command=="search"
         or args.command=="library" and (args.action in {"list","withdrawn","authors","tags","versions"}
             or args.action=="tag-vocabulary" and not (args.add or args.remove))
     )
@@ -612,6 +613,10 @@ def execute_metadata_read(library: Library, args: argparse.Namespace) -> int:
     actor=local_collection_actor(library.db,args.collection)
     if args.command=="review":
         emit(Staging(library).capacity(actor,args.collection))
+    elif args.command=="search":
+        # Exact registered Markdown verification still fails closed if a
+        # concurrent version replacement makes a snapshot path unavailable.
+        emit(Catalog(library).search(actor,selection(args),args.collection,query=args.query,limit=args.limit,offset=args.offset))
     elif args.action=="list":
         emit(library.list(actor,args.collection))
     elif args.action=="withdrawn":
