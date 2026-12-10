@@ -1,0 +1,634 @@
+"""One-time, offline, non-destructive migration of the original ingest-source vault.
+
+No legacy runtime dependency, provider calls, writes to the old DB/vault, or
+direct INSERTs into the new registry. Import accepted packets through Save.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import datetime, timezone
+import hashlib
+import json
+import mimetypes
+import os
+from pathlib import Path, PurePosixPath
+import re
+import sqlite3
+import stat
+import tempfile
+from urllib.parse import unquote, urlsplit
+
+from docsrc.acquisition.attribution import parse_frontmatter_text, supplied_metadata, first_meta_string
+from docsrc.acquisition.media_native import video_id
+from docsrc.acquisition.network import clean_url
+from docsrc.acquisition.tweet_identity import (live_status_id, normalize_twitter_author_key,
+    validated_screenshot_timestamp, tweet_note_match_timestamp)
+from .catalog import date_bounds
+from .collections import require_collection_writable
+from .commands import Conflict, CoreError, IntakeRequest, Actor
+from .filesystem import artifact_limit, read_regular
+from .library import packet_fingerprint
+from .models import Artifact, DocumentMetadata, DocumentPacket, SourceIdentity, Provenance, AdmissionPolicy, fingerprint, sha256
+from .retention import require_identity, require_active
+
+FORMAT="DocsrcLegacyMigration/v1"
+DIGEST=re.compile(r"[0-9a-f]{64}")
+STATUS=re.compile(r"[0-9]{1,25}")
+TABLES=("ingest_files","tweets","tweet_sources","tweet_catalog","tweet_note_index",
+        "tweet_screenshot_duplicates","author_source_index","note_tags","raw_source_index",
+        "tweet_live_captures","tweet_note_fingerprints","tweet_capture_refs","tweet_source_links",
+        "tweet_aliases","tweet_evidence","tweet_registry_meta")
+NOTE_TABLES=("tweet_catalog","tweet_note_index","tweet_screenshot_duplicates","author_source_index",
+             "note_tags","tweet_note_fingerprints","tweet_capture_refs","tweet_source_links","tweet_evidence")
+RAW_DIR={"book":"books/raw","document":"documents/raw","tweet_screenshot":"tweets/raw",
+         "clipping_image":"clippings/raw","generic_image":"images/raw","audio":"transcripts/raw",
+         "video":"transcripts/raw","vtt":"transcripts/raw","subtitles":"transcripts/raw",
+         "transcript":"transcripts/raw","tweet":"tweets/raw","clipping":"clippings/raw","image":"images/raw"}
+KIND_MAP={"tweet_screenshot":"tweet","clipping_image":"clipping","generic_image":"image",
+          "audio":"transcript","video":"transcript","vtt":"transcript","subtitles":"transcript",
+          "youtube":"transcript"}
+DIRECT={"documents":"document","books":"book","clippings":"clipping","images":"image"}
+TREES={"tweets/posts":"tweet","websites":"website",
+       **{"transcripts/"+k:"transcript" for k in ("youtube","audio","video","subtitles","spotify")}}
+WIKI=re.compile(r"(!?)\[\[([^\]\n|]+)(\|[^\]\n]*)?\]\]")
+MD=re.compile(r"(!?\[[^\]\n]*\]\()\s*(?:<([^>\n]+)>|([^\s()\n]+))(\))")
+
+
+def _under(path: Path, root: Path) -> bool:
+    return path==root or root in path.parents
+
+
+def _relative(value: str) -> PurePosixPath:
+    p=PurePosixPath(value)
+    if (p.is_absolute() or not p.parts or p.as_posix()!=value or ".." in p.parts
+            or "\\" in value or any(ord(c)<32 for c in value)):
+        raise ValueError("unsafe legacy relative path: "+str(value))
+    return p
+
+
+def _safe_file(path: Path, roots: tuple[Path,...]) -> Path:
+    path=path.expanduser().absolute()
+    if not any(_under(path,root) for root in roots) or path.resolve(strict=True)!=path:
+        raise ValueError("file outside approved roots or symbolic path: "+str(path))
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("legacy path is not a regular file: "+str(path))
+    return path
+
+
+def _clean(value, max_bytes=512) -> str:
+    return " ".join(str(value or "").split()).encode()[:max_bytes].decode("utf-8","ignore")
+
+
+def _url(value) -> str | None:
+    try:
+        return clean_url(str(value)) if value else None
+    except ValueError:
+        return None
+
+
+def _json(value) -> bytes:
+    return json.dumps(value,ensure_ascii=True,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
+
+
+def _time(value) -> datetime:
+    try:
+        dt=datetime.fromisoformat(str(value).replace("Z","+00:00"))
+        if dt.utcoffset() is not None:
+            return dt
+    except (ValueError,TypeError):
+        pass
+    return datetime.now(timezone.utc)
+
+
+def _db_snapshot(source: Path, target: Path) -> str:
+    """Copy a stopped, checkpointed database; SQLite never opens the original.
+
+    A WAL or rollback journal can contain uncommitted/uncopied state. Do not
+    silently omit it or checkpoint the source on the user's behalf.
+    """
+    def quiescent():
+        for suffix in ("-wal","-journal"):
+            side=Path(str(source)+suffix)
+            if os.path.lexists(side) and (side.is_symlink() or side.stat().st_size):
+                raise CoreError("stop/checkpoint legacy SQLite first; nonempty WAL/journal present")
+    quiescent()
+    fd=os.open(source,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    digest=hashlib.sha256()
+    with os.fdopen(fd,"rb") as stream,target.open("xb") as output:
+        before=os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("legacy database must be a regular file")
+        count=0
+        while block:=stream.read(1024*1024):
+            output.write(block);digest.update(block);count+=len(block)
+        after=os.fstat(stream.fileno())
+        sig=lambda s:(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+        if count!=before.st_size or sig(before)!=sig(after) or sig(after)!=sig(source.lstat()):
+            raise Conflict("legacy database changed during snapshot")
+    quiescent()
+    return digest.hexdigest()
+
+
+@contextmanager
+def snapshot(source: Path):
+    with tempfile.TemporaryDirectory(prefix="docsrc-legacy-") as folder:
+        copy=Path(folder)/"legacy.sqlite"
+        digest=_db_snapshot(source,copy)
+        db=sqlite3.connect(copy.as_uri()+"?mode=ro",uri=True)
+        db.row_factory=sqlite3.Row
+        try:
+            db.execute("PRAGMA query_only=ON")
+            if any(r[0]!="ok" for r in db.execute("PRAGMA quick_check")):
+                raise CoreError("legacy SQLite integrity check failed")
+            names={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            missing=set(TABLES)-names
+            if missing:
+                raise CoreError("legacy database does not match supplied schema; missing "+", ".join(sorted(missing)))
+            rows={name:[dict(r) for r in db.execute("SELECT * FROM "+name)] for name in TABLES}
+            for values in rows.values():
+                values.sort(key=_json)
+            yield digest,rows
+        finally:
+            db.close()
+
+
+class Inventory:
+    def __init__(self,vault: Path,rows: dict,external: dict[str,Path]):
+        self.vault=vault
+        self.rows=rows
+        self.external=external
+        self.roots=(vault,*external.values())
+        self.aliases={r["alias_path"]:r["canonical_path"] for r in rows["tweet_aliases"]}
+        self.groups=defaultdict(lambda:defaultdict(list))
+        self.kinds={}
+        self.raw_by_hash=defaultdict(list)
+        self.ledger_by_hash=defaultdict(list)
+        self.tweets_by_fp={r["fingerprint"]:r for r in rows["tweets"]}
+        self.sources_by_fp=defaultdict(list)
+        self.captures_by_status=defaultdict(list)
+        for row in rows["raw_source_index"]:
+            self.raw_by_hash[row["sha256"]].append(row)
+        for row in rows["ingest_files"]:
+            self.ledger_by_hash[row["sha256"]].append(row)
+        for row in rows["tweet_sources"]:
+            self.sources_by_fp[row["fingerprint"]].append(row)
+        for row in rows["tweet_live_captures"]:
+            self.captures_by_status[row["status_id"]].append(row)
+        for table in NOTE_TABLES:
+            for row in rows[table]:
+                self.groups[self.canonical(row["note_path"])][table].append(row)
+        for row in rows["tweet_aliases"]:
+            self.groups[self.canonical(row["canonical_path"])]["tweet_aliases"].append(row)
+        for row in rows["ingest_files"]:
+            if row.get("output_path"):
+                self.groups[self.canonical(row["output_path"])]["ingest_files"].append(row)
+        self.scan()
+        for path in self.groups:
+            self.kinds.setdefault(path,self.kind(path,self.groups[path]))
+
+    def canonical(self,value: str) -> str:
+        _relative(value)
+        seen=set()
+        while value in self.aliases:
+            if value in seen:
+                raise CoreError("cycle in legacy tweet_aliases: "+value)
+            seen.add(value);value=self.aliases[value];_relative(value)
+        return value
+
+    def scan(self):
+        for folder,kind in DIRECT.items():
+            base=self.vault/"reference"/folder
+            if base.is_dir() and not base.is_symlink():
+                for path in sorted(base.glob("*.md")):
+                    rel=path.relative_to(self.vault).as_posix()
+                    self.kinds[self.canonical(rel)]=kind
+        for folder,kind in TREES.items():
+            base=self.vault/"reference"/folder
+            if not base.is_dir() or base.is_symlink():
+                continue
+            for directory,dirs,files in os.walk(base,followlinks=False):
+                parent=Path(directory)
+                dirs[:]=sorted(d for d in dirs if not d.startswith(".") and d not in {"raw","assets","chapters"}
+                               and not (parent/d).is_symlink())
+                for name in sorted(files):
+                    if name.startswith(".") or not name.lower().endswith(".md"):
+                        continue
+                    rel=(parent/name).relative_to(self.vault).as_posix()
+                    self.kinds[self.canonical(rel)]=kind
+
+    def kind(self,path,group):
+        if any(group.get(t) for t in ("tweet_note_index","tweet_catalog","tweet_aliases","tweet_evidence",
+                                      "tweet_note_fingerprints","tweet_source_links")):
+            return "tweet"
+        kinds={KIND_MAP.get(r["kind"],r["kind"]) for r in group.get("ingest_files",[])}
+        if len(kinds)==1:
+            return next(iter(kinds))
+        for row in group.get("author_source_index",[]):
+            if row.get("source_kind") in {"website","document","book","clipping","image","transcript"}:
+                return row["source_kind"]
+        for folder,kind in {**DIRECT,**TREES}.items():
+            if path.startswith("reference/"+folder+"/"):
+                return kind
+        return "document"
+
+    def logical_raw(self,kind,name,rel):
+        if name=="vault":
+            sub=RAW_DIR.get(kind)
+            if not sub:
+                raise ValueError("unknown legacy raw category: "+str(kind))
+            base=self.vault/"reference"/sub
+        else:
+            base=self.external.get(name)
+            if base is None:
+                raise ValueError("configure external raw root: "+str(name))
+        return _safe_file(base/_relative(rel),self.roots)
+
+    def raw_path(self,kind,row):
+        if row.get("raw_root") and row.get("raw_relpath"):
+            return self.logical_raw(kind,row["raw_root"],row["raw_relpath"])
+        value=row.get("raw_path")
+        if not value:
+            raise ValueError("missing raw locator")
+        if re.match(r"^https?://",value,re.I):
+            return None
+        if ":" in value and not value.startswith("/"):
+            name,rel=value.split(":",1)
+            return self.logical_raw(kind,name,rel)
+        p=Path(value).expanduser()
+        return _safe_file(p if p.is_absolute() else self.vault/_relative(value),self.roots)
+
+    def note_file(self,rel):
+        p=_safe_file(self.vault/_relative(rel),(self.vault,))
+        if p.suffix.lower()!=".md" or not rel.startswith("reference/"):
+            raise ValueError("legacy indexed note is outside reference Markdown: "+rel)
+        return p
+
+    def group(self,rel,meta):
+        group={k:list(v) for k,v in self.groups.get(rel,{}).items()}
+        fp={r["fingerprint"] for r in group.get("tweet_note_fingerprints",[])}
+        if meta.get("ingest_fingerprint"):
+            fp.add(first_meta_string(meta["ingest_fingerprint"]))
+        for value in sorted(fp):
+            if value in self.tweets_by_fp:
+                group.setdefault("tweets",[]).append(self.tweets_by_fp[value])
+            group.setdefault("tweet_sources",[]).extend(self.sources_by_fp.get(value,[]))
+        ids={str(r["status_id"]) for r in group.get("tweet_note_index",[]) if r.get("status_id")}
+        for value in [meta.get("tweet_url"),*(r.get("tweet_url") for r in group.get("tweet_catalog",[])+group.get("tweet_note_index",[]))]:
+            if value:
+                ids.add(live_status_id(first_meta_string(value)))
+        if self.kinds[rel]=="tweet" and (len(ids)>1 or any(not STATUS.fullmatch(x) for x in ids)):
+            raise Conflict("legacy note has conflicting status IDs")
+        for sid in ids:
+            group.setdefault("tweet_live_captures",[]).extend(self.captures_by_status.get(sid,[]))
+        hashes={r["screenshot_sha256"] for t in ("tweet_sources","tweet_source_links","tweet_screenshot_duplicates")
+                for r in group.get(t,[])}
+        hashes.update(r["source_id"] for r in group.get("tweet_evidence",[]) if r.get("source_kind")=="screenshot")
+        for digest in hashes:
+            group.setdefault("ingest_files",[]).extend(self.ledger_by_hash.get(digest,[]))
+        for row in group.get("ingest_files",[]):
+            group.setdefault("raw_source_index",[]).extend(self.raw_by_hash.get(row["sha256"],[]))
+        # Derived tables can repeat associations; keep exact unique rows.
+        group={k:[json.loads(x) for x in sorted({_json(r) for r in values})] for k,values in group.items() if values}
+        return group,next(iter(ids),None),fp
+
+    def build(self,rel):
+        note=self.note_file(rel)
+        original_note=read_regular(note,artifact_limit())
+        text=original_note.decode("utf-8-sig").replace("\r\n","\n")
+        if text.startswith("---\n") and not re.search(r"^---[ \t]*$",text[4:],re.M):
+            raise ValueError("unclosed legacy frontmatter")
+        meta,body=parse_frontmatter_text(text)
+        if not body.strip():
+            raise ValueError("empty legacy canonical note")
+        kind=self.kinds[rel]
+        group,sid,fps=self.group(rel,meta)
+        assets=[]
+        by_path={}
+        known={}
+        warnings=[]
+        raw_originals=set()
+        file_manifest=[]
+        def add(path,role,expected=None):
+            path=_safe_file(path,self.roots)
+            if path in by_path:
+                digest=by_path[path]
+                if expected and digest!=expected:
+                    raise Conflict("legacy file hash differs from registry: "+str(path))
+                return digest
+            raw=read_regular(path,artifact_limit())
+            digest=sha256(raw)
+            if expected and (not DIGEST.fullmatch(expected) or digest!=expected):
+                raise Conflict("legacy file hash differs from registry: "+str(path))
+            media=mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            if path.suffix.lower()==".md":media="text/markdown"
+            name=path.name
+            if name.startswith(".") or len(name.encode())>150 or any(ord(c)<32 or c in "\\/" for c in name):
+                name=digest+path.suffix[:12]
+            if (role,name) in known and known[(role,name)]!=digest:
+                name=digest+"-"+name.encode()[:100].decode("utf-8","ignore")
+            if (role,digest) not in {(a.role,a.digest) for a in assets}:
+                assets.append(Artifact(role,name,media,raw))
+                known[(role,name)]=digest
+            by_path[path]=digest
+            file_manifest.append({"path":str(path),"sha256":digest,"bytes":len(raw),"role":role})
+            if role=="original":raw_originals.add(digest)
+            return digest
+        add(note,"legacy_note")
+        for alias in group.get("tweet_aliases",[]):
+            path=alias["alias_path"]
+            if path!=rel:
+                try:add(self.note_file(path),"legacy_alias")
+                except (OSError,ValueError,CoreError) as exc:warnings.append("alias note unavailable: "+path)
+        for row in group.get("ingest_files",[]):
+            path=self.raw_path(row["kind"],row)
+            if path is not None:
+                add(path,"original",row["sha256"])
+                if row["kind"] in {"tweet_screenshot","clipping_image"}:
+                    cache=self.vault/"reference"/".ingest"/"cache"/("tweets" if row["kind"]=="tweet_screenshot" else "clippings")/(row["sha256"]+".json")
+                    if cache.exists():add(cache,"legacy_extraction")
+        for row in group.get("raw_source_index",[]):
+            try:
+                path=self.logical_raw(row["category"],row["root_name"],row["relpath"])
+                add(path,"original",row["sha256"])
+            except (OSError,CoreError,ValueError):
+                # A secondary inventory path is not necessarily the retained
+                # original (it may have been moved). Report rather than guess.
+                warnings.append("secondary raw index path unavailable: "+row["root_name"]+":"+row["relpath"])
+        for table in ("tweet_sources","tweet_source_links","tweet_evidence"):
+            for row in group.get(table,[]):
+                if not row.get("source_path"):
+                    continue
+                path=self.vault/_relative(row["source_path"])
+                digest=row.get("screenshot_sha256") or row.get("source_id")
+                role="legacy_capture" if path.suffix.lower()==".json" else "original"
+                add(path,role,digest if digest and DIGEST.fullmatch(digest) else None)
+        captures={r["source_path"]:r["sha256"] for r in group.get("tweet_live_captures",[])}
+        names=[r["name"] for r in group.get("tweet_capture_refs",[])]
+        refs=meta.get("tweet_captures") or []
+        names.extend(refs if isinstance(refs,list) else [refs])
+        if isinstance(meta.get("raw_relpath"),str) and meta["raw_relpath"].endswith(".json") and kind=="tweet":
+            names.append(meta["raw_relpath"])
+        for name in names:
+            match=re.fullmatch(r"(?:live|legacy)-([0-9]{1,25})-([0-9a-f]{64})\.json",name or "")
+            if not match or sid and match[1]!=sid:
+                raise Conflict("invalid or mismatched legacy live capture reference")
+            captures["reference/tweets/raw/"+name]=match[2]
+        for relcap,digest in sorted(captures.items()):
+            path=self.vault/_relative(relcap)
+            add(path,"legacy_capture",digest)
+            payload=json.loads(read_regular(path,artifact_limit()))
+            if not isinstance(payload,dict) or payload.get("schema_version")!=1 or not isinstance(payload.get("normalized"),dict):
+                raise ValueError("invalid legacy live capture object")
+            capid=str(payload.get("status_id"))
+            if sid is None:
+                sid=capid
+            if capid!=sid or live_status_id(payload.get("tweet_url"))!=sid or live_status_id(payload["normalized"].get("url"))!=sid:
+                raise Conflict("legacy live capture has inconsistent status identity")
+            for media in (payload.get("capture") or {}).get("media",[]):
+                if isinstance(media,dict) and media.get("local_path"):
+                    pathvalue=str(media["local_path"])
+                    try:
+                        path=self.vault/_relative(pathvalue)
+                        expected=media.get("sha256")
+                        add(path,"media",expected if isinstance(expected,str) and DIGEST.fullmatch(expected) else None)
+                    except (OSError,CoreError,ValueError):
+                        warnings.append("capture attachment unavailable: "+pathvalue)
+        # Source notes often refer to raw paths, local media and generated
+        # chapters. Copy direct owned attachments; never copy arbitrary linked
+        # personal notes, private config, or whole directories.
+        def resolve_link(target,embed):
+            target=unquote(target.strip())
+            if not target or target.startswith(("#","^")) or target.startswith(("https://","http://")):
+                return None
+            if "#" in target or "^" in target:
+                warnings.append("link with subheading/anchor left unchanged: "+target)
+                return None
+            candidates=[]
+            if target.startswith("file://"):
+                u=urlsplit(target)
+                if not u.netloc:candidates=[Path(unquote(u.path))]
+            elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:",target):
+                return None
+            else:
+                value=target.lstrip("/")
+                candidates=[self.vault/value,note.parent/value]
+                if not PurePosixPath(value).suffix:
+                    candidates += [p.with_name(p.name+".md") for p in list(candidates)]
+            matches=set()
+            for candidate in candidates:
+                try:matches.add(_safe_file(candidate,self.roots))
+                except (OSError,ValueError):pass
+            if len(matches)!=1:
+                warnings.append("unresolved/ambiguous local link: "+target)
+                return None
+            path=next(iter(matches))
+            if path in by_path:
+                return by_path[path]
+            if _under(path,self.vault/".obsidian") or _under(path,self.vault/"reference"/".ingest"):
+                warnings.append("private/internal link left unchanged: "+target);return None
+            if path.suffix.lower()==".md":
+                if not {"chapters","sections","assets"}.intersection(path.parts):
+                    warnings.append("cross-note link left unchanged: "+target);return None
+                role="section"
+                warnings.append("retained legacy section; internal links may need reconciliation: "+target)
+            else:
+                media=mimetypes.guess_type(path.name)[0] or ""
+                if not embed and not any(part in {"raw","assets","media","Media"} for part in path.parts) and not any(_under(path,r) for r in self.external.values()):
+                    warnings.append("unclassified local link left unchanged: "+target);return None
+                role="media" if media.startswith(("image/","video/","audio/")) else "legacy_attachment"
+            return add(path,role)
+        def wiki(match):
+            digest=resolve_link(match[2],bool(match[1]))
+            return match[1]+"[[docsrc-asset:"+digest+(match[3] or "")+"]]" if digest else match[0]
+        def md(match):
+            digest=resolve_link(match[2] or match[3],match[1].startswith("!"))
+            return match[1]+"docsrc-asset:"+digest+match[4] if digest else match[0]
+        body=WIKI.sub(wiki,body)
+        body=MD.sub(md,body)
+        # The exact old frontmatter and DB evidence remain independently owned.
+        supplied=supplied_metadata(note.name,meta,body)
+        authors=list(supplied.authors)
+        index=group.get("author_source_index",[])
+        if not authors:
+            authors=[_clean(r.get("author_display") or r.get("author_handle")) for r in index]
+        tags=list(supplied.tags)+[r["tag"] for r in group.get("note_tags",[])]
+        date=first_meta_string(meta.get("published_at") or meta.get("published") or meta.get("date") or meta.get("tweet_date_iso"))
+        if not date_bounds(date)[0]:
+            date=next((r["source_date"] for r in index if date_bounds(r.get("source_date"))[0]),None)
+        url=supplied.source_url or _url(first_meta_string(meta.get("tweet_url"))) or next((_url(r.get("source_url")) for r in index if _url(r.get("source_url"))),None)
+        identity=None
+        if kind=="tweet":
+            note_rows=group.get("tweet_note_index",[])+group.get("tweet_catalog",[])
+            tweet_rows=group.get("tweets",[])
+            evidence=note_rows+tweet_rows+group.get("tweet_live_captures",[])
+            handles={normalize_twitter_author_key(r.get("handle") or r.get("author_key")) for r in evidence if r.get("handle") or r.get("author_key")}
+            handles.discard("")
+            handles.discard(None)
+            if len(handles)>1:
+                raise Conflict("legacy tweet evidence has conflicting handles")
+            handle=next(iter(handles),normalize_twitter_author_key(first_meta_string(meta.get("author_screen_name") or meta.get("author_key"))) or "")
+            display=next((_clean(r.get("author")) for r in evidence if r.get("author")),"") or (authors[0] if authors else "")
+            if handle:
+                label=display if ("@"+handle).casefold() in display.casefold() else (display+" (@"+handle+")" if display else "@"+handle)
+                authors=[_clean(label)]
+            elif display:authors=[display]
+            focal=next((r.get("text") for r in note_rows+tweet_rows if isinstance(r.get("text"),str) and r.get("text")),"")
+            if sid is not None:
+                if not STATUS.fullmatch(sid):raise ValueError("invalid legacy status ID")
+                identity=SourceIdentity("tweet_status",sid)
+                url="https://x.com/i/status/"+sid
+                minute,tdate=tweet_note_match_timestamp({"tweet_date_iso":date or "", "tweet_date":first_meta_string(meta.get("tweet_date"))})
+                if not tdate:
+                    tdate=next((r.get("timestamp_date") for r in note_rows if date_bounds(r.get("timestamp_date"))[0]),None)
+            else:
+                if len(fps)>1:
+                    raise Conflict("legacy note maps to several screenshot fingerprints")
+                oldfp=next(iter(fps),None)
+                identity=SourceIdentity("tweet_screenshot",oldfp if oldfp and DIGEST.fullmatch(oldfp) else fingerprint({"legacy_note":rel}))
+                valid=[validated_screenshot_timestamp(r.get("timestamp_iso"),r.get("timestamp_raw")) for r in tweet_rows]
+                valid=[x for x in valid if x]
+                date=valid[0] if valid and len(set(valid))==1 else None
+                if not date and (meta.get("tweet_date_iso") or any(r.get("timestamp_iso") for r in tweet_rows)):
+                    warnings.append("screenshot absolute date lacks matching visible year; left undated")
+                minute=date[:16] if date and len(date)>=16 else None
+                tdate=date[:10] if date else None
+            if not date_bounds(date)[0] and tdate:date=tdate
+            match={"status_id":sid,"author_key":handle,"timestamp_minute":minute,"timestamp_date":tdate,"text":focal}
+            assets.append(Artifact("legacy_tweet_identity","identity.json","application/json",_json(match)))
+        elif kind=="website" and url:
+            identity=SourceIdentity("web",url.split("#",1)[0])
+        elif kind=="transcript" and url:
+            try:identity=SourceIdentity("youtube_video",video_id(url))
+            except ValueError:pass
+        if identity is None:
+            identity=SourceIdentity("file",next(iter(raw_originals))) if len(raw_originals)==1 else SourceIdentity("legacy_ingest",fingerprint({"note":rel}))
+        title=supplied.title
+        if not meta.get("title"):
+            heading=re.search(r"(?m)^# ([^\n]+)$",body)
+            if heading:title=_clean(heading[1],4096)
+        metadata=DocumentMetadata(title,source_url=url,authors=tuple(dict.fromkeys(x for x in map(_clean,authors) if x)),
+                                  published_at=date if date_bounds(date)[0] else None,tags=tuple(dict.fromkeys(tags)))
+        evidence={"format":FORMAT,"legacy_note":rel,"legacy_kind":kind,"rows":group,
+                  "files":sorted(file_manifest,key=lambda r:r["path"]),"warnings":sorted(set(warnings))}
+        assets.append(Artifact("legacy_registry","legacy-evidence.json","application/json",_json(evidence)))
+        packet=DocumentPacket(identity,metadata,body.encode("utf-8"),tuple(assets),
+                              "transcript" if kind=="transcript" else "image" if kind=="image" else "excerpt" if kind=="clipping" else "partial",
+                              Provenance("legacy-ingest-"+kind,_time(meta.get("saved_at") or meta.get("ingested")),"legacy note: "+rel[:2000]))
+        packet_fingerprint(packet)
+        return packet,evidence
+
+
+def external_roots(values: list[str]) -> dict[str,Path]:
+    result={}
+    for value in values:
+        name,sep,path=value.partition("=")
+        if not sep or name=="vault" or name in result or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}",name):
+            raise ValueError("external root syntax is NAME=/absolute/directory")
+        p=Path(path).expanduser().absolute()
+        if p.resolve(strict=True)!=p or not p.is_dir():
+            raise ValueError("external root must be an existing nonsymlink directory")
+        result[name]=p
+    return result
+
+
+def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|None=None,
+            roots: list[str]|None=None,apply: bool=False,confirm: str|None=None,
+            allow_partial: bool=False) -> dict:
+    actor.require(collection,save=apply)
+    if not actor.can_manage_identity:
+        raise CoreError("migration requires local owner permission")
+    vault=vault.expanduser().absolute()
+    if not vault.is_dir() or vault.resolve()!=vault:
+        raise ValueError("select the old vault directory, not a symbolic link")
+    source=_safe_file(db_path.expanduser().absolute() if db_path else vault/"reference"/".ingest"/"index.sqlite",
+                      (vault,db_path.expanduser().absolute().parent) if db_path else (vault,))
+    ext=external_roots(roots or [])
+    for target in (library.installation.state,library.installation.library):
+        # A new Docsrc subfolder in the same vault is permitted, but never
+        # overlay old reference, Obsidian config, DB, or external raw trees.
+        if _under(vault,target) or any(_under(target,r) or _under(r,target)
+                for r in (vault/"reference",vault/".obsidian",source,*ext.values())):
+            raise CoreError("target overlaps the legacy vault, database, or raw roots; initialize a separate library")
+    if apply and not confirm:
+        raise ValueError("--apply requires the exact dry-run digest")
+    if not apply and confirm:
+        raise ValueError("--confirm requires --apply")
+    with snapshot(source) as (dbhash,rows):
+        inventory=Inventory(vault,rows,ext)
+        entries=[]
+        issues=[]
+        seen=defaultdict(list)
+        covered=defaultdict(set)
+        for rel in sorted(inventory.kinds):
+            try:
+                packet,evidence=inventory.build(rel)
+                identity=asdict(packet.identity)
+                key="legacy-"+fingerprint({"vault":str(vault),"note":rel})
+                entry={"note":rel,"identity":identity,"request_id":key,"fingerprint":packet_fingerprint(packet),
+                       "files":evidence["files"],"warnings":evidence["warnings"],"kind":inventory.kinds[rel],
+                       "assets":len(packet.assets)}
+                entries.append(entry)
+                seen[(identity["namespace"],identity["external_id"])].append(rel)
+                for table,values in evidence["rows"].items():
+                    covered[table].update(_json(r) for r in values)
+            except (CoreError,ValueError,OSError,TypeError,KeyError,UnicodeError) as exc:
+                issues.append({"note":rel,"reason":str(exc)})
+        duplicates={rel for values in seen.values() if len(values)>1 for rel in values}
+        for rel in sorted(duplicates):
+            issues.append({"note":rel,"reason":"several unaliased legacy notes claim the same native identity; review before import"})
+        entries=[e for e in entries if e["note"] not in duplicates]
+        # Do not invent notes for dangling legacy ledger/tweet records. Preserve
+        # complete row details in the dry-run report and leave source DB intact.
+        unmapped={t:[r for r in rows[t] if _json(r) not in covered[t]]
+                  for t in TABLES if t!="tweet_registry_meta"}
+        orphan_tweets=unmapped["tweets"]
+        orphan_captures=unmapped["tweet_live_captures"]
+        orphan_success=[r for r in unmapped["ingest_files"] if r.get("processed_at") and not r.get("error")]
+        if orphan_tweets or orphan_captures or orphan_success:
+            issues.append({"reason":"unmapped accepted legacy records require review",
+                           "tweets":len(orphan_tweets),"live_captures":len(orphan_captures),"processed_inputs":len(orphan_success)})
+        content={"format":FORMAT,"legacy_db_sha256":dbhash,"vault":str(vault),"db":str(source),
+                 "raw_roots":{k:str(v) for k,v in sorted(ext.items())},
+                 "target_installation":library.installation.id,"collection":collection,"allow_partial":allow_partial,
+                 "entries":entries,"issues":issues,"legacy_counts":{k:len(v) for k,v in rows.items()},
+                 "unmapped":unmapped,"legacy_registry_meta":rows["tweet_registry_meta"]}
+        digest=fingerprint(content)
+        conflicts=[]
+        for e in entries:
+            try:
+                identity=SourceIdentity(**e["identity"])
+                require_identity(library.db,collection,identity)
+                old=library._source(collection,identity)
+                prior=library.db.execute("SELECT version_id FROM requests WHERE actor=? AND collection=? AND id=?",
+                                         (actor.id,collection,e["request_id"])).fetchone()
+                if old is not None:
+                    require_active(library.db,old["id"],collection)
+                    if not prior or not prior["version_id"]:
+                        raise Conflict("identity already exists outside this migration; refusing overwrite")
+                    version=library.db.execute("SELECT source_id,fingerprint FROM versions WHERE id=?",(prior["version_id"],)).fetchone()
+                    if version is None or version["source_id"]!=old["id"] or version["fingerprint"]!=e["fingerprint"]:
+                        raise Conflict("previous migration receipt differs from this source snapshot")
+            except CoreError as exc:
+                conflicts.append({"note":e["note"],"reason":str(exc)})
+        report={**content,"digest":digest,"target_conflicts":conflicts,
+                "can_apply":not conflicts and (allow_partial or not issues),"imported":[]}
+        if not apply:
+            return report
+        if digest!=confirm:
+            raise Conflict("migration plan changed; generate and inspect a new dry run")
+        if not report["can_apply"]:
+            raise Conflict("migration has unresolved conflicts or missing records; inspect dry run")
+        require_collection_writable(library.db,collection)
+        # Plan is recomputed on apply, then each item is rebuilt and checked
+        # immediately before its ordinary durable Save. A failed run is
+        # resumable with the same request IDs; no legacy file is changed.
+        for e in entries:
+            packet,ev=inventory.build(e["note"])
+            if packet_fingerprint(packet)!=e["fingerprint"] or ev["files"]!=e["files"]:
+                raise Conflict("legacy file changed during migration: "+e["note"])
+            receipt=library.save(actor,IntakeRequest(e["request_id"],collection,AdmissionPolicy.AUTO_SAVE,packet))
+            library._verify_version(receipt.version_id)
+            report["imported"].append({"legacy_note":e["note"],**asdict(receipt)})
+        return report
