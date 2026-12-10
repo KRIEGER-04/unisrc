@@ -169,7 +169,9 @@ class CatalogExportTest(unittest.TestCase):
             self.assertLess(result.markdown.index("Early discussion"),result.markdown.index("Later ordinary"))
             self.assertLess(result.markdown.index("Later ordinary"),result.markdown.index("Undated material"))
             self.assertIn("Unknown date",result.markdown)
-            self.assertIn("**Coverage:** full_text",result.markdown)
+            self.assertNotIn("**Coverage:**",result.markdown)
+            self.assertNotIn("**Version:**",result.markdown)
+            self.assertNotIn("**Note:**",result.markdown)
             self.assertEqual(db.execute("SELECT count(*) FROM export_checkpoints").fetchone()[0],0)
             commit_checkpoint(lib,LOCAL_OWNER,update)
             follow=replace(options,new_since="alice")
@@ -191,6 +193,50 @@ class CatalogExportTest(unittest.TestCase):
             self.assertNotIn("Updated ordinary",ranked.markdown)
             with self.assertRaises(ValueError):
                 ExportOptions(selection,query="mitochondria",checkpoint="invalid")
+
+    def test_author_corpus_dated_entries_and_chronology(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            def tweet(key, body, published):
+                return DocumentPacket(SourceIdentity("tweet_status",key),
+                    DocumentMetadata("Tweet by Alice",authors=("Alice",),published_at=published,
+                                     source_url="https://x.com/alice/status/"+key),
+                    ("# Tweet by Alice\n\n"+body).encode(),(),"partial",
+                    Provenance("fixture",datetime.now(timezone.utc)))
+            self.save(lib,"later",tweet("123","Later tweet.","2025-03-04T09:30:00-08:00"))
+            self.save(lib,"early",tweet("124","Earlier tweet.","2025-03-04T10:15+01:00"))
+            self.save(lib,"middle",packet("paper","Actual document title","Middle document.",
+                           authors=("Alice",),published="2025-03-04T12:00Z"))
+            self.save(lib,"undated",tweet("125","Undated tweet.",None))
+            self.save(lib,"date-only",packet("old","Old document","Old text.",
+                           authors=("Alice",),published="2024-12"))
+            selection=Selection(author=("Alice",))
+            result,_=prepare_export(lib,LOCAL_OWNER,ExportOptions(selection))
+            rendered=result.markdown
+            headings=[line for line in rendered.splitlines() if line.startswith("## ")]
+            self.assertEqual(headings,[
+                "## 2024-12 — Old document",
+                "## 2025-03-04 10:15+01:00",
+                "## 2025-03-04 12:00Z — Actual document title",
+                "## 2025-03-04 09:30:00-08:00",
+                "## Unknown date",
+            ])
+            self.assertNotIn("Tweet by Alice",rendered)
+            for field in ("Version","Coverage","Note","Author","Date"):
+                self.assertNotIn("**"+field+":**",rendered)
+            self.assertIn("**Source:** https://x.com/alice/status/124",rendered)
+            self.assertLess(rendered.index("Earlier tweet."),rendered.index("Middle document."))
+            self.assertLess(rendered.index("Middle document."),rendered.index("Later tweet."))
+            self.assertLess(rendered.index("Later tweet."),rendered.index("Undated tweet."))
+            without_citations,_=prepare_export(lib,LOCAL_OWNER,ExportOptions(selection,no_citations=True))
+            self.assertNotIn("**Source:**",without_citations.markdown)
+            generic,_=prepare_export(lib,LOCAL_OWNER,ExportOptions())
+            self.assertIn("**Version:**",generic.markdown)
+            self.assertIn("**Coverage:**",generic.markdown)
+            self.assertIn("**Note:**",generic.markdown)
+        exported=self.cli("get","--author","Alice")
+        self.assertEqual(exported.returncode,0,exported.stderr)
+        self.assertEqual(exported.stdout.decode(),rendered)
 
     def test_budget_never_checkpoints_omitted_notes(self):
         with open_installation(self.state) as (i,db):
