@@ -254,7 +254,7 @@ class Links:
             # Common Markdown links with optional title.
             title=""
             if result is None and not angle:
-                m=re.fullmatch(r'([\s\S]+?)([ \t]+(?:"[^"\n]*"|''[^''\n]*''))',target)
+                m=re.fullmatch(r"""([\s\S]+?)([ \t]+(?:"[^"\n]*"|'[^'\n]*'))""",target)
                 if m:
                     result=self.resolve(m[1],containing,False,issues)
                     title=m[2]
@@ -382,6 +382,10 @@ def plan(vault: Path, *, directory: Path|None=None, baseline: Path|None=None) ->
     backups=[]
     db_counts={}
     notes=_notes(vault,issues) if moves else []
+    if moves:
+        for suffix in ("-wal","-journal","-shm"):
+            if os.path.lexists(vault/(DB+suffix)):
+                issues.append({"path":DB+suffix,"reason":"close legacy SQLite readers/writers and checkpoint before cleanup"})
     if moves and not issues:
         links=Links(vault,notes,renames)
         try:
