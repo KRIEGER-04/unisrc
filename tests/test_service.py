@@ -247,7 +247,7 @@ class ServiceTest(unittest.TestCase):
         original=remote("destinations","connect","primary",self.origin)
         self.assertEqual(original["collection"],"reference")
         self.assertEqual(original["principal"],"trusted-capture")
-        receipt=remote("--destination","primary","save","--bookmark","https://example.org/paper")
+        receipt=remote("--destination","primary","add","--bookmark","https://example.org/paper")
         key=receipt["capture_id"]
         self.assertEqual(receipt["destination"],"reference")
         self.assertEqual(remote("--destination","primary","capture-status",key),receipt)
@@ -265,7 +265,7 @@ class ServiceTest(unittest.TestCase):
         # Stop the service before submitting. The exact bytes and original
         # identity remain pending across CLI invocations, without a local DB.
         self.stop()
-        error=remote("--destination","primary","save","--bookmark","https://example.org/uncertain",success=False)
+        error=remote("--destination","primary","add","--bookmark","https://example.org/uncertain",success=False)
         self.assertIn("no local fallback",error)
         pending=remote("destinations","list")["pending"]
         self.assertEqual(pending["name"],"primary")
@@ -287,14 +287,14 @@ class ServiceTest(unittest.TestCase):
         env={**os.environ,"DOCSRC_TEST_CAPTURE":self.capture["token"]}
         profile=remote("destinations","connect","auth",self.origin,"--token-env","DOCSRC_TEST_CAPTURE",env=env)
         self.assertEqual(profile["principal"],"capture-"+self.capture["credential_id"])
-        remote("--destination","auth","save","--bookmark","https://example.org/authorized",env=env)
+        remote("--destination","auth","add","--bookmark","https://example.org/authorized",env=env)
         self.assertNotIn(self.capture["token"],(client_state/"remote-clients.json").read_text())
         self.assertFalse((client_state/"registry.sqlite3").exists())
 
     def test_real_service_cli_parity_and_writer_fence(self):
         before=self.root/"before.txt"
         before.write_bytes(b"Offline fixture")
-        old=self.cli("save",str(before),"--request-id","offline")
+        old=self.cli("add",str(before),"--request-id","offline")
         self.assertEqual(old.returncode,0,old.stderr)
         self.start()
         self.assertEqual(stat.S_IMODE((self.state/"service.json").stat().st_mode),0o600)
@@ -304,12 +304,12 @@ class ServiceTest(unittest.TestCase):
                 pass
         after=self.root/"after.txt"
         after.write_bytes(b"Online fixture")
-        result=self.cli("save","after.txt","--request-id","online",cwd=self.root)
+        result=self.cli("add","after.txt","--request-id","online",cwd=self.root)
         self.assertEqual(result.returncode,0,result.stderr)
         saved=json.loads(result.stdout)
         self.assertIn(b"Online fixture",self.cli("library","show",saved["source_id"]).stdout)
         self.assertEqual(len(json.loads(self.cli("library","list").stdout)),2)
-        self.assertIn(b"Offline fixture",self.cli("export").stdout)
+        self.assertIn(b"Offline fixture",self.cli("get").stdout)
         self.login()
         rows=self.owner_call("GET","/api/v2/library")["items"]
         self.assertEqual(len(rows),2)
@@ -319,7 +319,7 @@ class ServiceTest(unittest.TestCase):
         descriptor=self.state/"service.json"
         data=descriptor.read_bytes()
         descriptor.unlink()
-        blocked=self.cli("save",str(after),"--request-id","must-not-write")
+        blocked=self.cli("add",str(after),"--request-id","must-not-write")
         self.assertNotEqual(blocked.returncode,0)
         self.assertIn(b"no local fallback",blocked.stderr)
         descriptor.write_bytes(data)

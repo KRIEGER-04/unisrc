@@ -317,16 +317,16 @@ class UnifiedCoreTest(unittest.TestCase):
                                    *args], capture_output=True, check=False)
         note = self.root / "input.md"
         note.write_bytes(b"# CLI fixture\n")
-        result = cli("save", str(note), "--request-id", "cli-1")
+        result = cli("add", str(note), "--request-id", "cli-1")
         self.assertEqual(result.returncode, 0, result.stderr)
         receipt = json.loads(result.stdout)
         self.assertEqual(receipt["status"], "saved")
         self.assertEqual(json.loads(cli("library", "list").stdout)[0]["source_id"], receipt["source_id"])
         self.assertTrue(cli("library", "show", receipt["source_id"]).stdout.endswith(note.read_bytes()))
-        replay = cli("save", str(note), "--request-id", "cli-1")
+        replay = cli("add", str(note), "--request-id", "cli-1")
         self.assertEqual(json.loads(replay.stdout), receipt)
-        self.assertNotEqual(cli("save", "https://www.youtube.com/watch?v=fixture").returncode, 0)
-        self.assertEqual(cli("save", "https://example.org/", "--bookmark").returncode, 0)
+        self.assertNotEqual(cli("add", "https://www.youtube.com/watch?v=fixture").returncode, 0)
+        self.assertEqual(cli("add", "https://example.org/", "--bookmark").returncode, 0)
 
 
 if __name__ == "__main__":

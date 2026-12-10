@@ -174,7 +174,7 @@ class TranscriptIntakeTest(unittest.TestCase):
         path = self.root / "supplied.vtt"
         path.write_bytes(VTT)
         result = subprocess.run([sys.executable, "-m", "docsrc", "--installation", str(self.state),
-                                 "save", URL, "--caption-file", str(path), "--caption-kind", "creator",
+                                 "add", URL, "--caption-file", str(path), "--caption-kind", "creator",
                                  "--language", "en", "--request-id", "cli-caption"], capture_output=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         with open_installation(self.state) as (i, db):
