@@ -36,6 +36,14 @@ def _object(packet: DocumentPacket, role: str) -> dict:
 
 
 def candidate(packet: DocumentPacket) -> tuple[dict | None, bool]:
+    if packet.provenance.producer=="legacy-ingest-tweet":
+        # Import a verified legacy ID/projection through ordinary Save. Do not
+        # fuzzy-merge a legacy packet with a pre-existing unrelated source.
+        match=_object(packet,"legacy_tweet_identity")
+        if (packet.identity.namespace=="tweet_status" and match.get("status_id")!=packet.identity.external_id
+                or packet.identity.namespace=="tweet_screenshot" and match.get("status_id")):
+            raise IntegrityError("legacy tweet identity projection differs from source")
+        return match,False
     if packet.identity.namespace == "tweet_status" and packet.provenance.producer == "native-tweet-fetch":
         match = _object(packet, "tweet_identity")
         if match.get("status_id") != packet.identity.external_id:
@@ -116,6 +124,9 @@ def combine(library: Library, source, packet: DocumentPacket, incoming: dict) ->
         # Verified live content is authoritative. Older live captures remain in
         # history; all prior screenshot evidence stays owned by the current version.
         retained = _screenshots(current.assets) if existing.get("status_id") else screenshot_evidence(current.assets)
+        # A migrated note may have legacy alias/capture/evidence roles. Keep
+        # them on the current native version, not only in history.
+        retained = _union(retained,tuple(a for a in current.assets if a.role.startswith("legacy_")))
         assets = _union(packet.assets, retained)
         return replace(packet, metadata=replace(packet.metadata, tags=tags), assets=assets,
                        markdown=with_screenshot_links(packet.markdown.decode(), assets).encode()), incoming
@@ -123,6 +134,13 @@ def combine(library: Library, source, packet: DocumentPacket, incoming: dict) ->
         assets = _union(current.assets, screenshot_evidence(packet.assets))
         return replace(packet, metadata=replace(current.metadata, tags=tags), assets=assets,
                        markdown=with_screenshot_links(current.markdown.decode(), assets).encode()), _match_fields(existing)
+    # An old screenshot without a usable structured projection cannot be
+    # reparsed into a different source by guessing. Preserve the existing
+    # canonical representation and attach the new verified observation.
+    if not any(a.role=="screenshot_projection" for a in current.assets):
+        assets=_union(current.assets,screenshot_evidence(packet.assets))
+        return replace(packet,metadata=replace(current.metadata,tags=tags),assets=assets,
+                       markdown=with_screenshot_links(current.markdown.decode(),assets).encode()),_match_fields(existing)
     # Screenshot/screenshot: retain original preference for longer focal text
     # and richer conversation context, with exact observations kept separately.
     merged = merge_screenshot_observations(_object(current, "screenshot_projection"),
