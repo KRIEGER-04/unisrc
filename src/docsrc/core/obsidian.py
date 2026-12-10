@@ -65,7 +65,7 @@ def local_embed(library, actor: Actor, collection: str, locator: str, *,
     result=acquire(library,actor,IntakeRequest(request_id,collection,
                    AdmissionPolicy.AUTO_SAVE if action=="save" else AdmissionPolicy.STAGE,request))
     if isinstance(result,StageReceipt):
-        return {"schema":"DocsrcTweetEmbed/v1","status":"staged","status_id":sid,
+        return {"schema":"DocsrcTweetEmbed/v1","status":result.status,"status_id":sid,
                 "receipt":asdict(result)}
     if not isinstance(result,Receipt):
         raise CoreError("unexpected single tweet receipt")
