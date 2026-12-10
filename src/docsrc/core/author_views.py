@@ -18,7 +18,7 @@ import tempfile
 from docsrc.acquisition.render import markdown_text
 from docsrc.export.corpus import strip_markdown_frontmatter
 from .collections import local_collection_actor, require_collection_writable, validate_collection_id
-from .commands import CoreError, IntegrityError
+from .commands import Conflict, CoreError, IntegrityError
 from .filesystem import fsync_dir, managed_path, read_regular, verify, write_new
 from .links import relative_wikilink, restore_asset_links, resolve_asset_links
 
@@ -98,16 +98,31 @@ def check_inventory(library, collection: str) -> list[dict]:
     return existing
 
 
-def invalidate(library, collection: str) -> None:
-    if inventory(library, collection) is None:
+def invalidate(library, collection: str, *, source_id: str | None = None) -> None:
+    """Remove affected pages before an accepted source can change visibility.
+
+    New-source additions need no invalidation. Revisions/withdrawals remove
+    only the old author's pages; the rest of the tree keeps its exact bytes.
+    The incomplete manifest continues to own every unaffected page.
+    """
+    value=inventory(library, collection)
+    if value is None:
         return
     entries = check_inventory(library, collection)
+    folders=None
+    if source_id is not None:
+        keys={r[0] for r in library.db.execute("SELECT author_key FROM library_authors WHERE source_id=?",(source_id,))}
+        folders={_slug(key) for key in keys}
+    retained=[]
     for entry in entries:
+        if folders is not None and PurePosixPath(entry["path"]).parts[2] not in folders:
+            retained.append(entry)
+            continue
         path = managed_path(library.installation.library, entry["path"])
         verify(path, entry["sha256"], entry["size"])
         path.unlink()
         fsync_dir(path.parent)
-    _publish_manifest(library, collection, {"complete": False, "files": []})
+    _publish_manifest(library, collection, {"complete": False, "files": retained})
 
 
 def _slug(key: str) -> str:
@@ -187,21 +202,33 @@ def refresh(library, collection: str, *, enable: bool = False) -> dict:
     if inventory(library,collection) is None and not enable:
         return {"enabled": False}
     pages = _render(library,collection)
-    invalidate(library,collection)
     root = library.installation.library
+    prior={entry["path"]:entry for entry in check_inventory(library,collection)}
     entries = [{"path":path,"sha256":hashlib.sha256(data).hexdigest(),"size":len(data)}
                for path,data in sorted(pages.items())]
+    wanted={entry["path"]:entry for entry in entries}
+    unchanged={path for path,entry in prior.items() if wanted.get(path)==entry}
     for entry in entries:
-        if os.path.lexists(root / entry["path"]):
+        if os.path.lexists(root / entry["path"]) and entry["path"] not in prior:
             raise IntegrityError("untracked author-view path; refusing overwrite: " + entry["path"])
         managed_path(root,entry["path"],create_parents=True)
-    # Persist ownership before publishing any copies. A crash can leave only
-    # a known incomplete set, which the next refresh/invalidation can clear.
+    # Only remove changed or obsolete owned pages. Unchanged pages are
+    # never rewritten, which also limits cloud-sync conflicts. Preserve
+    # the old manifest until the changed paths are absent; interrupted
+    # refresh can safely retry from either manifest.
+    for path,entry in prior.items():
+        if path not in unchanged:
+            file=managed_path(root,path)
+            verify(file,entry["sha256"],entry["size"])
+            file.unlink()
+            fsync_dir(file.parent)
     _publish_manifest(library,collection,{"complete":False,"files":entries})
     for entry in entries:
-        write_new(managed_path(root,entry["path"]),pages[entry["path"]])
+        if entry["path"] not in unchanged:
+            write_new(managed_path(root,entry["path"]),pages[entry["path"]])
     _publish_manifest(library,collection,{"complete":True,"files":entries})
-    return {"enabled": True,"pages":len(entries)}
+    return {"enabled": True,"pages":len(entries),"unchanged":len(unchanged),
+            "written":len(entries)-len(unchanged),"removed":len(set(prior)-set(wanted))}
 
 
 def refresh_enabled(library, collection: str) -> None:
@@ -219,3 +246,96 @@ def disable(library, collection: str) -> dict:
     path.unlink(missing_ok=True)
     fsync_dir(path.parent)
     return {"enabled":False}
+
+
+def conflict_copy(library, collection: str, relative: str, owned: dict) -> dict | None:
+    """Recognize a numeric sync-conflict copy beside a manifested view.
+
+    Only byte-identical files or a generated page with the same exact
+    author/year frontmatter qualify. Unrelated Markdown remains untracked.
+    """
+    p=PurePosixPath(relative)
+    if (len(p.parts)!=4 or p.parts[:2] not in {(collection,"authors"),(collection,"_authors")}
+            or p.as_posix()!=relative):
+        return None
+    match=re.fullmatch(r"(index|unknown|[0-9]{4}) ([2-9][0-9]*|1[0-9]+)\.md",p.name)
+    if not match:
+        return None
+    canonical=p.with_name(match[1]+".md").as_posix()
+    entry=owned.get(canonical)
+    if not entry:
+        return None
+    root=library.installation.library
+    data=read_regular(managed_path(root,relative),64*1024**2)
+    digest=hashlib.sha256(data).hexdigest()
+    base=verify(managed_path(root,canonical),entry["sha256"],entry["size"])
+    identical=(digest,len(data))==(entry["sha256"],entry["size"])
+    if not identical:
+        # The header is generated deterministically and includes the author
+        # identity and year. A matching header is evidence of a generated
+        # conflict, not permission to discard its potentially edited body.
+        def header(blob):
+            if not blob.startswith(b"---\n"):
+                return None
+            value=blob.split(b"\n---\n",1)
+            if len(value)!=2 or b'generated_by: "docsrc-author-views"' not in value[0]:
+                return None
+            return value[0]
+        if header(data) is None or header(data)!=header(base):
+            return None
+    return {"path":relative,"canonical":canonical,"sha256":digest,"size":len(data),"identical":identical}
+
+
+def archive_conflicts(library, collection: str, archive: Path) -> dict:
+    """Explicit local-owner operation: verify then archive generated copies.
+
+    Never overwrite archived bytes or registered content. Preserve even
+    stale/edited generated conflict copies outside the synchronized vault.
+    """
+    from .checkpoint import _copy_exact, _hash_file
+    from .installation import normalized_root, ensure_separate
+    from .filesystem import checked_dir
+    require_collection_writable(library.db,collection)
+    root=library.installation.library
+    archive=normalized_root(archive)
+    ensure_separate(archive,root)
+    ensure_separate(archive,library.installation.state)
+    value=inventory(library,collection)
+    if value is None or not value["complete"]:
+        raise Conflict("refresh author views before archiving sync conflicts")
+    owned={e["path"]:e for e in check_inventory(library,collection)}
+    registered={r[0] for r in library.db.execute("SELECT path FROM artifacts UNION SELECT path FROM observation_artifacts")}
+    candidates=[]
+    for path in sorted(owned):
+        base=PurePosixPath(path)
+        directory=managed_path(root,path).parent
+        for child in sorted(directory.iterdir()):
+            rel=child.relative_to(root).as_posix()
+            if rel in owned or rel in registered or child.is_symlink() or not child.is_file():
+                continue
+            if base.stem+" " not in child.name:
+                continue
+            item=conflict_copy(library,collection,rel,owned)
+            if item and item["canonical"]==path:
+                candidates.append(item)
+    archive.mkdir(mode=0o700,parents=True,exist_ok=True)
+    checked_dir(archive)
+    if archive.stat().st_uid!=os.getuid() or archive.stat().st_mode&0o077:
+        raise Conflict("view conflict archive must be private (mode 0700)")
+    archived=[]
+    for item in candidates:
+        source=managed_path(root,item["path"])
+        dest=managed_path(archive,item["sha256"]+"/"+item["path"],create_parents=True)
+        expected={"sha256":item["sha256"],"size":item["size"]}
+        if os.path.lexists(dest):
+            if _hash_file(dest)!=expected:
+                raise Conflict("view conflict archive has different bytes")
+        else:
+            _copy_exact(source,dest,expected)
+            fsync_dir(dest.parent)
+        if _hash_file(source)!=expected or _hash_file(dest)!=expected:
+            raise IntegrityError("view conflict changed during archive")
+        source.unlink()
+        fsync_dir(source.parent)
+        archived.append({**item,"archive":str(dest)})
+    return {"archived_conflicts":len(archived),"files":archived}
