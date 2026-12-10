@@ -2,7 +2,8 @@
 // Docsrc Twitter Embed. UI adapted from the supplied X/Twitter Post Embed
 // workflow; Docsrc alone owns all canonical notes, evidence and indexing.
 const {Plugin, PluginSettingTab, Setting, Modal, Notice, MarkdownView,
-       Platform, FileSystemAdapter, TFile, requestUrl, MarkdownRenderChild} = require("obsidian");
+       Platform, FileSystemAdapter, TFile, requestUrl, MarkdownRenderChild,
+       editorInfoField, editorLivePreviewField} = require("obsidian");
 
 const DEFAULTS = Object.freeze({
     mode: "local", cli: "doc", installation: "", collection: "reference",
@@ -119,7 +120,11 @@ const MEDIA_KINDS=Object.freeze({
     mp4:"video",mov:"video",webm:"video",mkv:"video",avi:"video",
     mp3:"audio",m4a:"audio",wav:"audio",flac:"audio",aac:"audio",ogg:"audio",opus:"audio",aiff:"audio",caf:"audio"
 });
-const MEDIA_EMBED_SELECTOR=".internal-embed[src],.internal-embed[data-src]";
+const MEDIA_EMBED_SELECTOR=".internal-embed,.file-embed,.image-embed,.media-embed,.markdown-embed,.embed-error";
+const MEDIA_FALLBACK_LIMIT=32*1024*1024;
+const IMAGE_MIME={jpg:"image/jpeg",jpeg:"image/jpeg",png:"image/png",gif:"image/gif",
+    webp:"image/webp",avif:"image/avif",heic:"image/heic",tiff:"image/tiff"};
+const sectionSources=new WeakMap();
 function hiddenMediaTarget(raw,sourcePath) {
     if(typeof raw!=="string"||typeof sourcePath!=="string"||raw.length>4096)return null;
     let target;
@@ -145,7 +150,7 @@ function hiddenMediaTarget(raw,sourcePath) {
     return {path:parts.join("/"),kind:MEDIA_KINDS[match[1]]};
 }
 
-async function mediaResource(adapter,target) {
+async function mediaFileInfo(adapter,target) {
     if(Platform.isDesktopApp&&adapter instanceof FileSystemAdapter){
         const fs=require("fs").promises,path=require("path");
         let full=await fs.realpath(adapter.getBasePath());
@@ -154,75 +159,187 @@ async function mediaResource(adapter,target) {
             full=path.join(full,parts[i]);
             const st=await fs.lstat(full);
             if(st.isSymbolicLink()||(i===parts.length-1?!st.isFile():!st.isDirectory()))return null;
+            if(i===parts.length-1)return {size:st.size};
         }
-    }else{
-        const info=await adapter.stat(target.path);
-        if(!info||info.type!=="file")return null;
     }
-    return adapter.getResourcePath(target.path);
+    const info=await adapter.stat(target.path);
+    return info?.type==="file"?{size:info.size}:null;
+}
+
+async function mediaResource(adapter,target) {
+    return await mediaFileInfo(adapter,target)?adapter.getResourcePath(target.path):null;
+}
+
+function targetFromElement(el,sourcePath) {
+    // Obsidian has used different unresolved-embed attributes between
+    // releases and between reading and editing. Only accept our exact
+    // digest-named paths, including the native missing-file placeholder.
+    for(const name of ["src","data-src","data-href","alt"]){
+        const target=hiddenMediaTarget(el.getAttribute(name),sourcePath);
+        if(target)return target;
+    }
+    const own=el.getAttribute("data-docsrc-target");
+    if(own){
+        const target=hiddenMediaTarget(own,sourcePath);
+        if(target)return target;
+    }
+    const message=(el.textContent||"").trim();
+    const missing=message.match(/^[“"‘']([^”"’'\r\n]+)[”"’']\s+could not be found\.?$/i);
+    return missing?hiddenMediaTarget(missing[1],sourcePath):null;
+}
+
+function sourceForElement(el,defaultPath) {
+    // A note transcluded into another note has its own source path.
+    for(let parent=el;parent;parent=parent.parentElement){
+        if(sectionSources.has(parent))return sectionSources.get(parent);
+    }
+    return defaultPath;
+}
+
+async function renderImageFallback(media,adapter,target,attempt,alive) {
+    if(target.kind!=="img"||attempt.fallback)return;
+    attempt.fallback=true;
+    let objectUrl=null;
+    try{
+        const info=await mediaFileInfo(adapter,target);
+        if(!info||info.size<=0||info.size>MEDIA_FALLBACK_LIMIT)return;
+        const bytes=await adapter.readBinary(target.path);
+        if(bytes.byteLength!==info.size||bytes.byteLength>MEDIA_FALLBACK_LIMIT||!alive())return;
+        const win=media.ownerDocument.defaultView;
+        const mime=IMAGE_MIME[target.path.split(".").pop()];
+        if(!mime)return;
+        objectUrl=win.URL.createObjectURL(new win.Blob([bytes],{type:mime}));
+        if(!alive())return;
+        attempt.dispose=()=>win.URL.revokeObjectURL(objectUrl);
+        // The fallback is in memory only. No extra file in the vault.
+        media.setAttribute("src",objectUrl);
+        objectUrl=null;
+    }catch(_){
+        // Leave a failed resource visibly failed, rather than writing a
+        // duplicate file or silently replacing it with unrelated media.
+    }finally{
+        if(objectUrl)media.ownerDocument.defaultView.URL.revokeObjectURL(objectUrl);
+    }
 }
 
 async function renderHiddenMedia(el,sourcePath,adapter,attempts,alive=()=>true) {
-    const raw=el.getAttribute("src")||el.getAttribute("data-src");
-    const target=hiddenMediaTarget(raw,sourcePath);
+    const target=targetFromElement(el,sourcePath);
     if(!target)return;
+    // Use the deepest actual embed, not a containing block/quote widget.
+    if(Array.from(el.querySelectorAll?.(MEDIA_EMBED_SELECTOR)||[]).some(
+            child=>targetFromElement(child,sourceForElement(child,sourcePath))?.path===target.path))return;
     const current=el.querySelector("[data-docsrc-media]");
     if(current?.getAttribute("data-docsrc-media")===target.path)return;
-    if(!current&&el.querySelector("img,video,audio"))return;
     const prior=attempts.get(el);
     if(prior?.path===target.path&&(prior.pending||prior.failed))return;
+    prior?.dispose?.();
     const attempt={path:target.path,pending:true,failed:false};
     attempts.set(el,attempt);
+    const stillCurrent=()=>alive()&&attempts.get(el)===attempt&&
+        targetFromElement(el,sourcePath)?.path===target.path;
     try{
         const url=await mediaResource(adapter,target);
         if(!url){attempt.failed=true;return;}
-        if(!alive()||attempts.get(el)!==attempt||!el.isConnected||
-           (el.getAttribute("src")||el.getAttribute("data-src"))!==raw)return;
-        if(!el.querySelector("[data-docsrc-media]")&&el.querySelector("img,video,audio"))return;
+        // Markdown post-processors may run before their DOM is mounted.
+        // Render into the owned section even if it is still detached.
+        if(!stillCurrent())return;
         const media=el.ownerDocument.createElement(target.kind);
         media.setAttribute("data-docsrc-media",target.path);
-        media.setAttribute("src",url);
         media.style.maxWidth="100%";
+        media.style.display="block";
         if(target.kind==="img"){
             media.alt=target.path.split("/").pop();
-            media.loading="lazy";
+            media.addEventListener?.("error",()=>void renderImageFallback(media,adapter,target,attempt,
+                ()=>stillCurrent()&&el.contains(media)),{once:true});
         }else{
             media.controls=true;
             media.preload="metadata";
         }
+        // Retain the original target if the native unresolved placeholder
+        // had only error text and no src attribute. Set src after mounting.
+        el.setAttribute?.("data-docsrc-target",target.path);
         el.replaceChildren(media);
+        el.classList?.remove("embed-error","is-unresolved");
+        el.classList?.add("is-loaded","docsrc-hidden-media",target.kind==="img"?"image-embed":"media-embed");
+        media.setAttribute("src",url);
     }catch(_){
         attempt.failed=true;
     }finally{attempt.pending=false;}
 }
 
-// Scope observation to the rendered Markdown section or active editor
-// viewport. The lifecycle owner disconnects it when the view is removed.
-function observeHiddenMedia(container,getSourcePath,adapter,liveOnly=false) {
+// A MarkdownRenderChild owns Reading view; a real CodeMirror ViewPlugin
+// owns Live Preview. Observe the actual editor root rather than guessing
+// its CSS ancestry or looking only at the currently active leaf.
+function observeHiddenMedia(container,getSourcePath,adapter) {
     let active=true;
-    const attempts=new WeakMap();
+    const attempts=new Map();
     const scan=()=>{
-        const sourcePath=getSourcePath();
-        if(!active||!sourcePath)return;
-        const selector=liveOnly?".is-live-preview .cm-content "+MEDIA_EMBED_SELECTOR.replace(",",",.is-live-preview .cm-content "):MEDIA_EMBED_SELECTOR;
-        const targets=Array.from(container.querySelectorAll(selector));
-        if(!liveOnly&&container.matches?.(MEDIA_EMBED_SELECTOR))targets.unshift(container);
-        for(const el of targets)void renderHiddenMedia(el,sourcePath,adapter,attempts,
-            ()=>active&&getSourcePath()===sourcePath);
+        if(!active)return;
+        const defaultPath=getSourcePath();
+        for(const [el,attempt] of attempts){
+            if(!defaultPath||!(el===container||container.contains(el))||
+               targetFromElement(el,sourceForElement(el,defaultPath))?.path!==attempt.path){
+                attempt.dispose?.();
+                attempts.delete(el);
+            }
+        }
+        if(!defaultPath)return;
+        const targets=Array.from(container.querySelectorAll(MEDIA_EMBED_SELECTOR));
+        if(container.matches?.(MEDIA_EMBED_SELECTOR))targets.unshift(container);
+        for(const el of targets){
+            const path=sourceForElement(el,defaultPath);
+            void renderHiddenMedia(el,path,adapter,attempts,
+                ()=>active&&!!getSourcePath()&&(el===container||container.contains(el))&&
+                    sourceForElement(el,getSourcePath())===path);
+        }
     };
     const Observer=container.ownerDocument.defaultView.MutationObserver;
     const observer=new Observer(scan);
-    observer.observe(container,{subtree:true,childList:true,attributes:true,attributeFilter:["src","data-src","class"]});
+    observer.observe(container,{subtree:true,childList:true,characterData:true,attributes:true,
+        attributeFilter:["src","data-src","data-href","alt","class"]});
     scan();
-    return ()=>{active=false;observer.disconnect();};
+    const stop=()=>{
+        active=false;observer.disconnect();
+        for(const attempt of attempts.values())attempt.dispose?.();
+        attempts.clear();
+    };
+    stop.scan=scan;
+    return stop;
 }
 
 class HiddenMediaSection extends MarkdownRenderChild {
     constructor(el,sourcePath,adapter){
         super(el);this.sourcePath=sourcePath;this.adapter=adapter;
     }
-    onload(){this.stop=observeHiddenMedia(this.containerEl,()=>this.sourcePath,this.adapter);}
-    onunload(){this.stop?.();}
+    onload(){
+        sectionSources.set(this.containerEl,this.sourcePath);
+        this.stop=observeHiddenMedia(this.containerEl,()=>this.sourcePath,this.adapter);
+    }
+    onunload(){
+        this.stop?.();
+        sectionSources.delete(this.containerEl);
+    }
+}
+
+function liveMediaExtension(adapter){
+    const {ViewPlugin}=require("@codemirror/view");
+    return ViewPlugin.fromClass(class {
+        constructor(view){
+            this.view=view;
+            this.stop=observeHiddenMedia(view.dom,()=>{
+                const state=this.view.state;
+                return state.field(editorLivePreviewField,false)?
+                    state.field(editorInfoField,false)?.file?.path:null;
+            },adapter);
+        }
+        update(update){this.view=update.view;this.stop.scan();}
+        destroy(){this.stop();}
+    });
+}
+
+function withFetchNotice(message,task){
+    const notice=new Notice(message,0);
+    return (async()=>{try{return await task(notice);}finally{notice.hide();}})();
 }
 
 class InputModal extends Modal {
@@ -286,23 +403,7 @@ class DocsrcTwitterEmbed extends Plugin {
         this.registerMarkdownPostProcessor((el,ctx)=>{
             ctx.addChild(new HiddenMediaSection(el,ctx.sourcePath,adapter));
         });
-        const live=new Map();
-        let stopped=false;
-        const refreshViews=()=>{
-            if(stopped)return;
-            const views=new Set(this.app.workspace.getLeavesOfType("markdown").map(leaf=>leaf.view)
-                .filter(view=>view instanceof MarkdownView&&view.contentEl));
-            for(const [view,stop] of live){
-                if(!views.has(view)){stop();live.delete(view);}
-            }
-            for(const view of views){
-                if(!live.has(view))live.set(view,observeHiddenMedia(view.contentEl,()=>view.file?.path,adapter,true));
-            }
-        };
-        this.register(()=>{stopped=true;for(const stop of live.values())stop();live.clear();});
-        this.app.workspace.onLayoutReady(refreshViews);
-        this.registerEvent(this.app.workspace.on("layout-change",refreshViews));
-        this.registerEvent(this.app.workspace.on("active-leaf-change",refreshViews));
+        this.registerEditorExtension(liveMediaExtension(adapter));
         this.registerEvent(this.app.workspace.on("editor-paste",(evt,editor,view)=>{
             if(evt.defaultPrevented||!this.settings.autoPasteEmbed||protectedNote(editor,view.file))return;
             const text=evt.clipboardData?.getData("text/plain")||"";
@@ -331,7 +432,8 @@ class DocsrcTwitterEmbed extends Plugin {
     }
     ask(action){
         new InputModal(this.app,action==="save"?"Save X post":"Stage X post","https://x.com/…/status/…",
-            raw=>this.run(async()=>this.notifyReceipt(await this.capture(canonical(raw),action,null)))).open();
+            raw=>this.run(()=>withFetchNotice("Fetching tweet…",async()=>
+                this.notifyReceipt(await this.capture(canonical(raw),action,null))))).open();
     }
     askToken(){
         new InputModal(this.app,"Session capture token","Leave blank for trusted access",value=>{
@@ -347,9 +449,13 @@ class DocsrcTwitterEmbed extends Plugin {
         editor.setValue(updated);
     }
     async render(text,found,note){
+        const urls=[...new Set(found.map(m=>m.url))];
+        if(!urls.length)return text;
+        return withFetchNotice(urls.length===1?"Fetching tweet…":`Fetching tweets… 0/${urls.length}`,async notice=>{
         const values=new Map();
+        let completed=0;
         // Serialized to match the backend's single writer and avoid provider bursts.
-        for(const url of new Set(found.map(m=>m.url))){
+        for(const url of urls){
             try {
                 let value;
                 if(this.settings.saveOnPaste && this.settings.mode==="local")
@@ -364,9 +470,13 @@ class DocsrcTwitterEmbed extends Plugin {
                 values.set(url,formatEmbed(value,this.settings));
             } catch(err) {
                 new Notice("Tweet left as a link: "+String(err?.message||err).slice(0,180),7000);
+            }finally{
+                completed++;
+                if(urls.length>1)notice.setMessage(`Fetching tweets… ${completed}/${urls.length}`);
             }
         }
         return replaceSpans(text,found,values);
+        });
     }
     localSettings(){
         if(!Platform.isDesktopApp||!(this.app.vault.adapter instanceof FileSystemAdapter))
@@ -500,7 +610,7 @@ class DocsrcTwitterEmbed extends Plugin {
     }
     async retry(){
         if(!this.pending){new Notice("No pending capture.");return;}
-        await this.notifyReceipt(await this.submitPending());
+        await withFetchNotice("Retrying tweet capture…",async()=>this.notifyReceipt(await this.submitPending()));
     }
     async notifyReceipt(value){
         const labels={staged:"Tweet staged for review.",duplicate:"Tweet already archived.",saved:"Tweet archived in Docsrc.",
