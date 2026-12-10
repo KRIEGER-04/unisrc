@@ -12,7 +12,7 @@ import sqlite3
 import sys
 from uuid import uuid4
 
-from .acquisition.batch import discover, file_request
+from .acquisition.batch import discover, file_request, load_url_lists
 from .acquisition.dispatch import IMPLEMENTED, UnsupportedProfile, produce, url_profile
 from . import completion
 from .core.intake import acquire
@@ -133,7 +133,9 @@ def parser() -> argparse.ArgumentParser:
     poll.add_argument("--once",action="store_true",required=True)
     poll.add_argument("connector_id",nargs="?")
     save = commands.add_parser("add", aliases=["stage"], help="acquire and add documents, or privately stage inputs")
-    save.add_argument("inputs", nargs="+").completer = completion.files
+    save.add_argument("inputs", nargs="*").completer = completion.files
+    save.add_argument("--from-file", action="append", default=[], metavar="FILE",
+                      help="one HTTP(S) URL per line; - reads stdin; blank/comment lines ignored").completer = completion.files
     profile = save.add_mutually_exclusive_group()
     profile.add_argument("--bookmark", action="store_true")
     profile.add_argument("--profile", default="auto").completer = completion.choices(("auto", "tweet-author", *sorted(IMPLEMENTED)))
@@ -261,6 +263,8 @@ def emit(value: object) -> None:
 
 
 def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int:
+    if not args.inputs:
+        raise ValueError("select at least one input or a nonempty --from-file URL list")
     admission = AdmissionPolicy.STAGE if args.command == "stage" else AdmissionPolicy.AUTO_SAVE
     profile = "bookmark" if args.bookmark else args.profile
     args.inputs = [canonical_publication_url(value) if value.startswith(("pmid:", "doi:")) else value for value in args.inputs]
@@ -644,6 +648,17 @@ def main(argv: list[str] | None = None) -> int:
         completion.autocomplete(command_parser)
     args = command_parser.parse_args(argv)
     try:
+        listed_urls = None
+        if args.command in {"add", "stage"}:
+            if args.from_file:
+                if args.destination is not None:
+                    raise CoreError("URL-list ingestion is a local batch; remote destinations accept one capture")
+                # Read and validate the whole list once, on the invoking CLI.
+                # Send exact URLs rather than a filename or stdin to a running service.
+                listed_urls = load_url_lists(args.from_file, sys.stdin.buffer)
+                args.inputs.extend(listed_urls)
+            if not args.inputs:
+                command_parser.error("select at least one input or a nonempty --from-file URL list")
         if args.command == "completion":
             if args.destination is not None or args.collection is not None:
                 raise CoreError("completion does not select a destination or collection")
@@ -691,6 +706,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.command=="transfer":
                 raise CoreError("stop this installation's service before collection transfer")
             from .server.local import route_cli
+            if listed_urls is not None:
+                return route_cli(args.installation, argv, listed_urls=listed_urls)
             return route_cli(args.installation,argv)
     except (CoreError, ValueError, OSError, sqlite3.Error) as exc:
         print(f"doc: {exc}", file=sys.stderr)
