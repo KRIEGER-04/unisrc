@@ -59,3 +59,8 @@ Record actual passing tests and any limitations as each phase is completed. Depl
 ### Author timeline slice
 
 Reuse the original tweet acquisition and scheduler; no second extractor or database. Normal add/stage infers author timeline from a profile URL; the manual CLI supports multiple author URLs, exact date bounds, bounded page count/cursor resume, explicit Save or Stage, thread/full focal choice, refresh and independent image/video limits. Recurring instance accounts carry media and admission settings; preserve existing frozen-batch transfer semantics. The future third-party conversation-reply adapter must be explicitly bounded and configurable; do not treat replies as part of a complete author timeline. The current implementation supports discovering replies written by the watched author. No LLM or automatic cross-collection rerouting in this slice.
+
+
+### Live acquisition transport regression
+
+Operator's initial macOS end-to-end test failed on a public tweet that the original ingestor could retrieve. The unified transport had replaced original FxTwitter headers and timeout policy, attempted only the first DNS result and discarded underlying errors. Restore the original provider request behavior within the one bounded validated transport: all DNS answers checked before connecting, try valid addresses within the connection budget, preserve TLS/SNI verification, enforce response sizes and deadlines, report safe FxTwitter and oEmbed failure causes. Regression tests exercise synthetic sockets and provider responses rather than private/live user data. Exact cause on the operator's installation remains to be verified by a live retry; do not mark live commissioning complete from mocks.

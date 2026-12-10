@@ -8,6 +8,7 @@ from .retention import require_request, require_cache, require_identity, require
 from subprocess import TimeoutExpired
 from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, produce, request_fingerprint, validate_request
 from .acquisition_group import cached_plan, create_group, finish_group, group_row
+from docsrc.acquisition.network import failure_detail
 
 
 def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt | MultiReceipt | StageReceipt:
@@ -107,7 +108,7 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
         # Reservation exists, but no save command has started. Retrying the
         # identical request is safe; this is an acquisition failure, not an
         # uncertain library write.
-        raise CoreError("retrieval or extraction I/O failed before save") from exc
+        raise CoreError(f"retrieval or extraction I/O failed before save: {failure_detail(exc)}") from exc
     if profile in {"audio", "video"} and acquisition_cache_key(request, profile) != cache_key:
         raise CoreError("configured transcription processor changed before save")
     if isinstance(packet, tuple):

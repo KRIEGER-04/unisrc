@@ -9,7 +9,7 @@ import urllib.error
 from typing import Callable
 from urllib.parse import urlparse, urlsplit, urljoin
 
-from .network import Redirect, clean_url, fetch
+from .network import Redirect, clean_url, fetch, failure_detail
 
 from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key, twitter_key_from_url
 
@@ -40,6 +40,10 @@ def live_http(url: str, *, media: bool = False, retries: int = 2,
     limit = limit if limit is not None else (LIVE_MEDIA_LIMIT if media else LIVE_JSON_LIMIT)
     if retries < 1 or limit < 1:
         raise ValueError('invalid tweet request budget')
+    # Keep the original ingestor's headers and timeout policy. This is still
+    # the single bounded public-address-validated transport, not urllib
+    # proxy/redirect fallback.
+    timeout = 60 if media else 15
     for attempt in range(retries):
         try:
             current = clean_url(url)
@@ -47,7 +51,10 @@ def live_http(url: str, *, media: bool = False, retries: int = 2,
                 live_check_http_url(current, media)
                 try:
                     data = fetch(current, limit, urlsplit(current).hostname or '',
-                                 allow_redirects=True, http_errors=True)
+                                 allow_redirects=True, http_errors=True,
+                                 user_agent="ingest-source/1.0 (local tweet archive)",
+                                 accept="*/*" if media else "application/json",
+                                 timeout=timeout, read_seconds=timeout*3)
                     if not isinstance(data, bytes):
                         raise ValueError('unexpected tweet response')
                     return data
@@ -99,6 +106,7 @@ class LiveTweetFetcher:
         self.responses: list[dict] = []
         self.raw_responses: list[tuple[str, bytes]] = []
         self.media: list[dict] = []
+        self.provider_failures: list[str] = []
 
     def request_json(self, url, retries=2):
         raw = self.transport(url, retries=retries)
@@ -117,9 +125,14 @@ class LiveTweetFetcher:
                 result = self.request_json('https://api.fxtwitter.com' + endpoint + suffix)
                 if result.get('code') == 200:
                     return result
+                code = result.get("code")
+                if code == 429:
+                    raise urllib.error.HTTPError("https://api.fxtwitter.com",429,"rate limited",None,None)
+                self.provider_failures.append(f"API code {code}" if type(code) is int and 100<=code<=599 else "invalid FxTwitter API response")
             except Exception as exc:
                 if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
                     raise  # no translation/fallback loop while rate limited
+                self.provider_failures.append(failure_detail(exc))
         return None
 
     @staticmethod
@@ -208,7 +221,7 @@ class LiveTweetFetcher:
                     record.pop('error', None)
                     return self.embed_local(local, suffix)
                 except Exception as exc:
-                    record['error'] = str(exc)
+                    record['error'] = failure_detail(exc)
         if not selected:
             record["skipped"] = "media_policy"
         if self.remote_embed is not None:
@@ -352,9 +365,13 @@ class LiveTweetFetcher:
         except Exception as exc:
             if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
                 raise ValueError('FxTwitter rate limited; retry later') from exc
-            self.warn(f'warning: FxTwitter failed ({exc}); trying partial oEmbed capture')
+            failures = "; ".join(dict.fromkeys(self.provider_failures[-8:] + [failure_detail(exc)]))
+            self.warn(f"warning: FxTwitter failed ({failures}); trying partial oEmbed capture")
             capture.update(provider='oembed', media_inventory='unavailable')
-            result = self.oembed_data(url, sid)
+            try:
+                result = self.oembed_data(url, sid)
+            except Exception as fallback:
+                raise ValueError(f"Tweet acquisition failed before save: FxTwitter ({failures}); oEmbed ({failure_detail(fallback)})") from fallback
         if not result.get('tweet_text') and not self.media and not any(result.get('thread_texts') or []):
             raise ValueError('API returned neither tweet text nor media')
         result['capture'] = capture
