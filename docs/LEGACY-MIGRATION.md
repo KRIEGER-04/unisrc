@@ -1,0 +1,67 @@
+# Legacy ingest-source migration
+
+**One-way copy; never a move.** The migration targets the old schema supplied by the operator and the source script's actual `reference/.ingest/index.sqlite` and vault layout. It does not invoke the old extractor or the network, write to the legacy DB, remove old files, or directly insert legacy rows into the new registry. Canonical source notes are registered through normal durable Save. Derived author/tag/search indexes are rebuilt by the core.
+
+## Before migration
+
+1. Back up the old vault and any external raw roots, and stop the old ingestor, its Obsidian plugin, and other writers/sync activity while planning and importing. The tool copies the SQLite database into private temporary storage and only opens that copy. It refuses a nonempty WAL or rollback journal rather than silently missing transactions. Provide a consistent checkpointed copy with `--db PATH` if necessary.
+2. Initialize a **new separate Docsrc library**. An isolated subfolder such as OLD_VAULT/Docsrc is permitted and makes new saved notes visible in the same Obsidian vault. The new state/library must not overlap old reference, the old database, Obsidian config or external raw roots. Do not point init at the legacy vault root itself.
+3. Stop any running Docsrc service during migration. Use the same installation and collection for plan and apply. Enable author views after the bulk import, not before.
+
+```sh
+umask 077
+VAULT="/absolute/path/to/old-vault"
+STATE="$HOME/.local/state/docsrc-migrated"
+doc --installation "$STATE" init --library "$VAULT/Docsrc"
+
+doc --installation "$STATE" --collection reference migrate-legacy \
+  --vault "$VAULT" --plan > migration-plan.json
+```
+
+If old books use named external raw roots, include each approved physical directory explicitly: `--raw-root books-external=/absolute/path/to/books` (use the actual old root name from `raw_source_index` / `ingest_files.raw_root`). The built-in vault raw roots follow the old script's category directories. The migration never blindly opens an arbitrary old original_path or follows symlinks.
+
+For inputs above the default 25 MiB artifact / 100 MiB packet admission policy, set the trusted process configuration for both plan and apply, for example `export DOCSRC_MAX_ARTIFACT_MIB=0 DOCSRC_MAX_PACKET_MIB=0`. In-memory and generated Markdown, artifact-count and staging quotas remain applicable.
+
+## Inspect and apply
+
+The report contains source DB SHA-256, counts for all 16 supplied tables, canonical note/identity mappings, exact file digests, per-note warnings, unmatched legacy rows, blockers, target conflicts and a plan digest. Treat it as private: old source paths, historical failure messages, metadata and note-related DB evidence may contain personal information. A dry run writes nothing to either source or target registry.
+
+Review `can_apply`, `issues`, `target_conflicts`, `unmapped`, and all warnings. Existing target identities owned by another request, conflicting status IDs/handles, dangling accepted records and bad raw hashes are not silently overwritten or guessed. Unmapped raw-source-index rows may simply be unprocessed raw files. A missing canonical note is not reconstructed from a guess. You can deliberately use `--allow-partial` in both commands to skip blocked legacy records, but target conflicts still block apply. Keep the report and resolve skipped records separately.
+
+```sh
+DIGEST="$(python3 -c 'import json; print(json.load(open("migration-plan.json"))["digest"])')"
+doc --installation "$STATE" --collection reference migrate-legacy \
+  --vault "$VAULT" --apply --confirm "$DIGEST" > migration-result.json
+```
+
+Use exactly the same root and optional policy flags as the plan. The plan is recomputed; the confirmed digest binds the source snapshot, destination, expected file hashes and packet fingerprints. Every packet is rebuilt and checked before Save, with verified version receipt. The same plan and request IDs resume a partially completed import; changed bytes require a new plan and explicit reconciliation rather than replacing an earlier imported version. A run can commit earlier valid items before a later error; it is resumable, not a single giant SQLite transaction.
+
+### Failed inputs
+
+Legacy failures are reported with their original ledger fields. To retain valid unmatched failed inputs privately as new unacquired retry candidates, add `--stage-failed` to both plan and apply. Screenshot/clipping retries additionally need an explicit `--vision-model` (for example `codex,provider/model`). Nothing is processed until a later review acquisition. Existing staging limits apply. This is not an automatic replay of the old failure counter or a paid model call.
+
+## What is carried forward
+
+| Legacy data | New treatment |
+|---|---|
+| ingest_files and raw_source_index | Exact original bytes with verified old digest; relevant original ledger/index rows kept as evidence. |
+| tweet_note_index, tweet_catalog | Canonical archived tweet body; native status ID when consistent, otherwise provisional screenshot identity. |
+| tweets, tweet_sources, tweet_screenshot_duplicates, tweet_source_links, tweet_evidence | Exact associated rows, original screenshots, supported extraction-cache JSON and conservative date/author evidence. |
+| tweet_live_captures, tweet_capture_refs | Exact content-addressed JSON captures, ID/hash validation, available referenced media. |
+| tweet_aliases | One canonical source; exact available alias note bytes retained as evidence, not silently discarded. |
+| author_source_index, note_tags | Preserve metadata, source dates and tags; use the old index attribution if note author is missing. Legacy resolution methods/confidence remain in the evidence. |
+| tweet_registry_meta | Private report; derived registry metadata not copied into the new schema. |
+
+Exact legacy note bytes (including unrecognized frontmatter) are retained as a separate `legacy_note` artifact. Canonical rendered Markdown uses the preserved body, with resolved direct local asset links rebased to owned new artifacts. Legacy extraction metadata remains `legacy_registry` evidence. Old data is not presented as freshly verified live provider retrieval. Historical acquisition times are used when timezone-qualified; unknown publication dates remain unknown, particularly screenshot dates lacking visible year evidence.
+
+Limits: old generated author/year pages are rebuilt rather than imported as sources; direct legacy section files and their original bytes are retained but nested section/cross-note links may need reconciliation. Missing/ambiguous linked attachments are reported; unindexed arbitrary personal notes, unreferenced raw files and orphan accepted records are not silently imported. The legacy database remains the authoritative evidence for anything not admitted. The tool is tested against the supplied schema, not the operator's actual DB or full vault (neither was provided).
+
+## Verify before cutover
+
+```sh
+doc --installation "$STATE" --collection reference doctor --deep
+doc --installation "$STATE" --collection reference library list
+doc --installation "$STATE" --collection reference library views
+```
+
+Compare result receipts and original inventory, inspect representative tweets (including aliases and screenshots), documents, books, transcripts and attachments, and resolve any reported missing links/records. Configure the renamed Obsidian plugin against this installation and test paste, Save, Stage, duplicate/retry and server/mobile use. Do not retire the old data or plugin installation until the operator explicitly approves. This is separate from Docsrc's same-schema collection transfer and is not a backup/restore implementation.
