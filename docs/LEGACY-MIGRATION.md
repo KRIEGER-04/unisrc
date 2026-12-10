@@ -33,6 +33,42 @@ Or install that branch using the [GitHub uv tool workflow](../README.md#currentl
 
 Every CLI `migrate-legacy --apply` automatically takes a fresh complete before/after inventory, attempts the post-check even if migration fails, and refuses to report successful migration if the original reference tree changed or the scan was incomplete. It prints the external audit directory on stderr and records paths in the successful migration result. Use `--baseline "$AUDIT/before.json"` to fence apply against your earlier manually captured state and `--audit-dir "$AUDIT/apply"` to choose a **new** external report directory rather than the automatic temporary one. Strict comparison is intentional for the current non-destructive copy importer. The requested vault-root in-place upgrade remains a separate migration change: do not interpret this audit feature as support for modifying existing canonical paths.
 
+## Optional pre-migration filename cleanup (in the existing vault)
+
+Old X/Twitter embed versions could save a post under a filename containing a literal newline or tab. These are legal POSIX filenames, but awkward in Obsidian links and shell tools. The migrator reads them without rejecting the corpus. To clean them up in place, use the separate, explicitly authorized preparation phase below. This does not require an initialized Docsrc installation, and does not adopt the vault or relocate its root-level reference folder.
+
+Stop Obsidian, the old ingestor, the new Docsrc service, and sync/other writers. Back up the vault, including ignored files. Take the full-corpus baseline above. Close and checkpoint the old SQLite database so there are no WAL, SHM or rollback-journal sidecars. Run:
+
+```sh
+doc migrate-legacy --vault "$VAULT" --normalize-paths --plan \
+  --baseline "$AUDIT/before.json" --audit-dir "$AUDIT/path-cleanup" \
+  > "$AUDIT/path-cleanup-plan.json"
+jq '{can_apply, issues, renames, registry_updates, edits: [.edits[] | {path,kind,links}]}' \
+  "$AUDIT/path-cleanup-plan.json"
+```
+
+The planner operates on legacy reference Markdown filenames with control characters or Unicode line separators: replace those characters with spaces and collapse whitespace, without changing case or ordinary filenames. It blocks collisions (including Unicode/case-folded collisions), malformed directories/non-note evidence filenames, unsafe Obsidian targets, and ambiguous recognized backlinks. It never renames raw sources/captures or rewrites their bytes. Existing file paths must be real regular files. The plan records every rename, exact old/new file hashes, prepared link/registry replacements, and recovery copies in the private external directory. The original database is never opened by the planner; path-column updates are prepared on an integrity-checked copy. All legacy SQL row data other than the affected path fields is retained.
+
+Inspect the plan, then confirm exactly that digest. This operation deliberately changes the original legacy vault, unlike the ordinary copy importer. Markdown backlinks to renamed notes (including recognized relative/short/extensionless wikilinks and encoded inline Markdown links in ordinary notes elsewhere in the vault) are repaired, preserving the displayed label/anchor. Code blocks and inline code, immutable raw evidence, symlinked paths, plugin configuration, nested Docsrc libraries and non-Markdown link formats are not rewritten; review unsupported link formats such as canvas nodes and Obsidian bookmarks before cutover. User-created note names and folder casing are unchanged. No other text is rewritten.
+
+```sh
+DIGEST="$(jq -r .digest "$AUDIT/path-cleanup-plan.json")"
+doc migrate-legacy --vault "$VAULT" --normalize-paths --apply \
+  --audit-dir "$AUDIT/path-cleanup" --confirm "$DIGEST"
+```
+
+Apply verifies the plan, source and payload hashes before writing; publishes cleaned filenames without overwriting destinations, changes only planned link/index bytes, verifies the complete reference tree and checks changed external backlink notes. It retains recovery copies, not a full vault backup. If interrupted, stop all writers and rerun the same confirmed apply: only a mixture of the approved old/new states is accepted, and an unexpected change requires manual reconciliation. Keep the private plan directory until the full upgrade has been verified.
+
+Audit against your **original** baseline and approved plan (not an unconditional rename exclusion):
+
+```sh
+doc corpus-audit verify "$AUDIT/before.json" \
+  --cleanup-plan "$AUDIT/path-cleanup/plan.json" \
+  --allow-additions --audit-dir "$AUDIT/post-cleanup"
+```
+
+The audit reports approved renames and exact approved before/after edits separately. An arbitrary new path with equal content is not an approved rename; missing destinations, duplicate old names, altered bodies and unrelated modifications/deletions still fail. The audit remains scoped to reference; apply separately checks the planned backlink edits outside it. For a subsequent ordinary migration, use the cleanup result's after snapshot as `--baseline`, or specify the original baseline and `--cleanup-plan "$AUDIT/path-cleanup/plan.json"`. This preserves the chain from the original corpus. The in-place Docsrc registry adoption is still pending; do not confuse this filename repair with full migration.
+
 ## Before migration
 
 1. Back up the old vault and any external raw roots, and stop the old ingestor, its Obsidian plugin, and other writers/sync activity while planning and importing. The tool copies the SQLite database into private temporary storage and only opens that copy. It refuses a nonempty WAL or rollback journal rather than silently missing transactions. Provide a consistent checkpointed copy with `--db PATH` if necessary.
