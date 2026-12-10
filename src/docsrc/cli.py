@@ -59,6 +59,14 @@ def parser() -> argparse.ArgumentParser:
     prepare_model.add_argument("--yes", action="store_true", help="authorize the approximately 1.61 GB model download without prompting")
     from .core.corpus_audit import configure as configure_corpus_audit
     configure_corpus_audit(commands.add_parser("corpus-audit", help="read-only full reference tree snapshots and integrity comparison"))
+    backup = commands.add_parser("backup", help="save a verified registry checkpoint into the existing vault")
+    backup_actions = backup.add_subparsers(dest="backup_action")
+    backup_verify = backup_actions.add_parser("verify", help="verify a saved checkpoint against its corpus without a live registry")
+    backup_restore = backup_actions.add_parser("restore", help="restore a verified checkpoint into a new private installation")
+    for action in (backup_verify,backup_restore):
+        action.add_argument("--vault",type=Path,required=True)
+        action.add_argument("--private-state",type=Path,help="separate backup containing any required private staging payloads")
+    backup_restore.add_argument("--confirm",required=True,metavar="CHECKPOINT_DIGEST")
     migration = commands.add_parser("migrate-legacy",help="offline non-destructive migration of legacy ingest-source vault")
     migration.add_argument("--vault",type=Path,required=True)
     migration.add_argument("--db",type=Path,help="explicit legacy SQLite snapshot; default VAULT/reference/.ingest/index.sqlite")
@@ -570,6 +578,12 @@ def execute(library: Library, args: argparse.Namespace) -> int:
     if args.command not in {"migrate-legacy", "status", "doctor"}:
         from .core.installation import require_migration_ready
         require_migration_ready(installation)
+    if args.command == "backup":
+        if args.collection is not None or args.destination is not None or args.backup_action is not None:
+            raise CoreError("backup creates an installation-wide offline checkpoint")
+        from .core.checkpoint import create
+        emit(create(library))
+        return 0
     if args.command == "collections":
         if args.collection is not None:
             raise CoreError("collections is an installation-wide command")
@@ -850,6 +864,18 @@ def main(argv: list[str] | None = None) -> int:
                 report=legacy_path_cleanup.plan(args.vault,directory=args.audit_dir,baseline=args.baseline)
             emit(report)
             return int(not report.get("can_apply",report.get("ok",False)))
+        if args.command == "backup":
+            if args.destination is not None or args.collection is not None:
+                raise ValueError("backup operates on the complete local installation, not a collection or remote destination")
+            if args.backup_action=="verify":
+                from .core.checkpoint import verify_checkpoint
+                report,_=verify_checkpoint(args.vault,private_state=args.private_state)
+                emit(report)
+                return int(not report["ok"])
+            if args.backup_action=="restore":
+                from .core.checkpoint import restore
+                emit(restore(args.vault,args.installation,confirm=args.confirm,private_state=args.private_state))
+                return 0
         if args.command == "corpus-audit":
             if args.destination is not None or args.collection is not None:
                 raise ValueError("corpus-audit is independent of installation, collection and destination")
@@ -926,8 +952,8 @@ def main(argv: list[str] | None = None) -> int:
                 with model_download_consent(lambda: _approve_model_download(getattr(args, "download_model", False))):
                     return execute(Library(installation,db),args)
         except WriterActive:
-            if args.command in {"transfer","migrate-legacy"}:
-                raise CoreError("stop this installation's service before offline transfer or legacy migration")
+            if args.command in {"transfer","migrate-legacy","backup"}:
+                raise CoreError("stop this installation's service before offline transfer, legacy migration or checkpoint")
             from .server.local import route_cli
             if listed_urls is not None:
                 return route_cli(args.installation, argv, listed_urls=listed_urls)
