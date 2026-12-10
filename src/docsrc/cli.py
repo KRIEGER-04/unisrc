@@ -145,7 +145,7 @@ def parser() -> argparse.ArgumentParser:
     save.add_argument("--preserve-layout", action="store_true", help="preserve PDF layout instead of prose reflow")
     save.add_argument("--page-markers", action="store_true", help="use explicit PDF page headings")
     save.add_argument("--sections", action="store_true", help="generate owned section Markdown from source structure")
-    save.add_argument("--vision-model", help="explicitly authorize one hosted OpenRouter call per semantic image, using provider/model")
+    save.add_argument("--vision-model", help="authorize one hosted call per listed OpenRouter model (provider/model or up to three comma-separated models)")
     save.add_argument("--language", help="YouTube caption language or local Whisper language (auto by default)")
     save.add_argument("--transcription-model", help="name of the locally configured Whisper model")
     save.add_argument("--continuous-context", action="store_true", help="condition Whisper windows on previous text")
