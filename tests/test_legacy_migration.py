@@ -204,6 +204,59 @@ class MigrationTest(unittest.TestCase):
             self.assertTrue(any("photo.png" in p.read_text() for p in (self.vault/"reference"/"_authors").rglob("*.md")))
             self.assertEqual((self.vault/"reference/views/authors/old.md").read_bytes(),b"legacy generated page")
 
+    def test_in_place_recovers_moved_raw_and_capture_bytes_without_rewriting_legacy_paths(self):
+        from docsrc.core.corpus_audit import snapshot,compare
+        doc,note,raw=self.document()
+        tweet,tw,cap=self.tweet()
+        original=self.vault/"reference/documents/raw/paper.pdf"
+        backup=self.vault/"reference/.ingest/backups/documents/old-paper.pdf"
+        backup.parent.mkdir(parents=True)
+        original.rename(backup)
+        old=self.vault/"reference/tweets/raw/shot.png"
+        moved=old.with_name("renamed-shot.png")
+        old.rename(moved)
+        original_capture=next((self.vault/"reference/tweets/raw").glob("live-*.json"))
+        new_capture=original_capture.with_name("renamed-capture.json")
+        original_capture.rename(new_capture)
+        self.use_vault_root()
+        before=snapshot(self.vault)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            opts={"vault":self.vault,"in_place":True}
+            plan=migrate(lib,LOCAL_OWNER,"reference",**opts)
+            self.assertTrue(plan["can_apply"],plan["issues"])
+            recovered=[x for entry in plan["entries"] for x in entry.get("recovered_evidence",[])]
+            self.assertEqual({x["sha256"] for x in recovered},{digest(raw),digest(PNG+b"shot"),digest(cap)})
+            applied=migrate(lib,LOCAL_OWNER,"reference",**opts,apply=True,confirm=plan["digest"])
+            self.assertTrue(applied["migration_complete"])
+            d=next(x for x in applied["imported"] if x["legacy_note"]==doc)
+            t=next(x for x in applied["imported"] if x["legacy_note"]==tweet)
+            self.assertTrue(next(a["path"] for a in lib._artifacts(d["version_id"]) if a["role"]=="original").startswith(".docsrc/assets/"))
+            self.assertEqual(next(a["path"] for a in lib._artifacts(t["version_id"]) if a["role"]=="original"),moved.relative_to(self.vault).as_posix())
+            self.assertEqual(next(a["path"] for a in lib._artifacts(t["version_id"]) if a["role"]=="legacy_capture"),new_capture.relative_to(self.vault).as_posix())
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,d["source_id"]),note)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,t["source_id"]),tw)
+        self.assertTrue(compare(before,snapshot(self.vault))["ok"])
+
+    def test_missing_evidence_reports_hash_and_never_masks_a_present_mismatch(self):
+        doc,note,raw=self.document()
+        original=self.vault/"reference/documents/raw/paper.pdf"
+        original.unlink()
+        self.use_vault_root()
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            opts={"vault":self.vault,"in_place":True}
+            plan=migrate(lib,LOCAL_OWNER,"reference",**opts)
+            self.assertFalse(plan["can_apply"])
+            self.assertIn("missing legacy evidence",str(plan["issues"]))
+            self.assertIn(digest(raw),str(plan["issues"]))
+            self.write("reference/documents/raw/renamed.pdf",raw)
+            original.write_bytes(b"wrong original bytes")
+            plan=migrate(lib,LOCAL_OWNER,"reference",**opts)
+            self.assertFalse(plan["can_apply"])
+            self.assertIn("hash differs",str(plan["issues"]))
+            self.assertEqual(lib.list(LOCAL_OWNER),[])
+
     def test_in_place_cli_checks_audit_and_refuses_changed_plan(self):
         from docsrc.core.corpus_audit import snapshot,write_json
         doc,note,_=self.document()
