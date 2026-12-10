@@ -42,7 +42,7 @@ PATH_FIELDS = {
 LINKS = re.compile(
     r"(?P<fence>^[ \t]{0,3}(?P<marker>\x60{3,}|~{3,})[^\n]*\n"
     r"[\s\S]*?(?:^[ \t]{0,3}(?P=marker)[ \t]*(?:\r?\n|$)|\Z))"
-    r"|(?P<code>(?P<ticks>\x60+)[^\n]*?(?P=ticks))"
+    r"|(?P<code>(?P<ticks>\x60+)[\s\S]*?(?P=ticks)(?!\x60))"
     r"|(?P<wiki>!?\[\[(?P<wikitarget>[^|\]]+)(?P<alias>\|[^\]]*)?\]\])"
     r"|(?P<md>(?P<lead>!?\[[^\]\n]*\]\()(?P<target><[^>]*>|(?:[^()\[\]<>]|\([^()]*\))*?)\))",
     re.M,
