@@ -123,6 +123,112 @@ class MigrationTest(unittest.TestCase):
         after={str(p.relative_to(self.vault)):digest(p.read_bytes()) for p in (self.vault/"reference").rglob("*") if p.is_file()}
         self.assertEqual(before,after)
 
+    def use_vault_root(self):
+        # The copy-import fixtures have an empty nested test installation.
+        # Remove only that disposable fixture before binding the actual vault.
+        import shutil
+        shutil.rmtree(self.library)
+        self.state=self.root/"adopted-state"
+        self.library=self.vault
+        initialize(self.state,self.vault)
+
+    def test_in_place_adoption_keeps_paths_bytes_dedup_and_revision_history(self):
+        from docsrc.core.corpus_audit import snapshot,compare
+        from docsrc.core.representation import read_packet
+        from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
+        from docsrc.core.deletion import plan_delete
+        from docsrc.core.models import AcquisitionRequest
+        from docsrc.core.author_views import refresh
+        doc,note,raw=self.document()
+        tweet,tw,cap=self.tweet()
+        self.write("reference/.ingest/backups/tweets/old\nbackup.md",b"historical backup")
+        self.write("reference/views/authors/old.md",b"legacy generated page")
+        self.write("reference/documents/raw/unassociated.pdf",b"unindexed raw input")
+        personal=self.write("Personal Folder/Note.md",("[["+doc+"]]\n").encode())
+        self.use_vault_root()
+        before=snapshot(self.vault)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            opts={"vault":self.vault,"in_place":True}
+            plan=migrate(lib,LOCAL_OWNER,"reference",**opts)
+            self.assertTrue(plan["can_apply"],plan["issues"])
+            self.assertEqual(plan["mode"],"in_place")
+            self.assertEqual(len(plan["entries"]),2)
+            self.assertTrue(compare(before,snapshot(self.vault))["ok"])
+            self.assertEqual(plan["reference_inventory"]["counts"]["legacy_generated_view"],1)
+            self.assertEqual(plan["reference_inventory"]["counts"]["retained_unassociated_raw_or_sidecar"],1)
+            result=migrate(lib,LOCAL_OWNER,"reference",**opts,apply=True,confirm=plan["digest"])
+            self.assertTrue(result["migration_complete"])
+            self.assertEqual(result["verification"]["active_sources"],2)
+            self.assertEqual(result["verification"]["legacy_state_artifact_paths"],[])
+            self.assertEqual(Path(result["legacy_database_archive"]["path"]).read_bytes(),self.dbpath.read_bytes())
+            self.assertTrue(compare(before,snapshot(self.vault))["ok"])
+            self.assertEqual(personal.read_bytes(),("[["+doc+"]]\n").encode())
+            replay=migrate(lib,LOCAL_OWNER,"reference",**opts,apply=True,confirm=plan["digest"])
+            self.assertEqual(result["imported"],replay["imported"])
+            by_note={r["legacy_note"]:r for r in result["imported"]}
+            d=by_note[doc];t=by_note[tweet]
+            self.assertEqual(d["markdown_path"],doc)
+            self.assertEqual(t["markdown_path"],tweet)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,d["source_id"]),note)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,t["source_id"]),tw)
+            paths={a["role"]:a["path"] for a in lib._artifacts(d["version_id"])}
+            self.assertEqual(paths["original"],"reference/documents/raw/paper.pdf")
+            self.assertNotIn("legacy_note",paths)
+            self.assertIn("docsrc-asset:"+digest(raw),read_packet(lib,d["source_id"],d["version_id"]).markdown.decode())
+            tpaths={a["role"]:a["path"] for a in lib._artifacts(t["version_id"])}
+            self.assertEqual(tpaths["media"],"reference/tweets/assets/photo.png")
+            self.assertEqual(tpaths["legacy_alias"],"reference/tweets/posts/alias.md")
+            self.assertTrue(tpaths["legacy_capture"].startswith("reference/tweets/raw/"))
+            with patch("docsrc.core.intake.produce",side_effect=AssertionError("already-adopted tweet should not refetch")):
+                dupe=acquire(lib,LOCAL_OWNER,IntakeRequest("adopted-tweet-reuse","reference",AdmissionPolicy.AUTO_SAVE,
+                                                           AcquisitionRequest(URL,profile="tweet")))
+                self.assertEqual(dupe.status,"duplicate")
+                self.assertEqual(dupe.source_id,t["source_id"])
+                result=local_embed(lib,LOCAL_OWNER,"reference",URL,action="save",request_id="adopted-embed",
+                                   expected_installation=i.id,media="all",vault=self.vault,note="Personal Folder/Note.md")
+                self.assertEqual(result["vault_path"],tweet)
+                self.assertIn("../reference/tweets/assets/photo.png",result["markdown"])
+            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0],2)
+            # Explicit edits use native versioning but do not move the note.
+            edit=correct_metadata(lib,LOCAL_OWNER,MetadataEdit(d["source_id"],d["version_id"],"adopted-edit",title="Updated title"))
+            self.assertEqual(edit.markdown_path,doc)
+            self.assertIn(b'Updated title',(self.vault/doc).read_bytes())
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,d["source_id"],version_id=d["version_id"]),note)
+            self.assertEqual(next(a["path"] for a in lib._artifacts(edit.version_id) if a["role"]=="original"),
+                             "reference/documents/raw/paper.pdf")
+            self.assertIn("Updated title",read_packet(lib,d["source_id"],edit.version_id).metadata.title)
+            self.assertTrue(plan_delete(lib,LOCAL_OWNER,d["source_id"])["can_delete"])
+            pages=refresh(lib,"reference",enable=True)
+            self.assertTrue(pages["enabled"])
+            self.assertTrue(any("photo.png" in p.read_text() for p in (self.vault/"reference"/"_authors").rglob("*.md")))
+            self.assertEqual((self.vault/"reference/views/authors/old.md").read_bytes(),b"legacy generated page")
+
+    def test_in_place_cli_checks_audit_and_refuses_changed_plan(self):
+        from docsrc.core.corpus_audit import snapshot,write_json
+        doc,note,_=self.document()
+        self.use_vault_root()
+        before=snapshot(self.vault)
+        baseline=write_json(self.root/"baseline.json",before,self.vault)
+        cmd=[sys.executable,"-m","docsrc","--installation",str(self.state),"migrate-legacy",
+             "--vault",str(self.vault),"--in-place"]
+        run=subprocess.run(cmd+["--plan"],capture_output=True,text=True)
+        self.assertEqual(run.returncode,0,run.stderr)
+        plan=json.loads(run.stdout)
+        self.write("reference/.ignored-by-git",b"unexpected addition")
+        rejected=subprocess.run(cmd+["--apply","--confirm",plan["digest"],"--baseline",str(baseline),
+                                     "--audit-dir",str(self.root/"blocked-audit")],capture_output=True,text=True)
+        self.assertNotEqual(rejected.returncode,0)
+        (self.vault/"reference/.ignored-by-git").unlink()
+        run=subprocess.run(cmd+["--apply","--confirm",plan["digest"],"--baseline",str(baseline),
+                                "--audit-dir",str(self.root/"adopt-audit")],capture_output=True,text=True)
+        self.assertEqual(run.returncode,0,run.stderr)
+        result=json.loads(run.stdout)
+        self.assertTrue(result["migration_complete"])
+        self.assertTrue(result["reference_audit"]["ok"])
+        self.assertEqual(result["reference_audit"]["counts"],{"added":0,"removed":0,"modified":0})
+        self.assertEqual((self.vault/doc).read_bytes(),note)
+
     def test_multiline_unicode_legacy_tweet_and_extensionless_catalog(self):
         rel,note,_=self.tweet()
         renamed="reference/tweets/posts/Bala 🧤 - the ledger story just got 10x worse\nit's not just (1).md"
