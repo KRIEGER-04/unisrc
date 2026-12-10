@@ -179,6 +179,7 @@ def _quiescent(library: Library, collections: list[str]) -> None:
         ("SELECT 1 FROM save_intents", "unfinished save intent"),
         ("SELECT 1 FROM replacement_cleanup", "unfinished replacement cleanup"),
         ("SELECT 1 FROM review_requests WHERE status='pending'", "unfinished review"),
+        ("SELECT 1 FROM semantic_jobs WHERE state='running'", "settle running semantic batches before checkpoint"),
         ("SELECT 1 FROM sources WHERE visibility='deleting'", "unfinished source deletion"),
         ("SELECT 1 FROM collection_transfers", "collection transfer state cannot be cloned into a checkpoint"),
         ("SELECT 1 FROM connector_runtime WHERE lease_until IS NOT NULL", "unfinished connector lease"),

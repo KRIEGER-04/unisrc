@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -90,6 +90,84 @@ CREATE TRIGGER IF NOT EXISTS catalog_keywords_delete AFTER DELETE ON library_cat
 BEGIN
     DELETE FROM library_keywords WHERE rowid=OLD.rowid;
 END;
+
+-- Semantic organization is independent of accepted versions and delivery.
+CREATE TABLE IF NOT EXISTS semantic_taxonomies (
+    collection TEXT PRIMARY KEY REFERENCES collections(id),
+    revision INTEGER NOT NULL CHECK (revision > 0)
+);
+CREATE TABLE IF NOT EXISTS semantic_topics (
+    collection TEXT NOT NULL REFERENCES semantic_taxonomies(collection),
+    id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    label TEXT NOT NULL,
+    description TEXT NOT NULL,
+    aliases TEXT NOT NULL,
+    PRIMARY KEY (collection,id),
+    UNIQUE (collection,path)
+);
+CREATE TABLE IF NOT EXISTS semantic_jobs (
+    collection TEXT NOT NULL REFERENCES semantic_taxonomies(collection),
+    id TEXT NOT NULL,
+    taxonomy_revision INTEGER NOT NULL CHECK (taxonomy_revision > 0),
+    model TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('running','succeeded','failed','cancelled')),
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    error_code TEXT CHECK (error_code IN ('provider_error','invalid_response','budget_exceeded',
+        'interrupted','operator_cancelled','source_changed')),
+    PRIMARY KEY (collection,id),
+    CHECK ((state='running') = (finished_at IS NULL)),
+    CHECK ((state IN ('failed','cancelled')) = (error_code IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS semantic_one_running_job
+    ON semantic_jobs(collection) WHERE state='running';
+CREATE TABLE IF NOT EXISTS semantic_job_items (
+    collection TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    PRIMARY KEY (collection,job_id,source_id),
+    UNIQUE (collection,job_id,ordinal),
+    FOREIGN KEY (collection,job_id) REFERENCES semantic_jobs(collection,id) ON DELETE CASCADE,
+    FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id) ON DELETE CASCADE,
+    FOREIGN KEY (source_id,version_id) REFERENCES versions(source_id,id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS semantic_jobs_by_source ON semantic_job_items(collection,source_id,job_id);
+CREATE TABLE IF NOT EXISTS semantic_classifications (
+    collection TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    PRIMARY KEY (collection,source_id),
+    FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id) ON DELETE CASCADE,
+    FOREIGN KEY (source_id,version_id) REFERENCES versions(source_id,id) ON DELETE CASCADE,
+    FOREIGN KEY (collection,job_id) REFERENCES semantic_jobs(collection,id)
+);
+CREATE TABLE IF NOT EXISTS semantic_topic_assignments (
+    collection TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    topic_id TEXT NOT NULL,
+    PRIMARY KEY (collection,source_id,topic_id),
+    FOREIGN KEY (collection,source_id) REFERENCES semantic_classifications(collection,source_id) ON DELETE CASCADE,
+    FOREIGN KEY (collection,topic_id) REFERENCES semantic_topics(collection,id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS semantic_topic_lookup ON semantic_topic_assignments(collection,topic_id,source_id);
+CREATE TRIGGER IF NOT EXISTS semantic_source_changed
+AFTER UPDATE OF current_version_id,visibility ON sources
+WHEN OLD.current_version_id IS NOT NEW.current_version_id OR NEW.visibility<>'active'
+BEGIN
+    -- Cancel uncertain in-flight results before they can enter the index.
+    UPDATE semantic_jobs SET state='cancelled',error_code='source_changed',
+        finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    WHERE collection=NEW.collection AND state='running' AND id IN (
+        SELECT job_id FROM semantic_job_items WHERE collection=NEW.collection AND source_id=NEW.id
+    );
+    DELETE FROM semantic_classifications WHERE collection=NEW.collection AND source_id=NEW.id;
+END;
+
 CREATE TABLE IF NOT EXISTS path_tag_vocabulary (
     collection TEXT NOT NULL REFERENCES collections(id),
     tag TEXT NOT NULL,

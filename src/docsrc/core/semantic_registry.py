@@ -1,0 +1,257 @@
+"""Collection-owned semantic state, with no file writes or provider calls.
+
+The trusted installation writer owns mutations. The later indexing adapter must
+verify accepted Markdown and enforce provider consent/budgets before inference.
+A running job survives an uncertain restart; it is never implicitly retried.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import re
+import sqlite3
+from uuid import uuid4
+
+from .collections import require_collection_writable
+from .commands import Actor, Conflict, CoreError
+from .semantic import Classification, Taxonomy, Topic, validate_batch
+
+MAX_TOPICS = 2048
+MAX_BATCH = 128
+_ID = re.compile(r"[0-9a-f]{32}\Z")
+_FAILURES = frozenset({"provider_error", "invalid_response", "budget_exceeded", "interrupted"})
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+@dataclass(frozen=True)
+class Batch:
+    id: str
+    collection: str
+    taxonomy_revision: int
+    model: str
+    version_ids: tuple[str, ...]
+
+
+class SemanticRegistry:
+    def __init__(self, db: sqlite3.Connection):
+        self.db = db
+
+    def _write(self, actor: Actor, collection: str) -> None:
+        actor.require(collection, save=True)
+        if not actor.can_manage_identity:
+            raise CoreError("semantic index management is not authorized")
+        require_collection_writable(self.db, collection)
+
+    def taxonomy(self, actor: Actor, collection: str) -> tuple[int, Taxonomy]:
+        actor.require(collection)
+        state = self.db.execute("SELECT revision FROM semantic_taxonomies WHERE collection=?",
+                                (collection,)).fetchone()
+        topics = tuple(Topic(r["id"], r["path"], r["label"], r["description"], tuple(json.loads(r["aliases"])))
+                       for r in self.db.execute("SELECT * FROM semantic_topics WHERE collection=? ORDER BY path",
+                                                (collection,)))
+        return (state[0] if state else 0), Taxonomy(topics)
+
+    def replace_taxonomy(self, actor: Actor, collection: str, expected_revision: int,
+                         taxonomy: Taxonomy, *, merges: dict[str, str] | None = None) -> int:
+        """Apply an explicit consolidation without reclassifying retained IDs.
+
+        Every removed topic with assignments needs a declared replacement.
+        The writer fences taxonomy changes while a model batch is in flight.
+        """
+        self._write(actor, collection)
+        if len(taxonomy.by_id) > MAX_TOPICS:
+            raise ValueError("taxonomy exceeds topic budget")
+        # Reconstruct from the immutable topic values rather than trusting
+        # mutable lookup dictionaries on a caller-supplied Taxonomy instance.
+        taxonomy = Taxonomy(tuple(taxonomy.by_id.values()))
+        revision, old = self.taxonomy(actor, collection)
+        if revision != expected_revision:
+            raise Conflict("taxonomy changed; reload before editing")
+        merges = dict(merges or {})
+        removed = set(old.by_id) - set(taxonomy.by_id)
+        if any(source not in removed or target not in taxonomy.by_id for source, target in merges.items()):
+            raise ValueError("merge must map a removed topic to a retained or new topic")
+        if revision and old.by_id == taxonomy.by_id and not merges:
+            return revision
+        if self.db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
+                           (collection,)).fetchone():
+            raise Conflict("settle the running semantic batch before changing taxonomy")
+        for topic_id in removed - set(merges):
+            if self.db.execute("SELECT 1 FROM semantic_topic_assignments WHERE collection=? AND topic_id=? LIMIT 1",
+                               (collection, topic_id)).fetchone():
+                raise Conflict("assigned topic needs an explicit merge target")
+        with self.db:
+            self.db.execute("""INSERT INTO semantic_taxonomies(collection,revision) VALUES (?,?)
+                ON CONFLICT(collection) DO UPDATE SET revision=excluded.revision""", (collection, revision + 1))
+            # Temporary paths cannot be valid public topic paths. This permits
+            # renames/swaps without deleting or copying retained memberships.
+            self.db.execute("UPDATE semantic_topics SET path='__semantic_tmp__/' || id WHERE collection=?",
+                            (collection,))
+            for topic in taxonomy.by_id.values():
+                self.db.execute("""INSERT INTO semantic_topics VALUES (?,?,?,?,?,?)
+                    ON CONFLICT(collection,id) DO UPDATE SET path=excluded.path,label=excluded.label,
+                    description=excluded.description,aliases=excluded.aliases""",
+                    (collection, topic.id, topic.path, topic.label, topic.description, _json(topic.aliases)))
+            for source, target in sorted(merges.items()):
+                self.db.execute("""INSERT OR IGNORE INTO semantic_topic_assignments(collection,source_id,topic_id)
+                    SELECT collection,source_id,? FROM semantic_topic_assignments
+                    WHERE collection=? AND topic_id=?""", (target, collection, source))
+            self.db.executemany("DELETE FROM semantic_topics WHERE collection=? AND id=?",
+                                ((collection, topic_id) for topic_id in sorted(removed)))
+        return revision + 1
+
+    def claim(self, actor: Actor, collection: str, expected_revision: int,
+              version_ids: tuple[str, ...], model: str, *, refresh: bool = False) -> Batch:
+        """Durably claim an exact bounded set before any external model call."""
+        self._write(actor, collection)
+        if (not isinstance(version_ids, tuple) or not 1 <= len(version_ids) <= MAX_BATCH
+                or any(not isinstance(v, str) or not _ID.fullmatch(v) for v in version_ids)
+                or len(set(version_ids)) != len(version_ids)):
+            raise ValueError("invalid semantic batch version selection")
+        if (not isinstance(model, str) or not model.strip() or len(model.encode()) > 256
+                or any(ord(c) < 32 or ord(c) == 127 for c in model)):
+            raise ValueError("invalid model identifier")
+        revision, _ = self.taxonomy(actor, collection)
+        if not revision or revision != expected_revision:
+            raise Conflict("initialize or reload the taxonomy before claiming a batch")
+        if self.db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
+                           (collection,)).fetchone():
+            raise Conflict("a semantic batch is already running; settle it explicitly")
+        items = []
+        for ordinal, version_id in enumerate(version_ids):
+            source = self.db.execute("""SELECT id FROM sources
+                WHERE collection=? AND current_version_id=? AND visibility='active'""",
+                (collection, version_id)).fetchone()
+            if source is None:
+                raise Conflict("source version is no longer active in this collection")
+            if not refresh and self.db.execute("""SELECT 1 FROM semantic_classifications
+                WHERE collection=? AND source_id=? AND version_id=?""",
+                (collection, source["id"], version_id)).fetchone():
+                raise Conflict("source already indexed; refresh must be explicit")
+            items.append((source["id"], version_id, ordinal))
+        batch = Batch(uuid4().hex, collection, revision, model.strip(), version_ids)
+        with self.db:
+            self.db.execute("""INSERT INTO semantic_jobs
+                (collection,id,taxonomy_revision,model,state,created_at) VALUES (?,?,?,?,'running',?)""",
+                (collection, batch.id, revision, batch.model, _now()))
+            self.db.executemany("INSERT INTO semantic_job_items VALUES (?,?,?,?,?)",
+                                ((collection, batch.id, *item) for item in items))
+        return batch
+
+    def _running(self, collection: str, job_id: str):
+        job = self.db.execute("SELECT * FROM semantic_jobs WHERE collection=? AND id=?",
+                              (collection, job_id)).fetchone()
+        if job is None or job["state"] != "running":
+            raise Conflict("semantic batch is not running")
+        return job
+
+    def complete(self, actor: Actor, collection: str, job_id: str, response: object) -> int:
+        """Validate the complete response and publish all memberships atomically.
+
+        This commits registry metadata only; accepted artifact hashes, source
+        versions, Markdown and consumer delivery are intentionally untouched.
+        """
+        self._write(actor, collection)
+        job = self._running(collection, job_id)
+        revision, taxonomy = self.taxonomy(actor, collection)
+        if job["taxonomy_revision"] != revision:
+            raise Conflict("taxonomy changed during semantic batch")
+        items = self.db.execute("""SELECT i.source_id,i.version_id,s.current_version_id,s.visibility
+            FROM semantic_job_items i JOIN sources s ON (s.collection,s.id)=(i.collection,i.source_id)
+            WHERE i.collection=? AND i.job_id=? ORDER BY i.ordinal""", (collection, job_id)).fetchall()
+        if not items or any(r["visibility"] != "active" or r["current_version_id"] != r["version_id"]
+                            for r in items):
+            raise Conflict("source changed during semantic batch")
+        expected = tuple(r["version_id"] for r in items)
+        results = validate_batch(response, expected, taxonomy)
+        with self.db:
+            for item, result in zip(items, results, strict=True):
+                source_id = item["source_id"]
+                self.db.execute("DELETE FROM semantic_topic_assignments WHERE collection=? AND source_id=?",
+                                (collection, source_id))
+                self.db.execute("""INSERT INTO semantic_classifications VALUES (?,?,?,?,?)
+                    ON CONFLICT(collection,source_id) DO UPDATE SET version_id=excluded.version_id,
+                    job_id=excluded.job_id,summary=excluded.summary""",
+                    (collection, source_id, result.version_id, job_id, result.summary))
+                self.db.executemany("INSERT INTO semantic_topic_assignments VALUES (?,?,?)",
+                                    ((collection, source_id, topic_id) for topic_id in result.topic_ids))
+            updated = self.db.execute("""UPDATE semantic_jobs SET state='succeeded',finished_at=?
+                WHERE collection=? AND id=? AND state='running'""", (_now(), collection, job_id)).rowcount
+            if updated != 1:
+                raise Conflict("semantic batch changed during commit")
+        return len(results)
+
+    def fail(self, actor: Actor, collection: str, job_id: str, code: str) -> None:
+        """Only retain bounded error codes, not provider payloads or secrets."""
+        self._write(actor, collection)
+        if code not in _FAILURES:
+            raise ValueError("invalid semantic failure code")
+        self._running(collection, job_id)
+        with self.db:
+            self.db.execute("""UPDATE semantic_jobs SET state='failed',finished_at=?,error_code=?
+                WHERE collection=? AND id=? AND state='running'""", (_now(), code, collection, job_id))
+
+    def cancel(self, actor: Actor, collection: str, job_id: str) -> None:
+        self._write(actor, collection)
+        self._running(collection, job_id)
+        with self.db:
+            self.db.execute("""UPDATE semantic_jobs SET state='cancelled',finished_at=?,error_code='operator_cancelled'
+                WHERE collection=? AND id=? AND state='running'""", (_now(), collection, job_id))
+
+    def classification(self, actor: Actor, collection: str, source_id: str) -> Classification | None:
+        actor.require(collection)
+        result = self.db.execute("""SELECT c.version_id,c.summary FROM semantic_classifications c
+            JOIN sources s ON (s.collection,s.id)=(c.collection,c.source_id)
+            WHERE c.collection=? AND c.source_id=? AND s.visibility='active' AND s.current_version_id=c.version_id""",
+            (collection, source_id)).fetchone()
+        if result is None:
+            return None
+        topics = tuple(r[0] for r in self.db.execute("""SELECT topic_id FROM semantic_topic_assignments
+            WHERE collection=? AND source_id=? ORDER BY topic_id""", (collection, source_id)))
+        return Classification(result["version_id"], topics, result["summary"])
+
+    def members(self, actor: Actor, collection: str, topic_id: str, *,
+                descendants: bool = True, limit: int = 100, offset: int = 0) -> list[dict]:
+        actor.require(collection)
+        if not 1 <= limit <= 1000 or not 0 <= offset <= 1_000_000:
+            raise ValueError("invalid semantic result page")
+        topic = self.db.execute("SELECT path FROM semantic_topics WHERE collection=? AND id=?",
+                                (collection, topic_id)).fetchone()
+        if topic is None:
+            raise CoreError("unknown topic")
+        # EXISTS avoids duplicate sources when several descendants are assigned.
+        path = topic["path"]
+        rows = self.db.execute("""SELECT c.source_id,c.version_id,c.summary
+            FROM semantic_classifications c JOIN sources s ON (s.collection,s.id)=(c.collection,c.source_id)
+            WHERE c.collection=? AND s.visibility='active' AND s.current_version_id=c.version_id
+            AND EXISTS (SELECT 1 FROM semantic_topic_assignments a JOIN semantic_topics t
+                ON (a.collection,a.topic_id)=(t.collection,t.id)
+                WHERE a.collection=c.collection AND a.source_id=c.source_id
+                AND (t.path=? OR (? AND substr(t.path,1,?)=?)))
+            ORDER BY c.source_id LIMIT ? OFFSET ?""",
+            (collection, path, int(descendants), len(path) + 1, path + "/", limit, offset))
+        return [dict(row) for row in rows]
+
+    def status(self, actor: Actor, collection: str) -> dict:
+        actor.require(collection)
+        revision, taxonomy = self.taxonomy(actor, collection)
+        total, indexed = self.db.execute("""SELECT count(*),count(c.source_id)
+            FROM sources s LEFT JOIN semantic_classifications c
+            ON (c.collection,c.source_id,c.version_id)=(s.collection,s.id,s.current_version_id)
+            WHERE s.collection=? AND s.visibility='active' AND s.current_version_id IS NOT NULL""",
+            (collection,)).fetchone()
+        running = self.db.execute("""SELECT id,model,taxonomy_revision,created_at FROM semantic_jobs
+            WHERE collection=? AND state='running'""", (collection,)).fetchone()
+        counts = {r["state"]: r["n"] for r in self.db.execute(
+            "SELECT state,count(*) AS n FROM semantic_jobs WHERE collection=? GROUP BY state", (collection,))}
+        return {"taxonomy_revision": revision, "topics": len(taxonomy.by_id),
+                "active_sources": total, "indexed": indexed, "unindexed": total - indexed,
+                "running_job": dict(running) if running else None, "jobs": counts}
