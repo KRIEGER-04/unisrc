@@ -93,6 +93,8 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
     findings: list[dict] = []
     counts: Counter = Counter()
     ignored: Counter = Counter()
+    acknowledged: Counter = Counter()
+    acknowledged_by_note: Counter = Counter()
 
     def finding(code: str, path: str | None = None, target: str | None = None) -> None:
         counts[code] += 1
@@ -115,37 +117,40 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
 
     records = db.execute("""
         SELECT a.path,a.sha256,a.size,
-               (a.role='markdown' AND s.current_version_id=v.id) AS current_markdown
+               (a.role='markdown' AND s.current_version_id=v.id) AS current_markdown,
+               (s.visibility='active' AND s.current_version_id=v.id) AS active_artifact
           FROM artifacts a JOIN versions v ON a.version_id=v.id
           JOIN sources s ON v.source_id=s.id WHERE s.collection=?
-        UNION ALL SELECT path,sha256,size,0 FROM observation_artifacts WHERE collection=?
+        UNION ALL SELECT path,sha256,size,0,0 FROM observation_artifacts WHERE collection=?
         ORDER BY path
     """, (collection, collection))
-    owned: dict[str, tuple[str, int, bool]] = {}
+    owned: dict[str, tuple[str, int, bool, bool]] = {}
     for row in records:
         path = row["path"]
-        value = (row["sha256"], row["size"], bool(row["current_markdown"]))
+        value = (row["sha256"], row["size"], bool(row["current_markdown"]), bool(row["active_artifact"]))
         previous = owned.get(path)
         if previous is not None:
             if previous[:2] != value[:2]:
                 finding("conflicting_artifact_manifests", path)
-            value = (value[0], value[1], value[2] or previous[2])
+            value = (value[0], value[1], value[2] or previous[2], value[3] or previous[3])
         owned[path] = value
 
     from .author_views import inventory
+    generated = set()
     try:
         views = inventory(library,collection)
         if views is not None:
             if not views["complete"]:
                 finding("author_views_need_refresh")
             for entry in views["files"]:
-                owned[entry["path"]]=(entry["sha256"],entry["size"],True)
+                owned[entry["path"]]=(entry["sha256"],entry["size"],True,True)
+                generated.add(entry["path"])
     except (CoreError,OSError,ValueError):
         finding("author_views_manifest_unverified")
     available: set[str] = set()
     verified_notes: list[tuple[str, str, int]] = []
     hashed = 0
-    for path, (digest, size, current) in owned.items():
+    for path, (digest, size, current, active) in owned.items():
         relative = PurePosixPath(path)
         if not any(base in relative.parents for base in scope):
             # Never read outside the selected collection even if the registry is corrupt.
@@ -162,7 +167,10 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
                 if deep or current:
                     verify(file, digest, size)
                     hashed += 1
-                    if path.endswith(".md"):
+                    # Historic versions remain byte-verified, but dangling
+                    # navigation in immutable superseded snapshots is not a
+                    # live link defect. Active section Markdown is audited.
+                    if active and path.endswith(".md"):
                         verified_notes.append((path,digest,size))
                 available.add(path)
         except (CoreError, OSError):
@@ -229,11 +237,29 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
     for base in scope:
         scan(base)
     from .link_audit import audit_links
+    from .legacy_cleanup import acknowledgements
+    try:
+        acks=acknowledgements(library) if collection=="reference" else {}
+    except (CoreError,OSError,ValueError,KeyError,TypeError):
+        finding("legacy_link_acknowledgements_unverified")
+        acks={}
+    # Generated annual pages repeat canonical tweet content. Do not count
+    # an acknowledged unavailable original again in those derived pages.
+    # Use only exact vault-root screenshot targets from verified active notes.
+    active_targets={target for path,digest,size in verified_notes if path not in generated
+                    for target in acks.get((path,digest),set())
+                    if path.startswith("reference/tweets/posts/")
+                    and target.startswith("reference/tweets/raw/")}
     for path,digest,size in verified_notes:
         try:
             body=verify(managed_path(root,path),digest,size).decode("utf-8")
             for code,target in audit_links(body,path,available):
-                finding(code,path,target)
+                if code=="unresolved_local_link" and (target in acks.get((path,digest),set())
+                        or path in generated and target in active_targets):
+                    acknowledged[code]+=1
+                    acknowledged_by_note[path]+=1
+                else:
+                    finding(code,path,target)
         except (CoreError,OSError,UnicodeError):
             finding("link_audit_unverified_note",path)
     duplicate_groups = db.execute("""
@@ -248,6 +274,8 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
             "dependencies": {tool: shutil.which(tool) is not None for tool in TOOLS},
             "duplicate_original_review_groups": duplicate_groups,
             "ignored_untracked_counts": dict(ignored),
+            "acknowledged_legacy_link_counts": dict(acknowledged),
+            "acknowledged_legacy_link_notes": dict(acknowledged_by_note),
             "finding_counts": dict(counts), "findings": findings,
             "omitted_findings": sum(counts.values())-len(findings),
             "ok": not counts}
