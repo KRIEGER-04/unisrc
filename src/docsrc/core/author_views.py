@@ -313,7 +313,7 @@ def archive_conflicts(library, collection: str, archive: Path) -> dict:
             rel=child.relative_to(root).as_posix()
             if rel in owned or rel in registered or child.is_symlink() or not child.is_file():
                 continue
-            if base.stem+" " not in child.name:
+            if not child.name.startswith(base.stem+" "):
                 continue
             item=conflict_copy(library,collection,rel,owned)
             if item and item["canonical"]==path:
