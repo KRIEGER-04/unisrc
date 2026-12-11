@@ -47,9 +47,9 @@
 <label>Handling <select id="handling"><option value="retain">Save to library</option><option value="stage">Review before saving</option></select></label>
 <details id="capture-options" class="disclosure capture-wide"><summary>Capture options</summary>
 <div class="form-grid capture-options-grid">
-<label>Input mode <select id="kind"><option value="auto">Automatic</option><option value="text">Keep as text</option><option value="bookmark">Save URL only (bookmark)</option><option value="snapshot">Use pasted page text</option></select></label>
+<label>Input mode <select id="kind"><option value="auto">Automatic</option><option value="text">Keep as text</option><option value="snapshot">Use pasted page text</option></select></label>
 <label id="snapshot-locator" hidden>Original page URL <input id="snapshot-url" type="url" maxlength="2048"></label>
-<p id="capture-mode-help" class="muted capture-wide">Automatic retrieves a single HTTP(S) URL and stores other input as text. A bookmark keeps only the link. Pasted page text is content supplied by you, without another network request.</p>
+<p id="capture-mode-help" class="muted capture-wide">Automatic retrieves a single HTTP(S) URL and stores other input as text. Keep as text disables retrieval. Pasted page text records content supplied by you with its source URL.</p>
 <label>Sensitivity <select id="sensitivity"><option>unknown</option><option>public</option><option>restricted</option></select></label>
 <label>Confidence <select id="confidence"><option>unassessed</option><option>low</option><option>medium</option><option>high</option></select></label>
 <label class="capture-wide">Private note <textarea id="capture-note" rows="2" maxlength="2000"></textarea></label>
@@ -62,7 +62,13 @@
 </section>
 <section id="staging-page" class="dashboard-page" hidden>
 <div class="page-heading"><div><p class="eyebrow">Workspace</p><h2>Private staging</h2><p class="muted">Approve content to save it in the library, set it aside for later, or discard it permanently.</p></div></div>
-<form id="filters" class="staging-toolbar"><label>View <select id="state"><option value="inbox">Inbox</option><option value="filtered">Set aside</option><option value="all">All (including history)</option></select></label><button type="submit" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span></form>
+<form id="filters" class="staging-toolbar">
+<div class="stage-tabs" role="group" aria-label="Staging views">
+<button type="button" data-stage-view="inbox" aria-pressed="true">Inbox</button>
+<button type="button" data-stage-view="filtered" aria-pressed="false">Set aside</button>
+<button type="button" data-stage-view="all" aria-pressed="false">All</button>
+</div><button type="submit" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span>
+</form><p id="stage-view-description" class="muted">Review incoming sources. Items you set aside are kept privately in the Set aside tab.</p>
 <div id="bulk" class="toolbar staging-bulk" hidden></div>
 <div id="results" class="rows staging-rows"></div><button id="next" hidden>Next candidates</button>
 </section>

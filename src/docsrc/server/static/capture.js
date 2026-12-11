@@ -652,7 +652,6 @@ function captureInput(){
   const value=field("content").value,mode=field("kind").value,file=field("image-file").files[0];
   if(file)return {kind:"image",file,value};
   if(mode==="snapshot")return {kind:"snapshot",value,locator:captureURL(field("snapshot-url").value)};
-  if(mode==="bookmark")return {kind:"bookmark",value,locator:captureURL(value)};
   const locator=mode==="auto"?captureURL(value):null;
   return locator?{kind:"url",locator,value}:{kind:"text",value};
 }
@@ -668,7 +667,6 @@ function chooseInput(){
     image:input.value.trim()?"Remove the text or image to capture one input at a time.":"Image detected · extract text locally",
     url:"URL detected · retrieve and store available source content",
     text:input.value.trim()?"Text detected · store the supplied text without retrieval":"Paste a link or text, or select an image.",
-    bookmark:"Bookmark · store the link without downloading the page",
     snapshot:"Pasted page text · store your supplied content with its original URL"
   }[input.kind];
   field("capture-submit").textContent=captureBusy?"Submitting…":
@@ -700,7 +698,7 @@ function receiptPresentation(receipt){
     detail:[d.title,item.coverage?"Coverage: "+humanLabel(item.coverage):null].filter(Boolean).join(" · "),
     tone:"good",busy:false};
   if(item.reference_state==="staged"){
-    if(d.stage_state==="filtered"||item.disposition==="filtered")return {title:"Set aside",detail:"Kept privately; not saved to the library.",tone:"neutral",busy:false};
+    if(d.stage_state==="filtered"||item.disposition==="filtered")return {title:"Set aside",detail:"Kept privately. Restore from Staging → Set aside.",tone:"neutral",busy:false};
     if(["failed","uncertain"].includes(d.stage_retrieval)||item.retrieval_state==="failed")return {
       title:d.stage_retrieval==="uncertain"?"Acquisition uncertain":"Acquisition failed",detail:"Open staging to inspect and retry explicitly.",tone:"danger",busy:false};
     if(d.stage_state==="promoting"||d.stage_state==="promoted_cleanup")return {title:"Approving…",detail:"Library registration is pending.",tone:"warn",busy:true};
@@ -722,7 +720,8 @@ function captureReceiptActions(parent,receipt){
       button(parent,"Open in Library",()=>openCapturedSource(d.source_id,d.version_id),"primary");
     }else button(parent,"View library",()=>showPage("library-page"),"primary");
   }else if(item.reference_state==="staged"){
-    button(parent,"Open staging",()=>openCapturedCandidate(d.candidate_id,d.stage_state),"quiet");
+    const aside=d.stage_state==="filtered"||item.disposition==="filtered";
+    button(parent,aside?"View set aside":"Open staging",()=>openCapturedCandidate(d.candidate_id,aside?"filtered":d.stage_state),"quiet");
   }
 }
 function renderCaptureFeedback(notify=false){
@@ -762,11 +761,11 @@ field("capture").onsubmit=report(async()=>{
   const input=captureInput(),kind=input.kind,value=input.value,handling=field("handling").value;
   if(kind==="image"&&value.trim())throw Error("Capture either the image or the text, not both.");
   if(kind!=="image"&&!value.trim())throw Error("Enter a link or text, or select an image.");
-  if(["bookmark","snapshot"].includes(kind)&&!input.locator)throw Error("Enter one valid HTTP(S) URL.");
+  if(kind==="snapshot"&&!input.locator)throw Error("Enter one valid HTTP(S) URL.");
   // A malformed single web URL is not silently saved as text.
   if(kind==="text"&&field("kind").value==="auto"&&/^https?:\/\/\S+$/i.test(value.trim()))
     throw Error("Enter a valid HTTP(S) URL without credentials, or choose Keep as text.");
-  const label=kind==="image"?input.file.name:kind==="url"||kind==="bookmark"?input.locator:
+  const label=kind==="image"?input.file.name:kind==="url"?input.locator:
     kind==="snapshot"?input.locator:value.trim().slice(0,160);
   captureFeedback={label,title:kind==="url"?"Retrieving source…":kind==="image"?"Submitting image…":"Submitting capture…",
     detail:handling==="stage"?"Destination: staging in "+selectedCollection:"Destination: library in "+selectedCollection,
@@ -785,8 +784,7 @@ field("capture").onsubmit=report(async()=>{
       if(kind==="text")Object.assign(item,{text:value,capture_intent:"content_only",acquisition_policy:"none"});
       else if(kind==="snapshot")Object.assign(item,{locator:input.locator,capture_intent:"page",acquisition_policy:"none",
         snapshot:{scope:"article_extract",format:"text",content:value,extractor:"dashboard",extractor_version:"1",truncated:false,warnings:[]}});
-      else Object.assign(item,{locator:input.locator,capture_intent:kind==="bookmark"?"bookmark":"url_only",
-        acquisition_policy:kind==="bookmark"?"none":"server_if_allowed"});
+      else Object.assign(item,{locator:input.locator,capture_intent:"url_only",acquisition_policy:"server_if_allowed"});
       body={schema_version:2,requested_destination:field("dest").value,source_channel:"web",
         sensitivity:field("sensitivity").value,context:{user_note:field("capture-note").value||null,tags:[]},items:[item]};
     }
@@ -878,7 +876,7 @@ async function openCapturedSource(source,version){
   field("library-detail").scrollIntoView({block:"start"});
 }
 async function openCapturedCandidate(id,state){
-  field("state").value=state==="filtered"?"filtered":"inbox";
+  setStageView(state==="filtered"?"filtered":"inbox");
   await showPage("staging-page");
   if(!id)return;
   let card=stageCards.get(id);
@@ -895,7 +893,25 @@ async function openCapturedCandidate(id,state){
 }
 
 let stageOffset=0,stageSignature="",stagePending=false,stageGeneration=0,stageListBusy=false,stageActionBusy=false;
+let stageView="inbox";
 const stageCards=new Map();
+function setStageView(view){
+  if(!["inbox","filtered","all"].includes(view))return;
+  const changed=stageView!==view;
+  stageView=view;
+  for(const tab of document.querySelectorAll("[data-stage-view]"))
+    tab.setAttribute("aria-pressed",String(tab.dataset.stageView===view));
+  field("stage-view-description").textContent={
+    inbox:"Review incoming sources. Items you set aside are kept privately in the Set aside tab.",
+    filtered:"These items are retained privately, not saved. Restore to inbox to review and approve them.",
+    all:"All staging candidates, including approved and discarded history."
+  }[view];
+  if(changed){
+    stageGeneration++;stagePending=false;stageOffset=0;stageSignature="";
+    selectedStage.clear();stageCards.clear();updateBulk();
+    field("results").replaceChildren();field("next").hidden=true;
+  }
+}
 function awaitingAcquisition(item){
   return item.state==="inbox"&&(item.retrieval==="acquiring"||(item.retrieval==="unacquired"&&item.auto_acquire));
 }
@@ -928,10 +944,16 @@ function stageCard(item){
   const count=item.output_count>1?item.output_count+" documents":null;
   const coverage=item.outputs?.[0]?.coverage;
   if(count||coverage)quietText(main,[count,coverage?"Coverage: "+humanLabel(coverage):null].filter(Boolean).join(" · "));
-  if(item.retrieval==="unacquired"&&!awaitingAcquisition(item))quietText(main,"Open review to acquire content.");
-  if(["failed","uncertain"].includes(item.retrieval))quietText(main,"Open review to inspect or retry.");
+  if(item.state==="filtered")quietText(main,"Kept privately. Restore to inbox to resume review.");
+  else if(item.retrieval==="unacquired"&&!awaitingAcquisition(item))quietText(main,"Open review to acquire content.");
+  else if(["failed","uncertain"].includes(item.retrieval))quietText(main,"Open review to inspect or retry.");
   const card={item,row,body:null,toggle:null,open:false,generation:0};
-  const toggle=button(head,"Review",()=>setStageOpen(card,!card.open),"stage-toggle");
+  const headerActions=append(head,"div","");headerActions.className="stage-header-actions";
+  if(item.state==="filtered"){
+    const key=requestId();
+    button(headerActions,"Restore to inbox",()=>runStageAction(card,item,"restore","Restore to inbox",key),"primary");
+  }
+  const toggle=button(headerActions,"Review",()=>setStageOpen(card,!card.open),"stage-toggle");
   toggle.setAttribute("aria-label","Review "+item.candidate_id);
   toggle.setAttribute("aria-expanded","false");toggle.setAttribute("aria-controls","stage-body-"+item.candidate_id);
   card.toggle=toggle;
@@ -943,14 +965,14 @@ async function list(offset=0,refresh=false){
   if(!refresh){
     stagePending=false;field("staging-capacity").textContent="Loading staging…";
   }
-  const query=new URLSearchParams({limit:"25",offset:String(offset),state:field("state").value});
+  const query=new URLSearchParams({limit:"25",offset:String(offset),state:stageView});
   let data;
   try{data=await call("/api/v2/staging?"+query);}
   catch(error){if(generation===stageGeneration)field("staging-capacity").textContent="Could not load staging. Refresh to retry.";throw error;}
   finally{if(generation===stageGeneration)stageListBusy=false;}
   if(generation!==stageGeneration||activePage!=="staging-page")return;
   stageOffset=offset;stagePending=data.items.some(awaitingAcquisition);
-  const signature=JSON.stringify([data.items.map(stageKey),data.capacity.items,data.capacity.bytes]);
+  const signature=JSON.stringify([stageView,data.items.map(stageKey),data.capacity.items,data.capacity.bytes]);
   if(refresh&&signature===stageSignature)return;
   stageSignature=signature;
   field("staging-capacity").textContent=formatNumber(data.capacity.items)+" / "+formatNumber(data.capacity.max_items)+" candidates · "+
@@ -968,7 +990,7 @@ async function list(offset=0,refresh=false){
     stageCards.set(item.candidate_id,card);rows.push(card.row);
   }
   panel.replaceChildren(...rows);
-  if(!rows.length)emptyState(panel,"No candidates in this view.");
+  if(!rows.length)emptyState(panel,stageView==="filtered"?"No items set aside. Items moved here from the inbox can be restored.":stageView==="inbox"?"Inbox is empty. Check Set aside for deferred items.":"No staging history.");
   updateBulk();
   next=data.next_offset;field("next").hidden=next===null;
   for(const card of reopen)void setStageOpen(card,true).catch(error=>{quietText(card.body,error.message);});
@@ -976,6 +998,30 @@ async function list(offset=0,refresh=false){
 async function reviewAction(item,action,approval=false,actionId=requestId()){
   return call("/api/v2/staging/"+item.candidate_id+"/actions",
     {request_id:actionId,revision:item.revision,action,allow_hosted_vision:approval});
+}
+async function runStageAction(card,item,action,label,key){
+  if(stageActionBusy)return;
+  if(action==="discard"&&!confirm("Permanently discard this private candidate?"))return;
+  const hosted=action==="acquire"&&!!item.input?.vision_model;
+  if(hosted&&!confirm("Authorize hosted vision for this candidate (one paid call per configured model, including fallbacks)?"))return;
+  stageActionBusy=true;
+  const controls=[...card.row.querySelectorAll("button,input")];
+  for(const c of controls)c.disabled=true;
+  card.row.querySelector(".stage-action-feedback")?.remove();
+  const feedback=append(card.row,"div","");feedback.className="stage-action-feedback";feedback.setAttribute("role","status");
+  const progress=append(feedback,"progress","");progress.setAttribute("aria-label",label+" in progress");
+  const message=quietText(feedback,action==="promote"?"Saving to library…":action==="acquire"?"Acquiring content…":label+" in progress…");
+  try{
+    await reviewAction(item,action,hosted,key);
+    field("status").textContent=action==="promote"?"Approved and saved to library.":
+      action==="filter"?"Moved to Set aside. Open Staging → Set aside to restore it.":
+      action==="restore"?"Restored to Inbox. Review and approve it there.":label+" completed.";
+    if(activePage==="staging-page")await list(stageOffset,true);
+    feedback.remove();
+  }catch(error){
+    message.textContent="Action not confirmed. Refresh to inspect the current revision before retrying.";
+    throw error;
+  }finally{stageActionBusy=false;progress.remove();for(const c of controls)c.disabled=false;}
 }
 async function setStageOpen(card,open){
   const generation=++card.generation;
@@ -1050,32 +1096,15 @@ async function setStageOpen(card,open){
       for(const a of raw)link(links,a.label,a.url,true);
     }
     const actions=append(panel,"div","");actions.className="stage-card-actions";
-    const labels={promote:"Approve",acquire:item.retrieval==="unacquired"?"Acquire content":"Retry acquisition",filter:"Set aside",restore:"Restore to inbox",discard:"Discard",refresh:"Recheck version"};
-    for(const action of ["promote","acquire","filter","restore","discard","refresh"]){
-      const allowed=action==="restore"?item.state==="filtered":action==="discard"?["inbox","filtered"].includes(item.state):
+    const labels={promote:"Approve",acquire:item.retrieval==="unacquired"?"Acquire content":"Retry acquisition",filter:"Set aside",discard:"Discard",refresh:"Recheck version"};
+    for(const action of ["promote","acquire","filter","discard","refresh"]){
+      const allowed=action==="discard"?["inbox","filtered"].includes(item.state):
         action==="filter"?item.state==="inbox":item.state==="inbox"&&(action==="acquire"?["unacquired","failed","uncertain"].includes(item.retrieval):item.retrieval==="ready");
       if(!allowed)continue;
       const key=requestId(),parent=action==="refresh"?metadata:actions;
-      const control=button(parent,labels[action],async()=>{
-        if(stageActionBusy)return;
-        if(action==="discard"&&!confirm("Permanently discard this private candidate?"))return;
-        const hosted=action==="acquire"&&!!item.input?.vision_model;
-        if(hosted&&!confirm("Authorize hosted vision for this candidate (one paid call per configured model, including fallbacks)?"))return;
-        stageActionBusy=true;
-        const controls=[...card.row.querySelectorAll("button,input")];
-        for(const c of controls)c.disabled=true;
-        const progress=append(panel,"progress","");progress.setAttribute("aria-label",labels[action]+" in progress");
-        const message=quietText(panel,action==="promote"?"Saving to library…":action==="acquire"?"Acquiring content…":labels[action]+" in progress…");
-        try{
-          await reviewAction(item,action,hosted,key);
-          field("status").textContent=action==="promote"?"Approved and saved to library.":action==="filter"?"Set aside. You can restore this item later.":labels[action]+" completed.";
-          if(activePage==="staging-page")await list(stageOffset,true);
-        }catch(error){
-          message.textContent="Action not confirmed. Refresh to inspect the current revision before retrying.";
-          throw error;
-        }finally{stageActionBusy=false;progress.remove();for(const c of controls)c.disabled=false;}
-      },action==="promote"||action==="acquire"?"primary":action==="discard"?"danger":"quiet");
-      if(action==="filter")control.title="Keep privately and remove from inbox; restore later.";
+      const control=button(parent,labels[action],()=>runStageAction(card,item,action,labels[action],key),
+        action==="promote"||action==="acquire"?"primary":action==="discard"?"danger":"quiet");
+      if(action==="filter")control.title="Keep privately in Staging → Set aside; restore to Inbox later.";
       if(action==="refresh")control.title="Recheck the accepted-source baseline without downloading again.";
     }
   }catch(error){
@@ -1108,13 +1137,16 @@ function updateBulk(){
           progress.value=completed+errors;
         }
         if(activePage==="staging-page")await list();
-        field("status").textContent=completed+" completed"+(errors?" · "+errors+" require review":"");
+        field("status").textContent=completed+(action==="filter"?" moved to Set aside. Restore from the Set aside tab.":action==="restore"?" restored to Inbox.":" completed")+(errors?" · "+errors+" require review":"");
       }finally{stageActionBusy=false;progress.remove();}
     },action==="promote"?"primary":action==="discard"?"danger":"quiet");
   }
 }
 field("filters").onsubmit=report(()=>list());
-field("state").onchange=report(()=>list());
+for(const tab of document.querySelectorAll("[data-stage-view]"))tab.onclick=report(async()=>{
+  if(stageActionBusy)return;
+  setStageView(tab.dataset.stageView);await list();
+});
 field("next").onclick=report(()=>list(next));
 setInterval(async()=>{
   if(activePage!=="staging-page"||!stagePending||stageListBusy||stageActionBusy||document.hidden||sessionSuspended)return;
