@@ -67,6 +67,11 @@ class TweetAcquisitionTest(unittest.TestCase):
                 self.assertEqual(len(lib.list(LOCAL_OWNER)), 1)
                 record = lib.list(LOCAL_OWNER)[0]
                 self.assertEqual((record["namespace"], record["external_id"]), ("tweet_status", "42"))
+                self.assertEqual(first.markdown_path, "reference/tweets/posts/Fixture Writer - Focal text.md")
+                paths = {a["role"]: a["path"] for a in lib._artifacts(first.version_id)}
+                self.assertTrue(paths["provider_response"].startswith("reference/tweets/raw/"))
+                self.assertTrue(paths["media"].startswith("reference/tweets/assets/"))
+                self.assertFalse((self.notes / ".docsrc/assets").exists())
                 self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.source_id, first.version_id,
                                                    "provider_response", "response-000.json"), response)
                 name = sha256(image) + ".jpg"

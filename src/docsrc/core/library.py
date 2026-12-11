@@ -235,7 +235,7 @@ class Library:
         if not reserved or reserved["binding"] != binding:
             raise Conflict("acquisition reservation mismatch")
         owner = self.db.execute(
-            """SELECT s.collection,s.visibility FROM versions v JOIN sources s ON s.id=v.source_id WHERE v.id=?""",
+            """SELECT s.collection,s.visibility,v.kind,v.source_id FROM versions v JOIN sources s ON s.id=v.source_id WHERE v.id=?""",
             (version_id,),
         ).fetchone()
         if not owner or owner["collection"] != collection or owner["visibility"] != "active":
@@ -254,7 +254,7 @@ class Library:
             fsync_dir(work.parent)
             manifest=[]
             for index,asset in enumerate(observation_assets):
-                path,reused=self._asset(collection,asset)
+                path,reused=self._asset(collection,owner["kind"],owner["source_id"],asset)
                 manifest.append({"role":asset.role,"name":asset.name,"media_type":asset.media_type,
                                  "path":path,"sha256":asset.digest,"size":len(asset.data)})
                 if not reused:

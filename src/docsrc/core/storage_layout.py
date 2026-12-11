@@ -1,6 +1,7 @@
 """Human-facing collection layout, independent of identity and delivery IDs."""
 from __future__ import annotations
 
+import html
 import json
 from pathlib import PurePosixPath
 import re
@@ -69,6 +70,15 @@ def _stem(value: str, fallback: str, limit: int = 200) -> str:
 
 def note_stem(packet: DocumentPacket, kind: str) -> str:
     if kind != "tweet":
+        # Legacy local conversions used <input stem>-<digest[:10]>.md;
+        # YouTube used the title and stable video ID. Retain those conventions.
+        if kind in {"book", "document", "clipping", "image", "transcript"} and packet.identity.namespace == "file":
+            original = next((a for a in packet.assets if a.role == "original"), None)
+            if original is not None:
+                stem = _stem(html.unescape(PurePosixPath(original.name).stem)[:72], "untitled", 180)
+                return stem + "-" + original.digest[:10]
+        if kind == "transcript" and packet.identity.namespace == "youtube_video" and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", packet.identity.external_id):
+            return _stem(html.unescape(packet.metadata.title)[:72], "untitled", 150) + "-" + packet.identity.external_id
         return _stem(packet.metadata.title, "Untitled document")
     # Use the original focal post, not the generic metadata title or the
     # beginning of a preceding thread. Synthetic packets may lack evidence.

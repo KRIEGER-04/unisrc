@@ -80,11 +80,12 @@ class AdapterParityTest(unittest.TestCase):
                 from pathlib import PurePosixPath
                 import posixpath
                 rel=posixpath.relpath(target,str(PurePosixPath(receipt.markdown_path).parent))
-                self.assertIn(f"![[{rel}|600]]",note)
+                from docsrc.core.links import wiki_path
+                self.assertIn(f"![[{wiki_path(rel)}|600]]",note)
                 self.assertEqual((notes/receipt.markdown_path).parent.joinpath(rel).resolve(),(notes/target).resolve())
                 self.assertEqual(read_packet(lib,receipt.source_id,receipt.version_id).markdown,body.encode())
                 edit=MetadataEdit(receipt.source_id,receipt.version_id,"edit",title="Corrected")
                 updated=correct_metadata(lib,LOCAL_OWNER,edit)
-                self.assertIn(f"![[{rel}|600]]",lib.read_markdown(LOCAL_OWNER,updated.source_id).decode())
+                self.assertIn(f"![[{wiki_path(rel)}|600]]",lib.read_markdown(LOCAL_OWNER,updated.source_id).decode())
                 self.assertEqual(relative_wikilink(receipt.markdown_path,"reference/_views/authors/fixture.md","Source"),
                                  f"[[../../{receipt.markdown_path.split('/',1)[1]}|Source]]")

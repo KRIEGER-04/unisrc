@@ -132,7 +132,7 @@ const assert = require("node:assert/strict");
     await page.locator("#collection-id").fill("biology");
     await page.locator("#collection-create button").click();
     await page.locator("#collection-picker").waitFor({state:"visible"});
-    await page.waitForFunction(()=>document.getElementById("collection-select").value==="biology");
+    await page.locator('#collection-select option[value="biology"]:checked').waitFor({state:"attached"});
     await page.getByRole("button",{name:"Capture",exact:true}).click();
     await page.locator("#content").fill("Biology-only fixture");
     await page.locator("#handling").selectOption("retain");
@@ -141,7 +141,7 @@ const assert = require("node:assert/strict");
     assert.equal(cli("--collection","biology","library","list").length,1);
     assert.equal(cli("--collection","reference","library","list").length,0);
     await page.locator("#collection-select").selectOption("reference");
-    await page.waitForFunction(()=>document.getElementById("collection-select").value==="reference");
+    await page.locator('#collection-select option[value="reference"]:checked').waitFor({state:"attached"});
     await page.getByRole("button",{name:"Library",exact:true}).click();
     await page.locator("#library-results").filter({hasText:"No matching saved sources."}).waitFor();
     if(!trusted) {
