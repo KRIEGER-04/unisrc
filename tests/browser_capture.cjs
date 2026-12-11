@@ -208,6 +208,10 @@ const assert = require("node:assert/strict");
     // Owner dashboard research uses the same verified source corpus.
     await page.getByRole("button",{name:"Indexing & research",exact:true}).click();
     await page.locator("#index-progress").filter({hasText:"0 / 1"}).waitFor();
+    await page.getByRole("button",{name:"Review author identities",exact:true}).click();
+    await page.getByRole("button",{name:"Scan authors",exact:true}).click();
+    await page.locator("#author-review-summary").filter({hasText:"0 unresolved name groups"}).waitFor();
+    await page.locator('[data-index-tab="index-build-view"]').click();
     await page.locator("#index-model").fill("openai:fixture");
     await page.locator("#index-all").check();
     await page.getByRole("button",{name:"Check selection",exact:true}).click();

@@ -227,6 +227,91 @@ class CatalogExportTest(unittest.TestCase):
             self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.source_id,version_id=first.version_id),
                              lib.read_markdown(LOCAL_OWNER,first.source_id))
 
+    def test_author_review_merge_preserves_versions_and_classifications(self):
+        from docsrc.core.author_aliases import review, resolve, load_rules
+        from docsrc.core.semantic_registry import SemanticRegistry
+        from docsrc.core.semantic import Taxonomy
+        from docsrc.core.collections import create_collection, local_collection_actor
+        from docsrc.core.collection_transfer import plan_transfer, export_transfer, import_transfer
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            def screenshot(key,label="Display Name",actor=LOCAL_OWNER,collection="reference"):
+                value=DocumentPacket(SourceIdentity("tweet_screenshot",sha256(key.encode())),
+                    DocumentMetadata("Tweet by "+label,authors=(label,),published_at="2026-01-01"),
+                    ("Synthetic screenshot "+key).encode(),(),"partial",
+                    Provenance("fixture",datetime.now(timezone.utc)))
+                return self.save(lib,"shot-"+key,value,actor,collection)
+            def tweet(key,handle,label="Display Name"):
+                match={"status_id":key,"author_key":handle,"timestamp_minute":None,
+                       "timestamp_date":None,"text":"Synthetic tweet "+key}
+                value=DocumentPacket(SourceIdentity("tweet_status",key),
+                    DocumentMetadata("Tweet by "+label,authors=(label+" (@"+handle+")",),
+                                     source_url="https://x.com/"+handle+"/status/"+key,published_at="2026-01-01"),
+                    ("Synthetic tweet "+key).encode(),
+                    (Artifact("tweet_identity","identity.json","application/json",json.dumps(match).encode()),),
+                    "partial",Provenance("native-tweet-fetch",datetime.now(timezone.utc)))
+                return self.save(lib,"tweet-"+key,value)
+            known=tweet("501","diff_handle")
+            old=screenshot("one")
+            reg=SemanticRegistry(db)
+            rev=reg.replace_taxonomy(LOCAL_OWNER,"reference",0,Taxonomy(()))
+            job=reg.claim(LOCAL_OWNER,"reference",rev,(old.version_id,),"fixture")
+            reg.complete(LOCAL_OWNER,"reference",job.id,{"documents":[
+                {"version_id":old.version_id,"topic_ids":[],"summary":"Fixture summary."}]})
+            before=lib.read_markdown(LOCAL_OWNER,old.source_id)
+            result=review(lib,LOCAL_OWNER,"reference")
+            group=result["items"][0]
+            self.assertEqual(group["display"],"Display Name")
+            self.assertEqual(group["sources"],1)
+            self.assertEqual([a["handle"] for a in group["candidates"]],["diff_handle"])
+            self.assertEqual(load_rules(i.state,"reference"),{})
+            second=screenshot("two")
+            with self.assertRaises(Conflict):
+                resolve(lib,LOCAL_OWNER,"reference",alias=group["alias"],digest=group["digest"],handle="diff_handle")
+            group=review(lib,LOCAL_OWNER,"reference")["items"][0]
+            with self.assertRaises(ValueError):
+                resolve(lib,LOCAL_OWNER,"reference",alias=group["alias"],digest=group["digest"],handle="unrecorded")
+            # An identical display name on a different account is not an
+            # automatic match: the reviewer must choose the exact handle.
+            different=tweet("502","other_account")
+            group=review(lib,LOCAL_OWNER,"reference")["items"][0]
+            self.assertEqual(group["candidate_count"],2)
+            chosen=resolve(lib,LOCAL_OWNER,"reference",alias=group["alias"],digest=group["digest"],handle="@diff_handle")
+            self.assertEqual(chosen["updated"],2)
+            catalog=Catalog(lib)
+            self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(author=("diff_handle",)))),3)
+            self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(author=("other_account",)))),1)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,old.source_id),before)
+            self.assertEqual(db.execute("SELECT current_version_id FROM sources WHERE id=?",(old.source_id,)).fetchone()[0],old.version_id)
+            self.assertEqual(db.execute("SELECT version_id FROM semantic_classifications WHERE source_id=?",(old.source_id,)).fetchone()[0],old.version_id)
+            self.assertIsNone(db.execute("SELECT author_key FROM tweet_match_index WHERE source_id=?",(old.source_id,)).fetchone())
+            self.assertEqual(review(lib,LOCAL_OWNER,"reference")["items"],[])
+            third=screenshot("three")
+            self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(author=("diff_handle",)))),4)
+            self.assertEqual(catalog.rebuild(LOCAL_OWNER)["issues"],[])
+            self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(author=("diff_handle",)))),4)
+            create_collection(db,"other",library=i.library)
+            other=local_collection_actor(db,"other")
+            unrelated=screenshot("outside",actor=other,collection="other")
+            self.assertEqual(load_rules(i.state,"other"),{})
+            self.assertEqual(len(catalog.rows(other,Selection(author=("diff_handle",)),"other")),0)
+            mapped=review(lib,LOCAL_OWNER,"reference",view="mapped")["items"][0]
+            resolve(lib,LOCAL_OWNER,"reference",alias=mapped["alias"],digest=mapped["digest"],handle=None)
+            self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(author=("diff_handle",)))),1)
+            self.assertEqual(load_rules(i.state,"reference"),{})
+            self.assertEqual(db.execute("SELECT author_key FROM library_authors WHERE source_id=?",(old.source_id,)).fetchone()[0],"display name")
+            group=review(lib,LOCAL_OWNER,"reference")["items"][0]
+            resolve(lib,LOCAL_OWNER,"reference",alias=group["alias"],digest=group["digest"],handle="diff_handle")
+            plan=plan_transfer(lib,"reference")
+            self.assertTrue(plan["can_export"],plan)
+            bundle=self.root/"bundle"
+            export_transfer(lib,"reference",bundle,plan["snapshot_digest"])
+        imported=import_transfer(bundle,self.root/"imported")
+        with open_installation(Path(imported["state"])) as (i,db):
+            lib=Library(i,db)
+            self.assertEqual(load_rules(i.state,"reference")["display name"]["handle"],"diff_handle")
+            self.assertEqual(len(Catalog(lib).rows(LOCAL_OWNER,Selection(author=("diff_handle",)))),4)
+
     def test_author_corpus_dated_entries_and_chronology(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

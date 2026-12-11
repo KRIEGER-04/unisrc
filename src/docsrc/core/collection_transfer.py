@@ -206,6 +206,12 @@ def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]
         overflow_policy(roots["state"],collection)
         data=read_regular(policy,1024)
         add("state",policy.name,hashlib.sha256(data).hexdigest(),len(data))
+    from .author_aliases import load_rules, rule_path, LIMIT as AUTHOR_RULE_LIMIT
+    rules=rule_path(roots["state"],collection)
+    if os.path.lexists(rules):
+        load_rules(roots["state"],collection)
+        data=read_regular(rules,AUTHOR_RULE_LIMIT)
+        add("state",rules.name,hashlib.sha256(data).hexdigest(),len(data))
     return [entries[key] for key in sorted(entries)], sorted(stage_dirs)
 
 

@@ -898,6 +898,13 @@ serve(state,0,authentication="required")
             row=db.execute("SELECT token_digest FROM service_credentials WHERE id=?",(self.owner["credential_id"],)).fetchone()
             self.assertNotEqual(row["token_digest"],self.owner["token"])
 
+    def test_author_review_endpoint_requires_owner(self):
+        self.start()
+        self.assertEqual(self.http("GET","/api/v2/index/author-review",headers=self.bearer())[0],403)
+        self.login()
+        result=self.owner_call("GET","/api/v2/index/author-review?view=all")
+        self.assertEqual(result,{"items":[],"next_offset":None,"unresolved":0,"mapped":0,"known_accounts":0})
+
     def test_capture_eviction_receipt_and_owner_configuration(self):
         self.start()
         self.login()

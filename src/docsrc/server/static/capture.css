@@ -450,3 +450,12 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .throughput-metrics strong{font-size:16px;overflow-wrap:anywhere}
 #index-throughput{margin:14px 0;min-width:0}
 #index-throughput .table-scroll{margin-bottom:0}
+
+/* Explicit, reversible author grouping; review evidence before applying. */
+.author-match-list{display:grid;gap:6px;margin:8px 0 12px}
+.author-match{display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid var(--border);border-radius:8px;padding:9px 12px;flex-wrap:wrap}
+.author-match p{margin:3px 0 0}
+.author-merge-controls{border-top:1px solid var(--border);padding-top:12px;margin-top:10px}
+.author-merge-controls label{flex:1 1 170px;max-width:320px}
+.author-merge-controls input{min-width:0;width:100%}
+.author-identity-card h4{margin:10px 0 4px}

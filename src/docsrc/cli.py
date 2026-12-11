@@ -296,6 +296,17 @@ def parser() -> argparse.ArgumentParser:
     search.add_argument("--limit",type=int,default=50)
     search.add_argument("--offset",type=int,default=0)
     actions.add_parser("authors",help="author/year counts")
+    author_review=actions.add_parser("author-review",help="scan display-name-only tweet screenshots for account matches")
+    author_review.add_argument("--view",choices=("unresolved","mapped","all"),default="unresolved")
+    author_review.add_argument("--query",default="")
+    author_review.add_argument("--limit",type=int,default=25)
+    author_review.add_argument("--offset",type=int,default=0)
+    author_merge=actions.add_parser("author-merge",help="approve or undo a screenshot author grouping")
+    author_merge.add_argument("alias")
+    author_merge.add_argument("--digest",required=True)
+    merge_target=author_merge.add_mutually_exclusive_group(required=True)
+    merge_target.add_argument("--handle")
+    merge_target.add_argument("--undo",action="store_true")
     views = actions.add_parser("views", help="enable and rebuild author/year Markdown projections")
     view_mode=views.add_mutually_exclusive_group()
     view_mode.add_argument("--disable", action="store_true", help="remove only verified generated pages and disable automatic refresh")
@@ -608,7 +619,7 @@ def metadata_read_command(args: argparse.Namespace) -> bool:
         or args.command=="review" and args.review_action=="capacity"
         or args.command=="search"
         or args.command=="index" and args.index_action in {"status","topics","proposals","dossiers","reviews"}
-        or args.command=="library" and (args.action in {"list","withdrawn","authors","tags","versions"}
+        or args.command=="library" and (args.action in {"list","withdrawn","authors","author-review","tags","versions"}
             or args.action=="tag-vocabulary" and not (args.add or args.remove))
     )
 
@@ -640,6 +651,9 @@ def execute_metadata_read(library: Library, args: argparse.Namespace) -> int:
         emit(withdrawn(library,actor,args.collection))
     elif args.action=="authors":
         emit(Catalog(library).authors(actor,args.collection))
+    elif args.action=="author-review":
+        from .core.author_aliases import review
+        emit(review(library,actor,args.collection,view=args.view,query=args.query,limit=args.limit,offset=args.offset))
     elif args.action=="tags":
         emit(Catalog(library).tags(actor,args.collection))
     elif args.action=="versions":
@@ -879,6 +893,12 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         emit(withdrawn(library,actor,args.collection))
     elif args.action == "authors":
         emit(Catalog(library).authors(actor,args.collection))
+    elif args.action == "author-review":
+        from .core.author_aliases import review
+        emit(review(library,actor,args.collection,view=args.view,query=args.query,limit=args.limit,offset=args.offset))
+    elif args.action == "author-merge":
+        from .core.author_aliases import resolve
+        emit(resolve(library,actor,args.collection,alias=args.alias,digest=args.digest,handle=args.handle))
     elif args.action == "views":
         from .core.author_views import refresh, disable, archive_conflicts
         if args.archive_conflicts is not None:

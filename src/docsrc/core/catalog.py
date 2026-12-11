@@ -11,8 +11,8 @@ import sqlite3
 import unicodedata
 from typing import TYPE_CHECKING, Any
 
-from docsrc.export.corpus import SX_KINDS, clean_tweet_body, strip_markdown_frontmatter, sx_date, sx_key, sx_meta_authors, sx_terms
-from docsrc.acquisition.tweet_identity import normalize_twitter_author_key
+from docsrc.export.corpus import SX_KINDS, clean_tweet_body, strip_markdown_frontmatter, sx_date, sx_key, sx_terms
+from .author_aliases import load_rules, project_authors
 from .commands import Actor, CoreError, IntegrityError
 from .metadata import normalize_user_tag, normalize_path_tag_component, build_path_tag_trie, tags_from_relpath
 from .models import DocumentPacket
@@ -123,28 +123,15 @@ class Projection:
 
 
 def make_projection(source_id: str, version_id: str, kind: str, metadata: dict,
-                    markdown: bytes, *, tweet_handle: str | None = None) -> Projection:
+                    markdown: bytes, *, tweet_handle: str | None = None,
+                    author_rules: dict | None = None) -> Projection:
     key,start,end = date_bounds(metadata.get("published_at"))
-    authors: dict[str,str] = {}
-    labels=metadata.get("authors") or []
-    handle=normalize_twitter_author_key(tweet_handle) if kind=="tweet" else ""
-    if handle:
-        # One verified account, one author key. Display names and the
-        # formatted "Name (@handle)" label are not additional authors.
-        suffix=" (@"+handle+")"
-        label=next((v for v in labels if v.casefold().endswith(suffix)),None)
-        if label is None and len(labels)==1 and sx_key(labels[0])!=handle and "@" not in labels[0]:
-            label=labels[0].strip()+suffix
-        authors[handle]=label or "@"+handle
-    else:
-        for label in labels:
-            for author in sx_meta_authors({"authors":[label]}):
-                authors[author]=label
+    authors=project_authors(metadata,kind,tweet_handle,author_rules)
     tags = tuple(sorted(set(normalize_user_tag(t) for t in metadata.get("tags",[]) if normalize_user_tag(t))))
     body = strip_markdown_frontmatter(markdown.decode("utf-8"))
     if kind == "tweet":
         body = clean_tweet_body(body)
-    return Projection(source_id,version_id,kind,key,start,end,metadata["title"],tuple(sorted(authors.items())),tags,body)
+    return Projection(source_id,version_id,kind,key,start,end,metadata["title"],authors,tags,body)
 
 
 def clear_projection(db: sqlite3.Connection, source_id: str) -> None:
@@ -204,6 +191,9 @@ class Catalog:
             # verified tweet accounts, without making those aliases authors.
             # Ambiguous display names remain separate account keys.
             keys=set(selection.author)
+            for alias,rule in load_rules(self.library.installation.state,collection).items():
+                if alias in selection.author:
+                    keys.add(rule["handle"])
             for row in self.db.execute("""SELECT DISTINCT u.author_key,u.display
                 FROM library_authors u JOIN tweet_match_index t ON t.source_id=u.source_id
                 JOIN library_catalog c ON c.source_id=u.source_id
@@ -397,7 +387,8 @@ class Catalog:
         from .author_views import invalidate, refresh_enabled
         invalidate(self.library,collection)
         result={"indexed":0,"issues":[]}
-        rows=self.db.execute("""SELECT s.id AS source_id,v.id AS version_id,v.kind,v.metadata,
+        rules=load_rules(self.library.installation.state,collection)
+        rows=self.db.execute("""SELECT s.id AS source_id,v.id AS version_id,v.kind,v.metadata,s.namespace,
                               t.author_key FROM sources s JOIN versions v ON v.id=s.current_version_id
                               LEFT JOIN tweet_match_index t ON t.source_id=s.id
                               WHERE s.collection=? AND s.visibility='active' ORDER BY s.id""",(collection,)).fetchall()
@@ -405,7 +396,8 @@ class Catalog:
             try:
                 data=self.library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
                 projection=make_projection(row["source_id"],row["version_id"],row["kind"],json.loads(row["metadata"]),
-                                           data,tweet_handle=row["author_key"])
+                                           data,tweet_handle=row["author_key"],
+                                           author_rules=rules if row["namespace"]=="tweet_screenshot" else None)
             except (IntegrityError,CoreError,ValueError) as exc:
                 with self.db:
                     clear_projection(self.db,row["source_id"])

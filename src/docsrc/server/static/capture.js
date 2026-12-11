@@ -1589,6 +1589,89 @@ async function authorCoverage(offset=0) {
   for(const a of data.items)if(![...pick.options].some(o=>o.value===a.author_key))pick.append(new Option(a.display+" ("+a.unindexed+" unindexed)",a.author_key));
   authorNext=data.next_offset;field("index-authors-next").hidden=authorNext===null;
 }
+let authorReviewOffset=0,authorReviewNext=null,authorReviewGeneration=0,authorReviewBusy=false;
+async function authorIdentityReview(offset=0){
+  const generation=++authorReviewGeneration;
+  const panel=field("author-review-results");
+  panel.setAttribute("aria-busy","true");
+  field("author-review-summary").textContent="Scanning registered author metadata…";
+  try{
+    const q=new URLSearchParams({limit:"25",offset:String(offset),view:field("author-review-view").value,
+      query:field("author-review-query").value.trim()});
+    const data=await call(indexEndpoint("author-review")+"?"+q);
+    if(generation!==authorReviewGeneration)return;
+    authorReviewOffset=offset;authorReviewNext=data.next_offset;
+    field("author-review-summary").textContent=formatNumber(data.unresolved)+" unresolved name groups · "+
+      formatNumber(data.mapped)+" approved mappings · "+formatNumber(data.known_accounts)+" evidenced accounts";
+    panel.replaceChildren();
+    for(const group of data.items){
+      const card=append(panel,"section","");card.className="author-identity-card";
+      const head=append(card,"div","");head.className="row-heading";
+      append(head,"h3",group.display);
+      badge(head,group.mapping?"Mapped":group.candidate_count===1?"Suggested match":group.candidate_count?"Ambiguous name":"No exact match",
+        group.mapping?"good":group.candidate_count>1?"warn":"neutral");
+      quietText(card,formatNumber(group.sources)+" display-name-only screenshots");
+      if(group.mapping)quietText(card,"Approved mapping → "+group.mapping.display);
+      const evidence=append(card,"div","");evidence.className="toolbar";
+      if(group.sample)button(evidence,"Inspect screenshot",()=>openCapturedSource(group.sample.source_id,group.sample.version_id),"quiet");
+      if(group.candidates.length){
+        append(card,"h4","Matching account evidence");
+        const matches=append(card,"div","");matches.className="author-match-list";
+        for(const account of group.candidates){
+          const line=append(matches,"div","");line.className="author-match";
+          const left=append(line,"div","");append(left,"strong",account.display);
+          quietText(left,formatNumber(account.sources)+" registered sources with @"+account.handle);
+          const actions=append(line,"div","");actions.className="toolbar";
+          button(actions,"Inspect source",()=>openCapturedSource(account.sample.source_id,account.sample.version_id),"quiet");
+          if(!group.mapping)button(actions,"Select @"+account.handle,()=>{target.value="@"+account.handle;target.focus();},"quiet");
+        }
+        if(group.candidate_count>group.candidates.length)quietText(card,"More exact-name matches exist. Enter the correct evidenced handle manually.");
+      }else if(!group.mapping)quietText(card,"No matching display name is recorded with a handle. Enter an existing handle if you recognize this account.");
+      const form=append(card,"form","");form.className="toolbar author-merge-controls";
+      const targetLabel=append(form,"label","Twitter account");
+      const target=append(targetLabel,"input","");target.placeholder="@known_handle";target.maxLength=16;
+      target.value=group.mapping?"@"+group.mapping.handle:group.candidate_count===1?"@"+group.candidates[0].handle:"";
+      target.required=true;target.autocomplete="off";
+      const commit=append(form,"button",group.mapping?"Update mapping":"Approve merge");commit.className="primary";commit.type="submit";
+      form.onsubmit=report(async()=>{
+        if(authorReviewBusy)return;
+        const handle=target.value.trim().replace(/^@/,"").toLowerCase();
+        if(!/^[a-z0-9_]{1,15}$/.test(handle))throw Error("Enter a valid Twitter handle.");
+        if(!await confirmInline("Group "+group.display+" under @"+handle+" for these and future display-name-only screenshots in this collection? Accepted documents remain unchanged.","Approve mapping"))return;
+        await changeAuthorMapping(group,handle);
+      });
+      if(group.mapping)button(form,"Undo mapping",async()=>{
+        if(authorReviewBusy)return;
+        if(!await confirmInline("Remove this author mapping and restore original author grouping for its screenshots?","Undo mapping"))return;
+        await changeAuthorMapping(group,null);
+      },"quiet");
+    }
+    if(!data.items.length)emptyState(panel,"No author groups in this view.");
+    field("author-review-prev").hidden=offset===0;
+    field("author-review-next").hidden=authorReviewNext===null;
+  }catch(error){
+    if(generation===authorReviewGeneration)field("author-review-summary").textContent="Author scan failed. Scan again to retry.";
+    throw error;
+  }finally{if(generation===authorReviewGeneration)panel.removeAttribute("aria-busy");}
+}
+async function changeAuthorMapping(group,handle){
+  if(authorReviewBusy)return;
+  authorReviewBusy=true;
+  const controls=[...field("author-review-results").querySelectorAll("button,input")];
+  for(const c of controls)c.disabled=true;
+  try{
+    const result=await call(indexEndpoint("author-merge"),{alias:group.alias,digest:group.digest,handle});
+    field("status").textContent=(handle?"Author mapping approved. ":"Author mapping removed. ")+formatNumber(result.updated)+" screenshot projections updated."+
+      (result.catalog_missing?" "+formatNumber(result.catalog_missing)+" missing projections require library reconcile.":"");
+    markScopeUnchecked();field("dossier-detail").replaceChildren();
+    await Promise.all([authorIdentityReview(0),authorCoverage(),dossierPanel()]);
+  }finally{authorReviewBusy=false;for(const c of controls)c.disabled=false;}
+}
+field("author-review-filter").onsubmit=report(()=>authorIdentityReview(0));
+field("author-review-view").onchange=report(()=>authorIdentityReview(0));
+field("author-review-prev").onclick=report(()=>authorIdentityReview(Math.max(0,authorReviewOffset-25)));
+field("author-review-next").onclick=report(()=>authorIdentityReview(authorReviewNext));
+field("open-author-review").onclick=report(()=>showIndexTab("index-author-view"));
 function renderIndexTopics() {
   const panel=field("index-topics");panel.replaceChildren();
   const q=field("index-topic-filter").value.trim().toLowerCase(),scope=field("taxonomy-filter").value;
@@ -2134,7 +2217,7 @@ async function indexDashboard(load=false) {
   if(load)loadIndexConfig();
   await Promise.all([authorCoverage(),taxonomyPanel(),dossierPanel()]);
 }
-field("index-refresh").onclick=report(async()=>{if(!await canReloadReview())return;await indexDashboard(false);if(activeIndexTab==="index-review-view")await reviewPanel();});
+field("index-refresh").onclick=report(async()=>{if(!await canReloadReview())return;await indexDashboard(false);if(activeIndexTab==="index-review-view")await reviewPanel();if(activeIndexTab==="index-author-view")await authorIdentityReview(0);});
 field("index-load-config").onclick=report(async()=>{await indexStatus();loadIndexConfig();});
 field("index-authors-next").onclick=report(()=>authorCoverage(authorNext));
 field("index-dossiers-next").onclick=report(()=>dossierPanel(dossierNext));

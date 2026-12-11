@@ -92,6 +92,7 @@
 <button type="button" data-index-tab="index-build-view" aria-pressed="true">Indexing</button>
 <button type="button" data-index-tab="index-review-view" aria-pressed="false">Semantic review<span id="review-nav-count" class="nav-count" aria-hidden="true" hidden></span></button>
 <button type="button" data-index-tab="index-search-view" aria-pressed="false">Research</button>
+<button type="button" data-index-tab="index-author-view" aria-pressed="false">Authors</button>
 <button type="button" data-index-tab="index-taxonomy-view" aria-pressed="false">Taxonomy</button>
 <button type="button" data-index-tab="index-dossiers-view" aria-pressed="false">Dossiers</button>
 <button type="button" data-index-tab="index-history-view" aria-pressed="false">Job history</button>
@@ -131,7 +132,7 @@
 </form><div id="index-schedule" class="rows"></div></section>
 </div>
 <section class="card"><div class="section-heading"><div><h3>Recent indexing activity</h3><p class="muted">Batch elapsed time, completed document counts and reported token usage. Historical counts refer to retained job items.</p></div><button id="index-open-history" type="button" class="quiet">Job history</button></div><div id="index-recent" class="table-scroll"></div></section>
-<section class="card"><h3>Author coverage</h3><div id="index-author-coverage" class="table-scroll"></div><button id="index-authors-next" type="button" hidden>Next authors</button></section>
+<section class="card"><div class="section-heading"><h3>Author coverage</h3><button id="open-author-review" type="button" class="quiet">Review author identities</button></div><div id="index-author-coverage" class="table-scroll"></div><button id="index-authors-next" type="button" hidden>Next authors</button></section>
 </section>
 <section id="index-search-view" data-index-view hidden><section class="card"><h3>Research corpus</h3>
 <form id="research-form">
@@ -156,6 +157,18 @@
 <div id="semantic-review-bulk" class="toolbar" hidden></div></div>
 <div id="semantic-review-documents" class="rows review-list"></div>
 <div class="toolbar"><button id="semantic-review-prev" type="button" hidden>Previous documents</button><button id="semantic-review-next" type="button" hidden>Next documents</button></div>
+</section>
+<section id="index-author-view" data-index-view hidden>
+<section class="card"><h3>Author identity review</h3>
+<p class="muted">Scan this collection for Twitter screenshot authors recorded only by display name. Match them to existing evidenced handles. Suggestions never change authors until approved. No model calls or document text are needed.</p>
+<form id="author-review-filter" class="toolbar">
+<label>View <select id="author-review-view"><option value="unresolved">Unresolved</option><option value="mapped">Approved mappings</option><option value="all">All</option></select></label>
+<input id="author-review-query" aria-label="Filter author names" placeholder="Filter name or handle…" maxlength="512">
+<button type="submit" class="primary">Scan authors</button></form>
+<p id="author-review-summary" class="muted" role="status">Scan to find author groups.</p>
+</section>
+<div id="author-review-results" class="rows"></div>
+<div class="toolbar"><button id="author-review-prev" type="button" hidden>Previous authors</button><button id="author-review-next" type="button" hidden>Next authors</button></div>
 </section>
 <section id="index-taxonomy-view" data-index-view hidden>
 <div class="card taxonomy-card">

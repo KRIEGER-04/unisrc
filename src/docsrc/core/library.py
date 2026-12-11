@@ -619,9 +619,11 @@ class Library:
             if tweet is None:
                 tweet = self.db.execute("SELECT author_key FROM tweet_match_index WHERE source_id=?",
                                         (plan["source_id"],)).fetchone()
+            from .author_aliases import load_rules
+            rules=load_rules(self.installation.state,plan["collection"]) if plan["identity"]["namespace"]=="tweet_screenshot" else None
             projection = make_projection(plan["source_id"], plan["version_id"], plan["kind"],
                                          plan["metadata"], accepted_markdown,
-                                         tweet_handle=tweet["author_key"] if tweet else None)
+                                         tweet_handle=tweet["author_key"] if tweet else None,author_rules=rules)
         args = (plan["actor"], plan["collection"], plan["request_id"])
         with self.db:
             if not plan["duplicate"]:

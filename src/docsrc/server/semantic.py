@@ -9,7 +9,7 @@ from __future__ import annotations
 from pydantic import BaseModel,ConfigDict,Field
 from typing import Literal
 
-from docsrc.core import author_views,semantic_consolidation,semantic_dossiers,semantic_schedule,semantic_pipeline,semantic_review
+from docsrc.core import author_aliases,author_views,semantic_consolidation,semantic_dossiers,semantic_schedule,semantic_pipeline,semantic_review
 from docsrc.core.catalog import Catalog,Selection
 from docsrc.core.commands import CoreError,Conflict
 from docsrc.core.semantic_registry import SemanticRegistry
@@ -50,6 +50,12 @@ class BuildInput(BatchInput):
     # The independent optional call budget includes section-only batches.
     max_sources: int|None=Field(default=None,ge=1,le=2147483647)
     max_batches: int|None=Field(default=1,ge=1,le=100)
+
+
+class AuthorMergeInput(Strict):
+    alias: str=Field(min_length=1,max_length=512)
+    digest: str=Field(pattern=r"^[0-9a-f]{64}$")
+    handle: str|None=Field(default=None,max_length=16)
 
 
 class StopRunInput(Strict):
