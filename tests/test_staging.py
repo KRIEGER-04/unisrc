@@ -145,7 +145,7 @@ class StagingTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             stage=Staging(lib)
-            stage.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024,overflow="reject")
             value=packet("first","Sensitive fixture")
             first=acquire(lib,LOCAL_OWNER,command("stage",value))
             filtered=stage.review(LOCAL_OWNER,action("filter",first,"filter"))
@@ -182,8 +182,8 @@ class StagingTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             stage=Staging(lib)
-            self.assertEqual(stage.capacity(LOCAL_OWNER)["overflow_policy"],"reject")
-            stage.configure_limits(LOCAL_OWNER,"reference",max_items=3,max_bytes=1024,overflow="oldest-first")
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["overflow_policy"],"oldest-first")
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=3,max_bytes=1024)
             saved=lib.save(LOCAL_OWNER,command("accepted",packet("accepted","Accepted original"),AdmissionPolicy.AUTO_SAVE))
             deferred=stage.stage(LOCAL_OWNER,command("deferred",packet("deferred")))
             stage.review(LOCAL_OWNER,action("defer",deferred,"filter"))

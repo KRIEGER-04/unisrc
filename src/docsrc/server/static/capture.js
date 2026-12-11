@@ -345,7 +345,7 @@ async function settings() {
     ["Authentication",humanLabel(data.authentication)],["Private LAN HTTP",data.lan_http]]);
   field("max-items").value=String(data.staging.max_items);
   field("max-bytes").value=String(data.staging.max_bytes);
-  field("staging-overflow").value=data.staging.overflow_policy||"reject";
+  field("staging-overflow").value=data.staging.overflow_policy||"oldest-first";
   for(const control of controls)control.disabled=false;
   field("tag-vocabulary").replaceChildren();tagList(field("tag-vocabulary"),data.tag_vocabulary);
   const panel=field("credentials");panel.replaceChildren();

@@ -46,7 +46,7 @@ def overflow_policy_path(state: Path, collection: str) -> Path:
 def overflow_policy(state: Path, collection: str) -> str:
     path=overflow_policy_path(state,collection)
     if not os.path.lexists(path):
-        return "reject"
+        return "oldest-first"
     try:
         value=json.loads(read_regular(path,1024))
     except (ValueError,CoreError,OSError) as exc:

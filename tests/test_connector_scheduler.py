@@ -123,7 +123,7 @@ class SchedulerTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
             scheduler.configure(LOCAL_OWNER,self.fixture())
-            Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024)
+            Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024,overflow="reject")
             result=scheduler.poll(LOCAL_OWNER,"fixture")
             self.assertEqual(result["error_code"],"admission_blocked")
             self.assertTrue(result["pending_batch"])
@@ -248,7 +248,7 @@ class SchedulerTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
             scheduler.configure(LOCAL_OWNER,self.fixture())
-            Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024)
+            Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024,overflow="reject")
             result=scheduler.poll(LOCAL_OWNER,"fixture")
             self.assertTrue(result["pending_batch"])
             with self.assertRaises(Conflict):
