@@ -18,6 +18,9 @@ from .core.semantic_registry import SemanticRegistry
 def configure(parser, filters) -> None:
     actions = parser.add_subparsers(dest="index_action", required=True)
     actions.add_parser("status")
+    check = actions.add_parser("check", help="one synthetic provider request; no registry or corpus access")
+    check.add_argument("--model", default="codex")
+    check.add_argument("--allow-hosted", action="store_true", required=True)
     actions.add_parser("topics")
     listing=actions.add_parser("dossiers",help="list cached synthesis provenance and freshness")
     listing.add_argument("--limit",type=int,default=100)
@@ -285,3 +288,18 @@ def run_dossier(args, *, invoke=_invoke, provider=infer) -> dict:
         path.write_text(json.dumps(asdict(result),ensure_ascii=False,allow_nan=False),encoding="utf-8")
         path.chmod(0o600)
         return invoke(state,collection,["complete-dossier",job_id,*fence,"--response",str(path)])
+
+
+def run_check(args, *, provider=infer) -> dict:
+    """Explicit synthetic probe, independent of the installation."""
+    if not args.allow_hosted or args.destination is not None or args.collection is not None:
+        raise CoreError("provider check requires local consent and selects no collection")
+    try:
+        result=provider(args.model, 'Return only the JSON object {"ok":true}. Do not use tools.',
+                        {"fixture":"synthetic provider check"}, max_output_tokens=4096)
+        if result.response != {"ok":True}:
+            return {"state":"failed","error_code":"invalid_response"}
+        return {"state":"ok","model":args.model,"input_tokens":result.input_tokens,
+                "output_tokens":result.output_tokens,"cost":result.cost}
+    except ProviderError as exc:
+        return {"state":"failed","error_code":"provider_error",**exc.detail()}

@@ -117,3 +117,14 @@ class RestrictedCodexTest(unittest.TestCase):
             detail = cm.exception.detail()
             self.assertEqual(detail["provider_detail"], "codex_cli_configuration")
             self.assertNotIn("fixture-secret", str(detail))
+
+
+    def test_synthetic_provider_check(self):
+        from docsrc.cli import parser
+        from docsrc.semantic_cli import run_check
+        from docsrc.core.semantic_provider import Inference
+        args=parser().parse_args(["index","check","--model","codex","--allow-hosted"])
+        def fake(model, system, payload, **kwargs):
+            self.assertEqual(payload, {"fixture":"synthetic provider check"})
+            return Inference({"ok":True}, 42, 7, None)
+        self.assertEqual(run_check(args, provider=fake)["state"], "ok")

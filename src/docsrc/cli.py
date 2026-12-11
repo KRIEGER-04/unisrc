@@ -1003,9 +1003,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise CoreError("completion does not select a destination or collection")
             sys.stdout.write(completion.shellcode(args.shell))
             return 0
-        if args.command=="index" and args.index_action in {"run","consolidate","dossier"}:
-            from .semantic_cli import run,run_consolidation,run_dossier
-            result={"run":run,"consolidate":run_consolidation,"dossier":run_dossier}[args.index_action](args)
+        if args.command=="index" and args.index_action in {"run","consolidate","dossier","check"}:
+            from .semantic_cli import run,run_consolidation,run_dossier,run_check
+            result={"run":run,"consolidate":run_consolidation,"dossier":run_dossier,"check":run_check}[args.index_action](args)
             emit(result)
             return int("error_code" in result)
         if args.destination is not None or args.command in {"destinations","capture-status","retry-remote","discard-remote"}:
