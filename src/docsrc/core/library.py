@@ -22,6 +22,7 @@ from .installation import Installation
 from .models import AdmissionPolicy, Artifact, DocumentPacket, SourceIdentity, artifact_storage_name, fingerprint, sha256
 from .tweet_reconciliation import choose_source, combine
 from .catalog import classify_packet, make_projection, write_projection
+from .storage_layout import asset_directory, asset_name, native_asset_path, note_directory, note_stem
 from .retention import require_active, require_identity, require_request, require_no_deletion, identity_digest
 
 MARKDOWN_ROLE = "markdown"
@@ -306,33 +307,59 @@ class Library:
         verify(self._path(path),asset.digest,len(asset.data))
         return path,True
 
-    def _asset(self, collection: str, asset: Artifact) -> tuple[str, bool]:
-        # A shared object has a collection-scoped digest path. Its logical name
-        # and media type belong to each version's artifact manifest.
+    def _new_note_path(self, collection: str, kind: str, packet: DocumentPacket, source_id: str) -> str:
+        directory = note_directory(collection, kind, packet)
+        stem = note_stem(packet, kind)
+        for name in (stem + ".md", stem + " - " + source_id[:12] + ".md",
+                     stem + " - " + source_id + ".md"):
+            path = directory + "/" + name
+            target = self._path(path, create=True)
+            if not os.path.lexists(target) and not self.db.execute(
+                """SELECT 1 FROM artifacts WHERE path=?
+                   UNION ALL SELECT 1 FROM observation_artifacts WHERE path=?
+                   UNION ALL SELECT 1 FROM semantic_note_projections WHERE path=?""",
+                (path, path, path),
+            ).fetchone():
+                return path
+        raise Conflict("all candidate canonical note filenames are occupied")
+
+    def _asset(self, collection: str, kind: str, source_id: str, asset: Artifact, *,
+               adoption: bool = False) -> tuple[str, bool]:
+        # An in-place adoption must leave the complete legacy reference tree
+        # byte-for-byte unchanged, even when evidence has to be recovered
+        # from external roots. Its additional closure remains private.
+        directory = asset_directory(collection, kind, asset)
         digest, size = asset.digest, len(asset.data)
-        path = f".docsrc/assets/{collection}/{artifact_storage_name(asset)}"
-        owners = self.db.execute(
-            """SELECT a.sha256,a.size,s.collection FROM artifacts a
-               JOIN versions v ON v.id=a.version_id JOIN sources s ON s.id=v.source_id
-               WHERE a.path=? UNION ALL SELECT sha256,size,collection FROM observation_artifacts
-               WHERE path=?""", (path, path),
-        ).fetchall()
-        # Previously adopted immutable assets stay at their exact legacy
-        # paths, including when a later metadata edit or provider refresh
-        # retains the same original. Never reuse canonical Markdown as an
-        # attachment or adopt an unregistered path by hash alone.
-        if not owners:
-            reused=self.db.execute("""SELECT DISTINCT a.path FROM artifacts a JOIN versions v ON v.id=a.version_id
-                JOIN sources s ON s.id=v.source_id WHERE s.collection=? AND a.role<>'markdown'
-                AND a.sha256=? AND a.size=? AND a.media_type=? ORDER BY a.path""",
-                (collection,digest,size,asset.media_type)).fetchall()
+        path = (f".docsrc/assets/{collection}/{artifact_storage_name(asset)}" if adoption
+                else f"{directory}/{asset_name(asset)}")
+        # Preserve registered originals/attachments of this source, including
+        # adopted or earlier native paths. For new sources, share exact bytes
+        # within the same document-type directory only.
+        reused = self.db.execute("""SELECT DISTINCT a.path, v.source_id FROM artifacts a
+            JOIN versions v ON v.id=a.version_id JOIN sources s ON s.id=v.source_id
+            WHERE s.collection=? AND a.role<>'markdown' AND a.sha256=? AND a.size=? AND a.media_type=?
+            AND (v.source_id=? OR a.path LIKE ?)
+            ORDER BY a.path""", (collection, digest, size, asset.media_type, source_id, directory + "/%")).fetchall()
+        if not adoption:
             for row in reused:
-                if legacy_owned_path(collection,row["path"]):
-                    return self._adopt_asset(collection,asset,row["path"])
+                candidate = row["path"]
+                if row["source_id"] == source_id or str(PurePosixPath(candidate).parent) == directory:
+                    if (legacy_owned_path(collection, candidate)
+                            or native_asset_path(collection, candidate, digest)
+                            or candidate == f".docsrc/assets/{collection}/{artifact_storage_name(asset)}"):
+                        path = candidate
+                        break
+        owners = self.db.execute(
+            """SELECT a.role,a.sha256,a.size,s.collection FROM artifacts a
+               JOIN versions v ON v.id=a.version_id JOIN sources s ON s.id=v.source_id
+               WHERE a.path=? UNION ALL SELECT role,sha256,size,collection FROM observation_artifacts
+               WHERE path=? UNION ALL SELECT 'markdown',sha256,size,collection FROM semantic_note_projections
+               WHERE path=?""", (path, path, path),
+        ).fetchall()
         target = self._path(path, create=True)
         if owners:
-            if any(row["sha256"] != digest or row["size"] != size or row["collection"] != collection
-                   for row in owners):
+            if any(row["role"] == MARKDOWN_ROLE or row["sha256"] != digest or row["size"] != size
+                   or row["collection"] != collection for row in owners):
                 raise IntegrityError("shared artifact ownership conflicts with its digest")
             verify(target, digest, size)
             return path, True
@@ -463,7 +490,9 @@ class Library:
         else:
             source_id = uuid4().hex
             canonical = packet.identity
-            base = f"{request.collection}/{canonical.namespace}/{source_id}"
+            kind = classify_packet(packet, canonical.namespace)
+            markdown_path = self._new_note_path(request.collection, kind, packet, source_id) if adoption is None else adoption.markdown_path
+            base = str(PurePosixPath(markdown_path).parent)
             if adoption is not None:
                 markdown_path=adoption.markdown_path
                 base=str(PurePosixPath(markdown_path).parent)
@@ -471,8 +500,10 @@ class Library:
                                    (markdown_path,markdown_path,markdown_path)).fetchone():
                     raise Conflict("legacy canonical note already has an owner")
                 verify(self._path(markdown_path),sha256(adoption.markdown),len(adoption.markdown))
-        if markdown_path is None:
-            markdown_path=f"{base}/document.md"
+        kind = classify_packet(packet, canonical.namespace)
+        if source and (duplicate or packet.provenance.producer == "metadata-reconcile"):
+            kind = self.db.execute("SELECT kind FROM versions WHERE id=?",
+                                   (version_id if duplicate else source["current_version_id"],)).fetchone()["kind"]
 
         if not duplicate:
             from .author_views import check_inventory
@@ -485,11 +516,11 @@ class Library:
             for asset in sorted(assets, key=lambda a: (a.role, a.name)):
                 existing=adoption.assets.get((asset.role,asset.name)) if adoption is not None else None
                 path,reused=(self._adopt_asset(request.collection,asset,existing) if existing is not None
-                             else self._asset(request.collection,asset))
+                             else self._asset(request.collection,kind,source_id,asset,adoption=adoption is not None))
                 entries.append({"role": asset.role, "name": asset.name, "media_type": asset.media_type,
                                 "path": path, "relative_to_note": posixpath.relpath(path, base or "."),
                                 "sha256": asset.digest, "size": len(asset.data),
-                                **({"adopt_existing":True} if legacy_owned_path(request.collection,path) else {})})
+                                **({"adopt_existing":True} if existing is not None else {})})
                 contents.append(None if reused else asset.data)
 
         if not duplicate:
@@ -511,10 +542,6 @@ class Library:
                 verify(target,entry["sha256"],entry["size"])
             if content is not None:
                 write_new(work / str(index), content)
-        kind = classify_packet(packet, canonical.namespace)
-        if packet.provenance.producer == "metadata-reconcile" and source:
-            kind = self.db.execute("SELECT kind FROM versions WHERE id=?",
-                                   (source["current_version_id"],)).fetchone()["kind"]
         plan = {
             "actor": actor.id, "collection": request.collection, "request_id": request.request_id,
             "source_id": source_id, "version_id": version_id, "identity": asdict(canonical),

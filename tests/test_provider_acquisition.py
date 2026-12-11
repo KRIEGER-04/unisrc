@@ -145,7 +145,7 @@ class ProviderTest(unittest.TestCase):
             saved=lib.save(LOCAL_OWNER,cmd("first",first))
             from docsrc.core.library import write_new
             def interrupt(path,data):
-                if path.parent == self.notes/".docsrc"/"assets"/"reference":
+                if path.parent == self.notes/"reference"/"documents"/"raw":
                     raise OSError("fixture interruption")
                 return write_new(path,data)
             with patch("docsrc.core.library.write_new",side_effect=interrupt):

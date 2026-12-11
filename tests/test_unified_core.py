@@ -91,7 +91,7 @@ class UnifiedCoreTest(unittest.TestCase):
         from docsrc.core import library as implementation
         real_write = implementation.write_new
         def interrupted(path: Path, data: bytes) -> None:
-            if path.name == "document.md":
+            if path.name == "Test.md":
                 raise OSError("simulated interruption")
             real_write(path, data)
         with open_installation(self.state) as (i, db):
@@ -118,7 +118,7 @@ class UnifiedCoreTest(unittest.TestCase):
         real_write = implementation.write_new
 
         def interrupted(path: Path, data: bytes) -> None:
-            if path.name == "document.md":
+            if path.name == "Test.md":
                 raise OSError("simulated interruption")
             real_write(path, data)
 
@@ -192,7 +192,7 @@ class UnifiedCoreTest(unittest.TestCase):
             first_bytes = library.read_markdown(LOCAL_OWNER, first.source_id)
 
             def interrupted(path: Path, data: bytes) -> None:
-                if path.name == "document.md":
+                if path.name == "Test.md":
                     raise OSError("simulated interruption")
                 real_write(path, data)
 
@@ -303,7 +303,7 @@ class UnifiedCoreTest(unittest.TestCase):
     def test_untracked_asset_is_not_adopted_even_if_bytes_match(self) -> None:
         with open_installation(self.state) as (i, db):
             library = Library(i, db)
-            target = self.notes / ".docsrc" / "assets" / "reference" / sha256(b"original")
+            target = self.notes / "reference" / "documents" / "raw" / (sha256(b"original") + ".txt")
             target.parent.mkdir(parents=True)
             target.write_bytes(b"original")
             with self.assertRaises(Conflict):

@@ -232,6 +232,7 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
         paths.setdefault(row["path"],[]).append(dict(row))
     files=[]
     from .library import legacy_owned_path
+    from .storage_layout import native_note_path, native_asset_path
     adopted=bool(db.execute("""SELECT 1 FROM artifacts a JOIN versions v ON v.id=a.version_id
                               WHERE v.source_id=? AND a.role='legacy_representation'""",(source_id,)).fetchone())
     for path,refs in sorted(paths.items()):
@@ -251,13 +252,13 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
             legacy=(adopted and legacy_owned_path(collection,path)
                     and parts[-1].lower().endswith(".md")
                     and (not parts[-1].startswith(".") or parts[-1]==".version-"+first["owner"]+".md"))
-            if not (native or legacy):
+            if not (native or legacy or native_note_path(collection,path,first["owner"])):
                 blockers.append("unexpected canonical Markdown path: "+path)
         else:
             parts=path_parts(path)
             native=(len(parts)==4 and parts[:3]==(".docsrc","assets",collection) and re.fullmatch(
                     re.escape(first["sha256"])+r"(?:\.[a-z0-9]+)?",parts[3]))
-            if not native and not legacy_owned_path(collection,path):
+            if not native and not native_asset_path(collection,path,first["sha256"]) and not legacy_owned_path(collection,path):
                 blockers.append("unexpected registered artifact path: "+path)
     # The visible enrichment is owned separately; include it in the same
     # exact confirmation and durable quarantine/purge, not an untracked file.

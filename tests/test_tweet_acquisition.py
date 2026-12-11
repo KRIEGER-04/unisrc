@@ -76,7 +76,7 @@ class TweetAcquisitionTest(unittest.TestCase):
                 self.assertIn("Earlier context", note)
                 self.assertIn("Quoted text", note)
                 self.assertNotIn("docsrc-asset:", note)
-                self.assertIn("../../../.docsrc/assets/reference/" + sha256(image), note)
+                self.assertIn("../assets/" + sha256(image), note)
                 refreshed = acquire(lib, LOCAL_OWNER, command("refresh", url, True))
                 self.assertEqual(refreshed.version_id, first.version_id)
                 self.assertEqual(refreshed.status, "duplicate")

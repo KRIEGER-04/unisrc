@@ -596,7 +596,7 @@ class ObsidianBridgeTest(unittest.TestCase):
                     self.assertEqual(result,replay)
                     self.assertEqual(provider.call_count,1)
                 self.assertTrue(result["vault_path"].startswith("Docsrc/reference/"))
-                self.assertIn("../Docsrc/.docsrc/assets/",result["markdown"])
+                self.assertIn("../Docsrc/reference/tweets/assets/",result["markdown"])
                 with self.assertRaises(Conflict):
                     local_embed(lib,LOCAL_OWNER,"reference",URL,**{**opts,"expected_installation":"0"*32})
                 staged=local_embed(lib,LOCAL_OWNER,"reference","https://x.com/i/status/456",
