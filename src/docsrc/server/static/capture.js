@@ -1,5 +1,6 @@
 const field = id => document.getElementById(id);
 let pending, csrf, next, selectedCollection;
+let browserSession=null,sessionRenewal=null,sessionSuspended=false;
 let activePage = "overview-page", activeIndexTab="index-build-view", libraryNext, captureNext;
 const selectedStage = new Map();
 // randomUUID requires a secure context; getRandomValues is also available on
@@ -19,15 +20,75 @@ function scopedPath(path) {
   }
   return path;
 }
+function sessionDetails(session) {
+  csrf=session.csrf;
+  browserSession={authentication:session.authentication,installation:session.installation_id,
+    expiresAt:Date.now()+Math.max(0,session.expires_in)*1000};
+}
+function requireSignIn(message="Your session expired. Sign in again to continue.") {
+  sessionSuspended=true;
+  field("dashboard").hidden=true;field("login-brand").hidden=false;field("connect").hidden=false;
+  field("notice").classList.remove("error");
+  field("status").textContent=message;
+}
+async function request(path,body,authorization) {
+  const headers={"Content-Type":"application/json"};
+  if(authorization)headers.Authorization="Bearer "+authorization;
+  if(csrf&&body!==undefined)headers["X-CSRF-Token"]=csrf;
+  if(browserSession&&!path.startsWith("/api/v2/session"))
+    headers["X-Docsrc-Installation"]=browserSession.installation;
+  return fetch(scopedPath(path),{method:body===undefined?"GET":"POST",
+    cache:"no-store",credentials:"same-origin",redirect:"error",headers,
+    body:body===undefined?undefined:JSON.stringify(body)});
+}
+async function renewTrustedSession() {
+  if(browserSession?.authentication!=="trusted")throw Error("Sign in again to continue.");
+  if(!sessionRenewal){
+    const installation=browserSession.installation,collection=selectedCollection;
+    sessionRenewal=(async()=>{
+      // This is the same automatic owner-session establishment used on
+      // initial load of an explicitly trusted listener. Never downgrade a
+      // required-auth session, or retarget a pending operation.
+      const access=await (await request("/api/v2/access")).json();
+      if(access.authentication!=="trusted"){
+        requireSignIn("This listener now requires an owner token. Sign in again.");
+        throw Error("Sign in again to continue.");
+      }
+      // Another tab may already have renewed the cookie.
+      let response=await request("/api/v2/session");
+      if(response.status===401)response=await request("/api/v2/session",{});
+      if(!response.ok)throw Error("Could not reconnect to this workspace. Reload to reconnect.");
+      const session=await response.json();
+      if(session.authentication!=="trusted"||session.installation_id!==installation||
+          (collection&&!session.collections.includes(collection))){
+        requireSignIn("Workspace or access changed. Reload before continuing.");
+        throw Error("Workspace changed. Reload before continuing.");
+      }
+      sessionDetails(session);
+    })().finally(()=>{sessionRenewal=null;});
+  }
+  await sessionRenewal;
+}
 async function call(path, body, authorization) {
-  const headers = {"Content-Type": "application/json"};
-  if (authorization) headers.Authorization = "Bearer " + authorization;
-  if (csrf && body !== undefined) headers["X-CSRF-Token"] = csrf;
-  const response = await fetch(scopedPath(path), {method: body === undefined ? "GET" : "POST",
-    cache:"no-store", credentials:"same-origin", redirect:"error", headers,
-    body:body === undefined ? undefined : JSON.stringify(body)});
-  const result = await response.json();
-  if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "Request failed (" + response.status + ")");
+  const sessionRoute=path.startsWith("/api/v2/session")||path==="/api/v2/access";
+  // Renew trusted sessions before a write would expire. Never resend an
+  // uncertain mutation or store an owner bearer token in browser storage.
+  if(!sessionRoute&&browserSession?.authentication==="trusted"&&Date.now()>=browserSession.expiresAt-15000)
+    await renewTrustedSession();
+  const issuedCsrf=csrf;
+  let response=await request(path,body,authorization);
+  if(response.status===401&&!sessionRoute&&browserSession){
+    if(browserSession.authentication==="trusted"){
+      if(issuedCsrf===csrf)await renewTrustedSession();
+      if(body===undefined)response=await request(path);
+      else throw Error("Session renewed. Retry the action.");
+    }else{
+      requireSignIn();
+      throw Error("Your session expired. Sign in again to continue.");
+    }
+  }
+  const result=await response.json();
+  if(!response.ok)throw new Error(typeof result.detail==="string"?result.detail:"Request failed ("+response.status+")");
   return result;
 }
 function report(fn) {
@@ -273,13 +334,19 @@ field("collection-create").onsubmit=report(async()=>{
   switchCollection(result.id);
 });
 async function connected(session) {
-  csrf=session.csrf;
+  const resume=sessionSuspended&&browserSession?.installation===session.installation_id&&
+    selectedCollection&&session.collections.includes(selectedCollection);
+  sessionDetails(session);sessionSuspended=false;
   field("logout").hidden=session.authentication==="trusted";
   field("session-label").textContent=session.authentication==="trusted"?"Trusted local access":"Owner session";
   document.body.classList.add("connected");
   field("login-brand").hidden=true;
   field("trusted-warning").hidden=session.authentication!=="trusted"||["127.0.0.1","localhost"].includes(location.hostname);
   field("token").value="";field("connect").hidden=true;field("dashboard").hidden=false;
+  if(resume){
+    field("status").textContent="Signed in. Your unsaved edits are unchanged.";
+    return;
+  }
   const available=session.collections||[];
   const route=new URLSearchParams(location.hash.slice(1));
   const requested=route.get("collection");
@@ -1165,28 +1232,68 @@ async function reviewPanel(offset=0) {
     quietText(row,[item.date_key,...item.authors].filter(Boolean).join(" · "));
     append(row,"p",item.summary).className="source-summary";
     const version="/api/v2/library/"+item.source_id+"/versions/"+item.version_id;
-    const preview=append(row,"div","");preview.hidden=true;
-    button(row,"Read source",async()=>{
-      if(!preview.hidden){preview.hidden=true;return;}
-      const value=await call(version+"/preview");
-      preview.replaceChildren();append(preview,"pre",value.text).className="source-preview";
-      if(value.truncated)append(preview,"p","Preview limited to 64 KiB; download for full text.");
-      preview.hidden=false;
+    const previewControls=append(row,"div","");previewControls.className="toolbar source-actions";
+    const preview=document.createElement("div");preview.className="review-source-preview";preview.hidden=true;
+    const toggle=button(previewControls,"Read source",async()=>{
+      if(!preview.hidden){
+        preview.hidden=true;preview.replaceChildren();
+        toggle.textContent="Read source";toggle.setAttribute("aria-expanded","false");return;
+      }
+      toggle.disabled=true;
+      try{
+        // Read the current authorized source each time. No stale source
+        // content survives a close or a collection/source withdrawal.
+        const value=await call(version+"/body-preview");
+        preview.replaceChildren();append(preview,"pre",value.text).className="source-preview";
+        if(value.truncated)quietText(preview,"Preview limited to 64 KiB; download the accepted note for full content.");
+        preview.hidden=false;
+        toggle.textContent="Hide source";toggle.setAttribute("aria-expanded","true");
+      }finally{toggle.disabled=false;}
     });
-    link(row,"Download accepted Markdown",version+"/markdown",true);
-    const chosen=append(row,"div","");chosen.className="toolbar tag-editor-chips";
+    preview.id="review-source-"+item.source_id;
+    toggle.setAttribute("aria-controls",preview.id);toggle.setAttribute("aria-expanded","false");
+    link(previewControls,"Download original note",version+"/markdown",true);
+    row.append(preview);
+    const chosen=append(row,"div","");chosen.className="review-tag-groups";
     function render(){
       chosen.replaceChildren();
-      for(const tag of [...tags].sort()){
-        const t=indexTopics.find(x=>x.path===tag);
-        const chip=append(chosen,"span",tag+(t?.provisional?" (provisional)":item.pending.includes(tag)?" (pending assignment)":
-          !item.approved.includes(tag)?" (edited)":" (approved)")+" ");
-        chip.className="semantic-tag-chip";
-        chip.dataset.tone=t?.provisional||item.pending.includes(tag)?"warn":item.approved.includes(tag)?"good":"accent";
-        button(chip,"×",()=>{reviewDirty=true;tags.delete(tag);render();},"quiet");
-        chip.lastElementChild.setAttribute("aria-label","Remove "+tag);
+      const approved=[...tags].filter(tag=>item.approved.includes(tag)).sort();
+      const proposed=[...tags].filter(tag=>!item.approved.includes(tag)).sort();
+      const removed=item.approved.filter(tag=>!tags.has(tag)).sort();
+      function group(title,items,kind,description){
+        const block=append(chosen,"section","");block.className="review-tag-group";block.dataset.kind=kind;
+        const head=append(block,"div","");head.className="review-tag-heading";
+        append(head,"h5",title);append(head,"span",String(items.length)).className="review-tag-count";
+        if(description)quietText(block,description);
+        const chips=append(block,"div","");chips.className="toolbar review-tag-chips";
+        return {block,chips};
       }
-      if(!tags.size)append(chosen,"span","No semantic tags selected.");
+      const assigned=group("Assigned tags",approved,"assigned","Already committed to this document.");
+      const pending=group("Proposed changes",proposed,"proposed","Not yet committed. Save to approve the selected tags.");
+      function chip(parent,tag,detail){
+        const el=append(parent,"span","");el.className="semantic-tag-chip";
+        append(el,"span",tag).className="semantic-tag-path";
+        if(detail)append(el,"small",detail).className="semantic-tag-detail";
+        const remove=button(el,"×",()=>{reviewDirty=true;tags.delete(tag);render();},"quiet");
+        remove.setAttribute("aria-label","Remove "+tag);
+      }
+      for(const tag of approved)chip(assigned.chips,tag);
+      if(!approved.length)quietText(assigned.chips,"No assigned tags selected.");
+      for(const tag of proposed){
+        const topic=indexTopics.find(t=>t.path===tag);
+        chip(pending.chips,tag,topic?.provisional?"New topic — approval required":
+          item.pending.includes(tag)?"Existing topic — assignment pending":
+          topic?"Added — existing topic":"Added — new topic");
+      }
+      if(!proposed.length)quietText(pending.chips,"No tags awaiting approval.");
+      if(removed.length){
+        const deletion=group("Removed on save",removed,"removed","These committed assignments remain in the note until you save.");
+        for(const tag of removed){
+          const el=append(deletion.chips,"span","");el.className="semantic-tag-chip";
+          append(el,"span",tag).className="semantic-tag-path";
+          button(el,"Undo",()=>{tags.add(tag);reviewDirty=true;render();},"quiet").setAttribute("aria-label","Restore "+tag);
+        }
+      }
     }
     render();
     topicPicker(row,{allowNew:true,placeholder:"Search existing tags or type a new path…"},tag=>{reviewDirty=true;tags.add(tag);render();});
@@ -1340,7 +1447,7 @@ field("research-export").onclick=report(async()=>{
     (data.omitted_sources===null?data.omitted+" omitted entries":data.omitted_sources+" omitted sources");
 });
 setInterval(async()=>{
-  if(activePage!=="index-page"||!selectedCollection||indexPollBusy||document.hidden)return;
+  if(activePage!=="index-page"||!selectedCollection||indexPollBusy||document.hidden||sessionSuspended)return;
   indexPollBusy=true;
   try{
     const s=await indexStatus(),nextSignature=signature(s);

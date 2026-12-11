@@ -702,10 +702,22 @@ class Handler(BaseHTTPRequestHandler):
         if match and not post:
             self._json(200,{"items":lib.versions(actor,match[1],collection)})
             return
-        match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/(markdown|preview)",path)
+        match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/(markdown|preview|body-preview)",path)
         if match and not post:
             data=lib.read_markdown(actor,match[1],collection,version_id=match[2])
-            if match[3]=="preview":
+            if match[3]=="body-preview":
+                if parsed.query:
+                    raise HttpError(404,"unknown preview route")
+                # Semantic review shows only the current accepted body, never
+                # the registry's metadata or an editable visible projection.
+                current=lib.db.execute("""SELECT 1 FROM sources WHERE collection=? AND id=?
+                    AND current_version_id=? AND visibility='active'""",
+                    (collection,match[1],match[2])).fetchone()
+                if current is None:
+                    raise Conflict("source version changed; refresh review")
+                from .semantic import body_preview
+                self._json(200,body_preview(data))
+            elif match[3]=="preview":
                 self._json(200,{"text":data[:65536].decode("utf-8","ignore"),"truncated":len(data)>65536})
             else:
                 self._send(200,data,"text/plain; charset=utf-8",{"Content-Disposition":'attachment; filename="document.md"'})

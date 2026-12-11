@@ -174,8 +174,31 @@ const assert = require("node:assert/strict");
     await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
     const reviewRow=page.locator("#semantic-review-documents > section").first();
     await reviewRow.filter({hasText:"Synthetic funding summary."}).waitFor();
+    await reviewRow.locator(".review-tag-group[data-kind=assigned]").filter({hasText:"Assigned tags"}).waitFor();
+    await reviewRow.locator(".review-tag-group[data-kind=proposed]").filter({hasText:"Proposed changes"}).waitFor();
+    assert.equal(await reviewRow.locator('[data-kind=assigned] .semantic-tag-chip').count(),0);
+    assert.equal(await reviewRow.locator('[data-kind=proposed] .semantic-tag-chip').count(),2);
     await reviewRow.getByRole("button",{name:"Read source",exact:true}).click();
-    await reviewRow.locator("pre").filter({hasText:"A staged browser input"}).waitFor();
+    const sourcePreview=reviewRow.locator(".review-source-preview pre");
+    await sourcePreview.filter({hasText:"A staged browser input"}).waitFor();
+    assert.ok(!(await sourcePreview.textContent()).includes("docsrc_source_id"));
+    assert.ok(!(await sourcePreview.textContent()).startsWith("---"));
+    assert.equal(await sourcePreview.getAttribute("contenteditable"),null);
+    await reviewRow.getByRole("button",{name:"Hide source",exact:true}).click();
+    assert.equal(await sourcePreview.count(),0);
+    // Simulate an expired cookie on reopen. Trusted listeners establish a
+    // fresh same-origin session; required listeners request explicit login.
+    await page.context().clearCookies();
+    await reviewRow.getByRole("button",{name:"Read source",exact:true}).click();
+    if(!trusted){
+      await page.getByLabel("Access token").waitFor({state:"visible"});
+      await page.getByLabel("Access token").fill(owner.token);
+      await page.getByRole("button",{name:"Connect",exact:true}).click();
+      await reviewRow.getByRole("button",{name:"Read source",exact:true}).click();
+    }
+    await sourcePreview.filter({hasText:"A staged browser input"}).waitFor();
+    await reviewRow.getByRole("button",{name:"Hide source",exact:true}).click();
+    assert.equal(await page.locator("#status").filter({hasText:"authentication required"}).count(),0);
     await reviewRow.getByRole("button",{name:"Remove obsolete",exact:true}).click();
     await reviewRow.getByRole("button",{name:"Remove funding",exact:true}).click();
     // Alias filtering is entirely local; the canonical path is selected.

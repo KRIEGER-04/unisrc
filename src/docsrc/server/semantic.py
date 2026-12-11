@@ -117,6 +117,24 @@ class ReviewDocumentsInput(Strict):
     edits: list[ReviewDocumentInput]=Field(min_length=1,max_length=128)
 
 
+def body_preview(data: bytes) -> dict:
+    """Read-only body from the verified accepted note, excluding YAML header.
+
+    Match whole delimiter lines like semantic note publication. Fail closed on
+    an unclosed leading header rather than displaying metadata accidentally.
+    Bound the body, not the metadata-inclusive input.
+    """
+    text=data.decode("utf-8-sig").replace("\r\n","\n")
+    lines=text.splitlines(keepends=True)
+    if lines and lines[0].rstrip("\n")=="---":
+        end=next((i for i in range(1,len(lines)) if lines[i].rstrip("\n") in {"---","..."}),None)
+        if end is None:
+            raise ValueError("unclosed frontmatter")
+        text="".join(lines[end+1:]).lstrip("\n")
+    raw=text.encode("utf-8")
+    return {"text":raw[:65536].decode("utf-8","ignore"),"truncated":len(raw)>65536}
+
+
 def status(library,actor,collection: str,worker=None) -> dict:
     value=SemanticRegistry(library.db).status(actor,collection)
     recent=[dict(r) for r in library.db.execute("""SELECT id,kind,model,state,created_at,finished_at,

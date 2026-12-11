@@ -95,6 +95,10 @@ it is not selected again for paid indexing. Section topics remain local until
 the complete source is classified. Only committed assignments and approved
 definitions participate in published native tags, topic retrieval and views.
 
+The dashboard separates already assigned tags from proposed changes, including
+manually added tags and removals that take effect on save. Source review uses
+a read-only preview of the current verified accepted Markdown body without
+frontmatter; downloading the original note preserves the complete evidence.
 The dashboard loads the bounded taxonomy into a collection-local client cache.
 Search by path, label or alias, choose from the filtered dropdown, or create a
 new path. Edit one or several document tag sets; previously committed

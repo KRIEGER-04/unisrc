@@ -292,6 +292,12 @@ serve(state,0,authentication="required")
         item=queue["items"][0]
         self.assertEqual(item["approved"],["funding"])
         self.assertEqual(item["pending"],["liquidity"])
+        preview_path="/api/v2/collections/reference/library/"+item["source_id"]+"/versions/"+item["version_id"]+"/body-preview"
+        preview=self.owner_call("GET",preview_path)
+        self.assertEqual(preview["text"].strip(),"Original funding analysis.")
+        self.assertFalse(preview["truncated"])
+        self.assertEqual(self.http("GET",preview_path)[0],401)
+        self.assertEqual(self.http("GET",preview_path,headers=self.bearer(reader))[0],403)
         edit={k:item[k] for k in ("source_id","version_id","job_id")}
         result=self.owner_call("POST",base+"review-documents",{"revision":queue["revision"],
             "edits":[{**edit,"tags":["funding","liquidity"]}]})
@@ -983,6 +989,18 @@ serve(state,0,authentication="required")
 
 
 class CaptureCoreTest(unittest.TestCase):
+    def test_body_preview_hides_header_before_applying_byte_limit(self):
+        from docsrc.server.semantic import body_preview
+        data=("\ufeff---\r\nprivate: "+("m"*70000)+"\r\n---not-a-delimiter\r\n---\r\n\r\nBody <script> is literal.\n").encode()
+        self.assertEqual(body_preview(data),{"text":"Body <script> is literal.\n","truncated":False})
+        self.assertEqual(body_preview(b"Plain body"),{"text":"Plain body","truncated":False})
+        with self.assertRaises(ValueError):
+            body_preview(b"---\nprivate: hidden")
+        bounded=body_preview(("---\nkey: x\n---\n"+"\u20ac"*30000).encode())
+        self.assertTrue(bounded["truncated"])
+        self.assertLessEqual(len(bounded["text"].encode()),65536)
+
+
     def test_browser_observations_reuse_native_tweet_without_download(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);state=root/"state";notes=root/"notes"

@@ -197,7 +197,7 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .review-list .review-document{padding:22px;display:grid;gap:8px;justify-items:start}
 .review-document>.row-heading{width:100%;align-items:center}
 .review-document .source-summary{margin:0 0 8px}
-.review-document .tag-editor-chips{width:100%;padding-top:12px;border-top:1px solid var(--border);gap:8px}
+.review-document .review-tag-groups{width:100%;display:grid;gap:12px;padding-top:12px;border-top:1px solid var(--border)}
 .review-document>div,.review-document>p{max-width:100%}
 .semantic-tag-chip{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;border:1px solid var(--border);border-radius:7px;padding:4px 8px;color:var(--text);background:var(--surface-3);font-size:12px;overflow-wrap:anywhere}
 .semantic-tag-chip[data-tone=warn]{color:var(--warn);background:var(--warn-soft);border-color:color-mix(in srgb,var(--warn) 24%,transparent)}
@@ -238,7 +238,25 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 #capture label:has(#capture-note) textarea{min-height:72px}
 #semantic-review-mode-form{align-items:end}
 #semantic-review-mode-form label{flex:1;flex-direction:column;align-items:stretch}
-.review-document .tag-editor-chips:before{content:"Assigned and proposed tags";width:100%;font-size:11px;font-weight:650;color:var(--muted);letter-spacing:.02em}
+.review-tag-group{min-width:0;padding:12px 14px;border:1px solid var(--border);border-radius:9px;background:var(--surface-2)}
+.review-tag-heading{display:flex;align-items:center;gap:8px}
+.review-tag-heading h5{margin:0;font-size:13px;font-weight:650}
+.review-tag-count{font-size:11px;font-weight:650;color:var(--muted);background:var(--surface-3);border-radius:4px;padding:1px 6px}
+.review-tag-group p.muted{margin:4px 0 9px;font-size:12px}
+.review-tag-chips{gap:6px}
+.review-tag-chips>.muted{margin:0}
+.review-tag-group[data-kind=proposed]{border-color:color-mix(in srgb,var(--warn) 32%,var(--border))}
+.review-tag-group[data-kind=proposed] .review-tag-heading h5{color:var(--warn)}
+.review-tag-group[data-kind=removed] .semantic-tag-path{text-decoration:line-through}
+.review-tag-group[data-kind=removed] .review-tag-heading h5{color:var(--danger)}
+.review-tag-group[data-kind=assigned] .semantic-tag-chip{background:var(--surface-3);color:var(--text)}
+.review-tag-group[data-kind=proposed] .semantic-tag-chip{background:var(--warn-soft);color:var(--warn);border-color:color-mix(in srgb,var(--warn) 24%,transparent)}
+.review-tag-group .semantic-tag-chip{font-size:12px;gap:5px 7px;padding:3px 7px;max-width:100%}
+.semantic-tag-path{overflow-wrap:anywhere;min-width:0}
+.semantic-tag-detail{font-size:10px;line-height:1.3;font-weight:550;border-left:1px solid currentColor;padding-left:7px}
+.review-source-preview{width:100%;min-width:0}
+.review-source-preview pre{margin:4px 0 8px;white-space:pre-wrap;overflow-wrap:anywhere}
+.source-actions{gap:12px}
 #semantic-review-documents .toolbar>input[type=search]{flex:1 1 260px}
 #semantic-review-documents .toolbar>select{flex:1 1 180px}
 #semantic-review-documents .toolbar{width:100%}
