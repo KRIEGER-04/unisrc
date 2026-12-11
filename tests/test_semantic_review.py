@@ -104,6 +104,52 @@ class SemanticReviewTest(unittest.TestCase):
             _check_tables(db)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_seed_and_global_edits_keep_membership_and_approval_independent(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);reg=SemanticRegistry(db)
+            seeded=review.seed_topics(lib,LOCAL_OWNER,C,0,["finance/markets","geopolitics"])
+            self.assertEqual(seeded["created"],3)
+            self.assertEqual(reg.status(LOCAL_OWNER,C)["indexed"],0)
+            tax=review.topics(lib,LOCAL_OWNER,C)["items"]
+            self.assertTrue(all(not t["provisional"] and t["direct_sources"]==0 for t in tax))
+            a=self.save(lib,"a")
+            p=self.classify(lib,["finance/markets","finance/funding"],["finance/funding"])
+            self.assertEqual(next(t for t in p["payload"]["topics"] if t["path"]=="geopolitics")["approval"],"approved")
+            b=self.save(lib,"b")
+            self.classify(lib,["finance/funding"])
+            original=next(t for t in review.topics(lib,LOCAL_OWNER,C)["items"] if t["path"]=="finance/funding")
+            out=review.resolve_topic(lib,LOCAL_OWNER,C,self.revision(lib),original["id"],"edit",
+                                     path="economics/liquidity",label="Liquidity")
+            self.assertEqual(out["changed_sources"],0)
+            self.assertEqual(out["pending_review_documents"],2)
+            all_topics=review.topics(lib,LOCAL_OWNER,C)["items"]
+            renamed=next(t for t in all_topics if t["path"]=="economics/liquidity")
+            self.assertEqual(renamed["id"],original["id"])
+            self.assertTrue(renamed["provisional"])
+            self.assertTrue(next(t for t in all_topics if t["path"]=="economics")["provisional"])
+            self.assertEqual(renamed["pending_sources"],2)
+            for item in review.documents(lib,LOCAL_OWNER,C)["items"]:
+                self.assertEqual(item["pending"],["economics/liquidity"])
+            with self.assertRaises(Conflict):
+                review.seed_topics(lib,LOCAL_OWNER,C,self.revision(lib),["economics/policy"])
+            self.assertNotIn(b'"economics/liquidity"',(self.vault/a.markdown_path).read_bytes())
+            review.resolve_topic(lib,LOCAL_OWNER,C,self.revision(lib),original["id"],"approve")
+            self.assertEqual(reg.status(LOCAL_OWNER,C)["pending_review_documents"],0)
+            for receipt in (a,b):
+                self.assertIn(b'"economics/liquidity"',(self.vault/receipt.markdown_path).read_bytes())
+            author_views.refresh(lib,C,enable=True)
+            approved=next(t for t in review.topics(lib,LOCAL_OWNER,C)["items"] if t["path"]=="economics")
+            out=review.resolve_topic(lib,LOCAL_OWNER,C,self.revision(lib),approved["id"],"edit",path="macro",label="Macro")
+            self.assertEqual(out["changed_sources"],2)
+            for receipt in (a,b):
+                note=(self.vault/receipt.markdown_path).read_bytes()
+                self.assertIn(b'"macro/liquidity"',note)
+                self.assertNotIn(b'"economics/liquidity"',note)
+            self.assertEqual(len(Catalog(lib).rows(LOCAL_OWNER,Selection(topics=("macro",)),C)),2)
+            self.assertEqual(db.execute("SELECT count(*) FROM semantic_jobs").fetchone()[0],2)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+            _check_tables(db)
+
     def test_review_all_global_definition_approval_does_not_commit_other_documents(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);reg=SemanticRegistry(db)

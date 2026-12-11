@@ -578,6 +578,9 @@ class Handler(BaseHTTPRequestHandler):
                 elif action=="review-topic":
                     m=self._model(index.ReviewTopicInput)
                     value=index.semantic_review.resolve_topic(lib,actor,collection,**m.model_dump())
+                elif action=="seed-topics":
+                    m=self._model(index.SeedTopicsInput)
+                    value=index.semantic_review.seed_topics(lib,actor,collection,m.revision,m.paths)
                 elif action=="review-documents":
                     m=self._model(index.ReviewDocumentsInput)
                     value=index.semantic_review.save_documents(lib,actor,collection,m.revision,

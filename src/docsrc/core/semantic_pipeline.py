@@ -38,7 +38,12 @@ Use the summary to retain important supporting ideas and leave incidental
 concepts discoverable by full-text search.
 
 Prefer existing topic paths, including their labels, definitions and aliases,
-whenever their scope fits. Do not create a synonym or a narrower variant just
+whenever their scope fits. Approved topics can be owner-defined seeds with no
+assigned sources yet. Treat their definitions and hierarchy as established
+taxonomy, not suggestions that need evidence from another document. Prefer
+extending an existing suitable root; introduce a new top-level domain only
+when none fits naturally. Never assign a seed solely because it exists.
+Do not create a synonym or a narrower variant just
 because the source uses different wording. Where no existing topic fits,
 extend the taxonomy consistently: follow its established hierarchy, naming,
 depth and level of abstraction, reusing suitable parents and sibling patterns.

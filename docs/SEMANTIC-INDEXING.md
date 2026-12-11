@@ -79,7 +79,7 @@ disposable test state for comparisons after prompt changes.
 
 ## Human-supervised semantic discovery
 
-Choose a collection review mode in the dashboard's **Indexing & research → Semantic review** subpage:
+Choose a collection review mode in the dashboard's **Settings → Semantic indexing** section:
 
 - **Automatic**: commit all newly discovered definitions and assignments.
 - **Review new** (default): commit assignments to approved topics immediately; keep new
@@ -95,8 +95,19 @@ it is not selected again for paid indexing. Section topics remain local until
 the complete source is classified. Only committed assignments and approved
 definitions participate in published native tags, topic retrieval and views.
 
-The dashboard separates already assigned tags from proposed changes, including
-manually added tags and removals that take effect on save. Source review uses
+The dashboard separates assigned and proposed tags. Click a tag to edit its
+global definition or path; a provisional rename stays provisional until an
+explicit approval. Changes use stable IDs and propagate to every document
+and section, including already approved paths. Approved merges remain
+available through taxonomy consolidation when review decisions are settled;
+direct merge/reject is restricted to provisional leaves. Save document tags
+to commit local additions and removals. Global edits reload the review queue
+and require confirmation before discarding unsaved document edits.
+In Taxonomy, Add topics accepts one path per line and creates missing parents.
+These approved, unassigned definitions optionally seed the indexer's hierarchy;
+they are not a closed whitelist and never cause automatic document assignment.
+Existing provisional paths must be resolved before seeding beneath them.
+No model calls are made for these operations. Source review uses
 a read-only preview of the current verified accepted Markdown body without
 frontmatter; downloading the original note preserves the complete evidence.
 The dashboard loads the bounded taxonomy into a collection-local client cache.

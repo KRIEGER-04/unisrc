@@ -218,6 +218,7 @@ serve(state,0,authentication="required")
             self.assertEqual(self.http("GET",base+"status",headers=token)[0],403)
             self.assertEqual(self.http("GET",base+"reviews",headers=token)[0],403)
             self.assertEqual(self.http("POST",base+"review-documents",{},token)[0],403)
+            self.assertEqual(self.http("POST",base+"seed-topics",{},token)[0],403)
             self.assertEqual(self.http("POST",base+"build",{},token)[0],403)
         self.assertEqual(self.http("POST",base+"build",{},{"Cookie":self.cookie,"Origin":self.origin})[0],403)
         initial=self.owner_call("GET",base+"status")
@@ -262,7 +263,8 @@ serve(state,0,authentication="required")
         release.touch()
         def settled():
             status=self.owner_call("GET",base+"status")
-            return status if status["running_job"] is None else None
+            run=status.get("manual_run")
+            return status if status["running_job"] is None and (not run or run["state"] not in {"running","stopping"}) else None
         done=until(settled)
         self.assertEqual(done["indexed"],1)
         self.assertEqual(done["manual_run"]["state"],"completed")

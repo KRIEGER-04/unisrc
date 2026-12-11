@@ -142,21 +142,25 @@ def invalidate(library, collection: str, *, source_id: str | None = None) -> Non
     _publish_manifest(library, collection, {"complete": False, "files": retained})
 
 
-def invalidate_topic_memberships(library, collection: str, source_ids: set[str]) -> None:
-    """Remove affected generated topic pages, leaving annual views untouched."""
-    if not source_ids or inventory(library,collection) is None:
+def invalidate_topic_memberships(library, collection: str, source_ids: set[str] | None) -> None:
+    """Remove affected topic pages, or all topic pages for a taxonomy edit.
+
+    Annual pages remain untouched. A definition change can invalidate an
+    ancestor dossier even when that definition has no direct assignments.
+    """
+    if source_ids == set() or inventory(library,collection) is None:
         return
     require_collection_writable(library.db,collection)
     entries=check_inventory(library,collection)
     from .topic_views import collection_root,is_topic_page,source_marker
-    markers=tuple(source_marker(sid) for sid in sorted(source_ids))
+    markers=tuple(source_marker(sid) for sid in sorted(source_ids or ()))
     affected=set()
     for entry in entries:
         if not is_topic_page(collection,entry["path"]):
             continue
         path=managed_path(library.installation.library,entry["path"])
         data=verify(path,entry["sha256"],entry["size"])
-        if any(marker in data for marker in markers):
+        if source_ids is None or any(marker in data for marker in markers):
             affected.add(entry["path"])
             affected.add(PurePosixPath(entry["path"]).with_name("index.md").as_posix())
             affected.add((collection_root(collection)/"index.md").as_posix())

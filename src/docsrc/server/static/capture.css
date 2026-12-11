@@ -2,7 +2,7 @@
 :root {
   color-scheme:light; font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
   --bg:#f4f6f8; --sidebar:#fff; --surface:#fff; --surface-2:#f7f9fb; --surface-3:#edf1f4;
-  --text:#17232e; --muted:#667584; --border:#dce3e9; --border-strong:#bdc9d3;
+  --text:#17232e; --muted:#667584; --border:#c8d2db; --border-strong:#bdc9d3;
   --accent:#117a6a; --accent-hover:#0b6658; --accent-ink:#fff; --accent-soft:#e2f3ee;
   --good:#147a56; --good-soft:#e2f3e9; --warn:#925c0b; --warn-soft:#fff1d9;
   --danger:#b12d3c; --danger-soft:#fce9eb; --focus:#168dba;
@@ -11,7 +11,7 @@
 @media(prefers-color-scheme:dark) {
   :root:not([data-theme="light"]) {
     color-scheme:dark; --bg:#101317; --sidebar:#111519; --surface:#191e24; --surface-2:#14191f; --surface-3:#242b32;
-    --text:#e6edf3; --muted:#a2afbc; --border:#2b343d; --border-strong:#45515e;
+    --text:#e6edf3; --muted:#a2afbc; --border:#3b4651; --border-strong:#45515e;
     --accent:#47c9a6; --accent-hover:#79dfc2; --accent-ink:#10241e; --accent-soft:#203b35;
     --good:#6fd6ac; --good-soft:#203a30; --warn:#edbb69; --warn-soft:#3b3020; --danger:#f3969c; --danger-soft:#3d252d;
     --focus:#72c7fa; --shadow:none;
@@ -19,7 +19,7 @@
 }
 :root[data-theme="dark"] {
   color-scheme:dark; --bg:#101317; --sidebar:#111519; --surface:#191e24; --surface-2:#14191f; --surface-3:#242b32;
-  --text:#e6edf3; --muted:#a2afbc; --border:#2b343d; --border-strong:#45515e;
+  --text:#e6edf3; --muted:#a2afbc; --border:#3b4651; --border-strong:#45515e;
   --accent:#47c9a6; --accent-hover:#79dfc2; --accent-ink:#10241e; --accent-soft:#203b35;
   --good:#6fd6ac; --good-soft:#203a30; --warn:#edbb69; --warn-soft:#3b3020; --danger:#f3969c; --danger-soft:#3d252d;
   --focus:#72c7fa; --shadow:none;
@@ -274,3 +274,39 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 #index-scope-result{overflow-wrap:anywhere}
 #index-author-coverage td button{padding:3px 0;text-align:left;min-height:24px;color:var(--accent)}
 @media(max-width:650px){#index-config .index-scope-fields{grid-template-columns:1fr}}
+
+/* Daily review: compact filters, no persistent configuration panels. */
+.review-queue-header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;margin:6px 0 15px}
+.review-queue-header>.section-heading{margin:0;flex:1 1 200px}
+.review-queue-header h3{margin:0 0 4px}
+.review-queue-header #semantic-review-status{font-size:12px;margin:0}
+#semantic-review-filter{flex:2 1 420px;gap:8px}
+#semantic-review-query{flex:1 1 180px}
+#semantic-review-bulk{width:100%;padding:0}
+.review-list .review-document{padding:17px;gap:6px}
+.review-document .review-tag-groups{gap:9px;padding-top:10px}
+.review-tag-group{padding:8px 10px;background:transparent;border:0}
+.review-tag-group[data-kind=proposed]{background:color-mix(in srgb,var(--warn-soft) 32%,var(--surface));border:1px solid color-mix(in srgb,var(--warn) 27%,var(--border))}
+.review-tag-heading{margin:0 0 6px}
+.review-tag-group .semantic-tag-chip{padding:0 3px 0 6px;gap:3px;min-height:29px;border-radius:5px}
+.review-tag-group .semantic-tag-chip button{margin:0}
+.semantic-tag-chip .tag-edit-link{font-size:12px;font-weight:500;padding:3px 1px;min-height:23px;color:inherit;text-align:left;border:0;background:transparent;overflow-wrap:anywhere}
+.tag-edit-link:hover{text-decoration:underline;text-underline-offset:3px;background:transparent}
+.tag-pencil{font-size:13px;margin-left:6px;opacity:.75}
+.topic-inline-editor{width:100%;padding:13px;border:1px solid var(--border-strong);border-radius:9px;background:var(--surface-2);margin:6px 0}
+.topic-inline-editor h4{margin:0}
+.topic-inline-editor .row-heading{align-items:center;margin-bottom:7px}
+.topic-edit-form{display:grid;gap:9px}
+.topic-edit-form>label,.topic-definition-fields label{display:flex;flex-direction:column;align-items:stretch;gap:4px}
+.topic-edit-form .toolbar{gap:7px;margin:0}
+.topic-definition-fields{margin:0;padding:9px 11px;background:transparent}
+.topic-definition-fields label{margin-top:9px}
+.topic-edit-form textarea{width:100%}
+.taxonomy-card .section-heading{align-items:center;margin:0}
+.taxonomy-card .section-heading p{margin:0}
+.taxonomy-filters{margin:12px 0}
+.taxonomy-filters input{flex:1 1 240px}
+.taxonomy-topic-cell .tag-edit-link{padding:0;min-height:24px;text-align:left;border:0;color:var(--accent);background:transparent;font-size:13px;font-weight:600}
+.taxonomy-topic-cell p{margin:3px 0 0;font-size:11px}
+.taxonomy-actions button{padding:3px 6px;min-height:26px}
+.topic-list{max-height:none}

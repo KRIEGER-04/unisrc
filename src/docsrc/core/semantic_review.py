@@ -205,22 +205,55 @@ def _published(library,actor: Actor,collection: str,revision: int,changed: set[s
             "publication":publication}
 
 
+def seed_topics(library,actor: Actor,collection: str,revision: int,paths: list[str]) -> dict:
+    """Define an optional owner-curated taxonomy without assigning any sources."""
+    taxonomy=_begin(library,actor,collection,revision)
+    if (not isinstance(paths,list) or not 1<=len(paths)<=128
+            or any(not isinstance(path,str) for path in paths) or len(set(paths))!=len(paths)):
+        raise ValueError("invalid or duplicate seed paths")
+    by_path=dict(taxonomy.by_path)
+    added=[]
+    provisional=provisional_ids(library.db,collection)
+    for path in paths:
+        _ensure_path(by_path,path,added)
+        if _ancestors(by_path,path)&provisional:
+            raise Conflict("approve the provisional path or parent before seeding")
+    Taxonomy(tuple(by_path.values()))
+    if not added:
+        return {"revision":revision,"created":0,"changed_sources":0,**review_status(library.db,collection)}
+    from .author_views import invalidate_topic_memberships
+    invalidate_topic_memberships(library,collection,None)
+    with library.db:
+        revision=_bump(library.db,collection,revision,set())
+        for topic in added:
+            _insert(library.db,collection,topic)
+    return {**_published(library,actor,collection,revision,set()),"created":len(added)}
+
+
 def resolve_topic(library,actor: Actor,collection: str,revision: int,topic_id: str,action: str,
                   *,path: str|None=None,label: str|None=None,description: str|None=None,
                   aliases: list[str]|None=None,target_id: str|None=None) -> dict:
-    """Resolve a provisional definition globally, without approving review-all documents."""
+    """Edit a definition globally; approval is an independent explicit action.
+
+    Stable IDs preserve assignments and section membership across renames.
+    Approved definitions can be edited, but only provisional leaves may be
+    merged/rejected here. Review-all assignments never follow global approval.
+    """
     taxonomy=_begin(library,actor,collection,revision)
     db=library.db
     provisional=provisional_ids(db,collection)
-    if topic_id not in provisional:
+    if topic_id not in taxonomy.by_id:
+        raise Conflict("topic no longer exists")
+    is_provisional=topic_id in provisional
+    if action!="edit" and not is_provisional:
         raise Conflict("topic is no longer provisional")
     source=taxonomy.by_id[topic_id]
     descendants=[taxonomy.by_id[tid] for tid in taxonomy.descendants(topic_id) if tid!=topic_id]
-    if any(t.id not in provisional for t in descendants):
+    if is_provisional and any(t.id not in provisional for t in descendants):
         raise Conflict("provisional parent has an approved descendant")
     added=[]
     changed=set()
-    if action=="approve":
+    if action in {"edit","approve"}:
         if target_id is not None:
             raise ValueError("unexpected merge target")
         new_path=source.path if path is None else path
@@ -242,10 +275,27 @@ def resolve_topic(library,actor: Actor,collection: str,revision: int,topic_id: s
         if len(by_path)>MAX_TOPICS:
             raise ValueError("taxonomy exceeds topic budget")
         Taxonomy(tuple(by_path.values()))
-        approved=_ancestors(by_path,new_path)
+        ancestors=_ancestors(by_path,new_path)
+        if not is_provisional and ancestors&provisional:
+            raise Conflict("approve the destination parent before moving an approved topic")
+        if action=="edit" and not added and all(t==taxonomy.by_id[t.id] for t in replacement):
+            return {"revision":revision,"changed_sources":0,**review_status(db,collection)}
+        moved_ids={t.id for t in replacement if t.path!=taxonomy.by_id[t.id].path}
+        # Only notes with changed committed paths need rewriting. Definition
+        # changes also invalidate cached topic/dossier views, even with no
+        # direct sources. Provisional-only edits never publish proposals.
+        if moved_ids:
+            changed={r[0] for r in db.execute("""SELECT DISTINCT source_id FROM semantic_topic_assignments
+                WHERE collection=? AND topic_id IN (SELECT value FROM json_each(?))""",
+                (collection,json.dumps(sorted(moved_ids))))}
+        if not is_provisional or action=="approve":
+            from .author_views import invalidate_topic_memberships
+            invalidate_topic_memberships(library,collection,None)
         with db:
             for t in added:
                 _insert(db,collection,t)
+                if is_provisional and action=="edit":
+                    db.execute("INSERT INTO semantic_provisional_topics VALUES (?,?)",(collection,t.id))
             # Stable IDs retain all document and section assignments during rename.
             if new_path!=source.path:
                 db.executemany("UPDATE semantic_topics SET path=? WHERE collection=? AND id=?",
@@ -254,7 +304,8 @@ def resolve_topic(library,actor: Actor,collection: str,revision: int,topic_id: s
                 db.execute("""UPDATE semantic_topics SET path=?,label=?,description=?,aliases=?
                     WHERE collection=? AND id=?""",
                     (t.path,t.label,t.description,json.dumps(t.aliases,ensure_ascii=False),collection,t.id))
-            changed=_promote(db,collection,approved)
+            if action=="approve":
+                changed.update(_promote(db,collection,ancestors))
             revision=_bump(db,collection,revision,changed)
     elif action in {"merge","reject"}:
         if any(v is not None for v in (path,label,description,aliases)):

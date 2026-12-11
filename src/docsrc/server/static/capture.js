@@ -78,7 +78,10 @@ async function call(path, body, authorization) {
   const issuedCsrf=csrf;
   let response=await request(path,body,authorization);
   if(response.status===401&&!sessionRoute&&browserSession){
-    if(browserSession.authentication==="trusted"){
+    if(issuedCsrf!==csrf&&!sessionSuspended){
+      if(body===undefined)response=await request(path);
+      else throw Error("Session renewed. Retry the action.");
+    }else if(browserSession.authentication==="trusted"){
       if(issuedCsrf===csrf)await renewTrustedSession();
       if(body===undefined)response=await request(path);
       else throw Error("Session renewed. Retry the action.");
@@ -287,7 +290,8 @@ async function operations(data) {
   }
 }
 async function settings() {
-  const data=await call("/api/v2/settings");
+  const [data,index]=await Promise.all([call("/api/v2/settings"),call(indexEndpoint("status"))]);
+  reviewSavedMode=null;updateReviewStatus(index);
   const settingsPanel=field("settings");settingsPanel.replaceChildren();
   append(settingsPanel,"h3","Installation");
   detailList(settingsPanel,[["Library",data.library],["Installation ID",data.installation_id],["Service origin",data.origin],
@@ -926,6 +930,7 @@ function renderManualRun(s){
   const head=append(panel,"div","");head.className="section-heading";
   const left=append(head,"div","");append(left,"h3","Indexing activity");
   const run=s.manual_run,active=run&&["running","stopping"].includes(run.state);
+  panel.hidden=activeIndexTab!=="index-build-view"&&!active&&!s.running_job;
   badge(head,active?run.state:s.running_job?"running":run?.state||"idle",active?"accent":run?.state==="failed"?"danger":run?.state==="blocked"?"warn":run?.state==="completed"?"good":"neutral");
   if(run){
     quietText(left,run.model+" · "+formatNumber(run.selected)+" selected documents"+(run.max_batches===null?"":" · "+run.max_batches+" model-call limit"));
@@ -1019,23 +1024,35 @@ async function authorCoverage(offset=0) {
 }
 function renderIndexTopics() {
   const panel=field("index-topics");panel.replaceChildren();
-  const q=field("index-topic-filter").value.trim().toLowerCase();
-  const topics=indexTopics.filter(t=>!q||[t.path,t.label,t.description,...t.aliases].some(x=>x.toLowerCase().includes(q)));
-  append(panel,"p",topics.length+" matching topics"+(topics.length>100?" · showing first 100; narrow the filter":""));
-  for(const topic of topics.slice(0,100)) {
-    const row=append(panel,"section","");
-    append(row,"h3",topic.label);
-    badge(row,topic.provisional?"provisional":"approved");
-    quietText(row,topic.path+" · "+(topic.provisional?topic.pending_sources+" pending sources":topic.direct_sources+" direct sources"));
-    append(row,"p",topic.description);
-    if(topic.aliases.length)append(row,"p","Aliases: "+topic.aliases.join(", "));
-    if(!topic.provisional)button(row,"Use topic",async()=>{
+  const q=field("index-topic-filter").value.trim().toLowerCase(),scope=field("taxonomy-filter").value;
+  const topics=indexTopics.filter(t=>(scope==="all"||t.provisional===(scope==="provisional"))&&
+    (!q||[t.path,t.label,t.description,...t.aliases].some(x=>x.toLowerCase().includes(q))));
+  field("taxonomy-count").textContent=topics.length+" matching · "+indexTopics.length+" total"+
+    (topics.length>100?" · first 100 shown":"");
+  if(!topics.length){emptyState(panel,"No matching topics.");return;}
+  const table=append(panel,"table",""),head=append(append(table,"thead",""),"tr","");
+  for(const name of ["Topic","Status","Assigned","Pending","Actions"])append(head,"th",name).scope="col";
+  const body=append(table,"tbody","");
+  for(const topic of topics.slice(0,100)){
+    const row=append(body,"tr","");row.dataset.topicId=topic.id;
+    const pathCell=append(row,"td","");pathCell.className="taxonomy-topic-cell";
+    button(pathCell,topic.path,()=>openTaxonomyEditor(topic),"tag-edit-link").setAttribute("aria-label","Edit topic "+topic.path);
+    quietText(pathCell,topic.description);
+    const statusCell=append(row,"td","");badge(statusCell,topic.provisional?"proposed":"approved",topic.provisional?"warn":"good");
+    append(row,"td",String(topic.direct_sources));
+    append(row,"td",String(topic.pending_sources));
+    const actions=append(row,"td","");actions.className="taxonomy-actions";
+    if(topic.provisional)button(actions,"Approve",async()=>{
+      if(!confirm("Approve "+topic.path+" across the collection?"))return;
+      await topicMutation(indexTopicRevision,{topic_id:topic.id,action:"approve"});
+    },"quiet");
+    else button(actions,"Research",async()=>{
       field("research-topic").value=topic.path;field("dossier-topic").value=topic.path;
       field("research-author").value=linesOf("index-authors").length===1?linesOf("index-authors")[0]:"";
       field("dossier-author").value=field("research-author").value;
       if(!field("dossier-model").value)field("dossier-model").value=field("index-model").value;
       await showIndexTab("index-search-view");
-    });
+    },"quiet");
   }
 }
 async function taxonomyPanel() {
@@ -1158,49 +1175,111 @@ async function reviewMutation(action,body) {
     " · "+(pub.published??0)+" published · "+(pub.pending??0)+" awaiting publication"+
     ((pub.error_code||pub.failures?.length)?" · publication needs attention":""):"");
 }
-function renderReviewTopicPicker() {
-  const picker=field("semantic-review-topic-picker"),detail=field("semantic-review-topic-detail");
-  picker.replaceChildren();detail.replaceChildren();
-  if(!indexTopics.some(t=>t.provisional)){
-    append(picker,"p","No provisional topics.");return;
-  }
-  topicPicker(picker,{filter:t=>t.provisional,placeholder:"Find a provisional topic…",label:"Resolve topic"},path=>{
-    const t=indexTopics.find(x=>x.path===path&&x.provisional);
-    if(!t)throw Error("Topic changed; refresh the queue.");
-    reviewDirty=true;
-    detail.replaceChildren();append(detail,"h4",t.path+" · "+t.pending_sources+" pending sources");
-    append(detail,"p","Approval affects every matching review-new document. Review-all assignments remain pending.");
-    const editedPath=reviewInput(detail,"Path",t.path,240);
-    const editedLabel=reviewInput(detail,"Label",t.label,160);
-    const editedDescription=reviewInput(detail,"Description",t.description,1024);
-    const aliasesLabel=append(detail,"label","Aliases (one per line) "),aliases=append(aliasesLabel,"textarea","");
-    aliases.rows=3;aliases.value=t.aliases.join("\n");
-    button(detail,"Rename / approve globally",async()=>{
-      if(!confirm("Approve this definition and necessary ancestors globally? Review-new assignments will be committed."))return;
-      await reviewMutation("review-topic",{topic_id:t.id,action:"approve",path:editedPath.value.trim(),
-        label:editedLabel.value.trim(),description:editedDescription.value.trim(),
-        aliases:aliases.value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean)});
-    });
-    const hasChildren=indexTopics.some(x=>x.path.startsWith(t.path+"/"));
-    if(hasChildren){append(detail,"p","Resolve child topics before merging or rejecting this parent. Rename / approve can move its subtree.");return;}
-    topicPicker(detail,{filter:x=>x.id!==t.id,placeholder:"Find replacement topic…",label:"Merge into selected topic"},async target=>{
-      const replacement=indexTopics.find(x=>x.path===target);
-      if(!replacement)throw Error("Choose an existing replacement.");
-      if(!confirm("Map every proposal of "+t.path+" to "+target+"?"))return;
-      await reviewMutation("review-topic",{topic_id:t.id,action:"merge",target_id:replacement.id});
-    });
-    button(detail,"Reject topic globally",async()=>{
-      if(!confirm("Remove this proposed topic from every document and section?"))return;
-      await reviewMutation("review-topic",{topic_id:t.id,action:"reject"});
-    });
-  });
+function clearTopicEditor(panel){
+  panel.replaceChildren();panel.hidden=true;
 }
+async function topicMutation(revision,body,action="review-topic"){
+  if(!canReloadReview())return false;
+  const result=await call(indexEndpoint(action),{revision,...body});
+  const editor=field("taxonomy-editor");clearTopicEditor(editor);
+  await indexDashboard(false);
+  await reviewPanel(reviewOffset);
+  const pub=result.publication;
+  field("status").textContent=action==="seed-topics"?
+    (result.created+" topics created. No documents assigned."):
+    "Taxonomy updated"+(result.changed_sources?" · "+result.changed_sources+" documents updated":"")+
+    ((pub?.error_code||pub?.failures?.length||pub?.pending)?" · publication needs attention":"");
+  return true;
+}
+function titleFromPath(path){
+  return path.split("/").pop().split("-").map(s=>s.charAt(0).toUpperCase()+s.slice(1)).join(" ");
+}
+let topicEditorSequence=0;
+function showTopicEditor(panel,topic,revision,{localSave=null}={}){
+  panel.replaceChildren();panel.hidden=false;
+  const heading=append(panel,"div","");heading.className="row-heading";
+  append(heading,"h4",localSave?"Edit tag":"Edit topic");
+  button(heading,"Cancel",()=>clearTopicEditor(panel),"quiet");
+  if(!localSave)quietText(panel,"Changes apply to every use of this topic.");
+  const form=append(panel,"form","");form.className="topic-edit-form";
+  const path=reviewInput(form,"Tag path",topic.path,240);path.required=true;
+  path.spellcheck=false;
+  const suggestions=append(form,"datalist","");suggestions.id="topic-path-options-"+(++topicEditorSequence);
+  for(const t of indexTopics)if(t.id!==topic.id)append(suggestions,"option",t.path).value=t.path;
+  path.setAttribute("list",suggestions.id);
+  let label,description,aliases;
+  if(!localSave){
+    const more=collapsible(form,"Label, description and aliases");
+    more.classList.add("topic-definition-fields");
+    label=reviewInput(more,"Label",topic.label,160);
+    description=reviewInput(more,"Description",topic.description,1024);
+    const l=append(more,"label","Aliases (one per line) "),area=append(l,"textarea","");
+    area.rows=2;area.value=topic.aliases.join("\n");aliases=area;
+  }
+  const actions=append(form,"div","");actions.className="toolbar";
+  const save=append(actions,"button","Save changes");save.className="primary";save.type="submit";
+  const replacement=()=>indexTopics.find(t=>t.path===path.value.trim()&&t.id!==topic.id);
+  const hasChildren=!localSave&&indexTopics.some(t=>t.path.startsWith(topic.path+"/"));
+  const update=()=>{
+    save.textContent=!localSave&&topic.provisional&&replacement()?"Merge into existing topic":"Save changes";
+  };
+  path.addEventListener("input",update);
+  const saveTopic=async(approve=false)=>{
+    if(!form.reportValidity())return;
+    const newPath=path.value.trim();
+    if(localSave){localSave(newPath);clearTopicEditor(panel);return;}
+    const target=replacement();
+    if(target){
+      if(!topic.provisional||hasChildren)throw Error("That path already exists. Choose another path or resolve the child topics first.");
+      if(!confirm("Merge "+topic.path+" into "+target.path+" across the collection?"+(!target.provisional?" Matching review-new assignments will be committed.":"")))return;
+      await topicMutation(revision,{topic_id:topic.id,action:"merge",target_id:target.id});
+      return;
+    }
+    const newLabel=label.value.trim()===topic.label&&newPath.split("/").pop()!==topic.path.split("/").pop()?
+      titleFromPath(newPath):label.value.trim();
+    await topicMutation(revision,{topic_id:topic.id,action:approve?"approve":"edit",path:newPath,label:newLabel,
+      description:description.value.trim(),aliases:aliases.value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean)});
+  };
+  form.onsubmit=report(()=>saveTopic());
+  if(!localSave&&topic.provisional){
+    button(actions,"Save and approve",()=>saveTopic(true));
+    if(!hasChildren)button(actions,"Reject globally",async()=>{
+      if(!confirm("Remove "+topic.path+" from every document and section?"))return;
+      await topicMutation(revision,{topic_id:topic.id,action:"reject"});
+    },"quiet danger");
+  }
+  path.focus();path.select();
+}
+function openTaxonomyEditor(topic){
+  const panel=field("taxonomy-editor");
+  showTopicEditor(panel,topic,indexTopicRevision);
+  panel.scrollIntoView({block:"nearest"});
+}
+field("taxonomy-add").onclick=report(()=>{
+  const panel=field("taxonomy-editor"),revision=indexTopicRevision;
+  panel.replaceChildren();panel.hidden=false;
+  const head=append(panel,"div","");head.className="row-heading";
+  append(head,"h4","Seed taxonomy");button(head,"Cancel",()=>clearTopicEditor(panel),"quiet");
+  quietText(panel,"Add top-level or nested tags to guide future indexing. No documents are assigned.");
+  const form=append(panel,"form","");form.className="topic-edit-form";
+  const label=append(form,"label","Topic paths (one per line)"),input=append(label,"textarea","");
+  input.placeholder="finance\nfinance/monetary-policy\ngeopolitics";input.rows=4;input.required=true;input.maxLength=32000;
+  append(form,"button","Create topics").className="primary";
+  form.onsubmit=report(async()=>{
+    const paths=[...new Set(input.value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean))];
+    if(!paths.length)throw Error("Enter at least one topic path.");
+    await topicMutation(revision,{paths},"seed-topics");
+  });
+  input.focus();
+});
+field("taxonomy-filter").onchange=renderIndexTopics;
 function documentEdit(item,tags) {
   return {source_id:item.source_id,version_id:item.version_id,job_id:item.job_id,tags:[...tags].sort()};
 }
 function updateReviewBulk(){
   const panel=field("semantic-review-bulk");panel.replaceChildren();
-  append(panel,"span",reviewSelected.size+" selected");
+  panel.hidden=!reviewSelected.size;
+  if(reviewSelected.size)append(panel,"span",reviewSelected.size+" selected");
   if(reviewSelected.size)button(panel,"Save / approve selected documents",async()=>{
     if(!confirm("Commit the selected documents' edited tag sets and globally approve their selected provisional topics?"))return;
     await reviewMutation("review-documents",{edits:[...reviewSelected.values()].map(x=>documentEdit(x.item,x.tags))});
@@ -1219,7 +1298,7 @@ async function reviewPanel(offset=0) {
   }
   reviewRevision=data.revision;reviewOffset=offset;reviewNext=data.next_offset;reviewLoaded=true;reviewDirty=false;
   updateReviewStatus({...indexState,...data,taxonomy_revision:data.revision});
-  renderReviewTopicPicker();reviewSelected.clear();updateReviewBulk();
+  reviewSelected.clear();updateReviewBulk();
   const panel=field("semantic-review-documents");panel.replaceChildren();
   for(const item of data.items){
     const row=append(panel,"section",""),tags=new Set([...item.approved,...item.pending]);row.className="review-document";
@@ -1228,7 +1307,7 @@ async function reviewPanel(offset=0) {
     const selectLabel=append(heading,"label","Select document "),check=append(selectLabel,"input","");check.type="checkbox";
     check.onchange=()=>{reviewDirty=true;if(check.checked)reviewSelected.set(item.source_id,{item,tags});
       else reviewSelected.delete(item.source_id);updateReviewBulk();};
-    badge(row,item.mode||"committed");
+    if(item.mode==="review-all")badge(row,"Review all assignments","warn");
     quietText(row,[item.date_key,...item.authors].filter(Boolean).join(" · "));
     append(row,"p",item.summary).className="source-summary";
     const version="/api/v2/library/"+item.source_id+"/versions/"+item.version_id;
@@ -1255,39 +1334,46 @@ async function reviewPanel(offset=0) {
     link(previewControls,"Download original note",version+"/markdown",true);
     row.append(preview);
     const chosen=append(row,"div","");chosen.className="review-tag-groups";
+    const editor=append(row,"div","");editor.className="topic-inline-editor";editor.hidden=true;
     function render(){
       chosen.replaceChildren();
       const approved=[...tags].filter(tag=>item.approved.includes(tag)).sort();
       const proposed=[...tags].filter(tag=>!item.approved.includes(tag)).sort();
       const removed=item.approved.filter(tag=>!tags.has(tag)).sort();
-      function group(title,items,kind,description){
+      function group(title,items,kind){
         const block=append(chosen,"section","");block.className="review-tag-group";block.dataset.kind=kind;
         const head=append(block,"div","");head.className="review-tag-heading";
         append(head,"h5",title);append(head,"span",String(items.length)).className="review-tag-count";
-        if(description)quietText(block,description);
         const chips=append(block,"div","");chips.className="toolbar review-tag-chips";
         return {block,chips};
       }
-      const assigned=group("Assigned tags",approved,"assigned","Already committed to this document.");
-      const pending=group("Proposed changes",proposed,"proposed","Not yet committed. Save to approve the selected tags.");
-      function chip(parent,tag,detail){
+      const assigned=group("Assigned tags",approved,"assigned");
+      const pending=group("Proposed tags",proposed,"proposed");
+      function chip(parent,tag){
         const el=append(parent,"span","");el.className="semantic-tag-chip";
-        append(el,"span",tag).className="semantic-tag-path";
-        if(detail)append(el,"small",detail).className="semantic-tag-detail";
-        const remove=button(el,"×",()=>{reviewDirty=true;tags.delete(tag);render();},"quiet");
+        const edit=button(el,tag,()=>{
+          const topic=indexTopics.find(t=>t.path===tag);
+          if(topic){
+            if(indexTopicRevision!==reviewRevision)throw Error("Taxonomy changed. Refresh the review queue before editing.");
+            showTopicEditor(editor,topic,reviewRevision);
+          }else{
+            showTopicEditor(editor,{path:tag},reviewRevision,{localSave:newPath=>{
+              if(!/^[a-z0-9]+(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)*$/.test(newPath))throw Error("Enter a lowercase hierarchical path.");
+              tags.delete(tag);tags.add(newPath);reviewDirty=true;render();
+            }});
+          }
+        },"tag-edit-link");
+        edit.setAttribute("aria-label","Edit tag "+tag);edit.title="Edit tag";
+        const pencil=append(edit,"span","✎");pencil.className="tag-pencil";pencil.setAttribute("aria-hidden","true");
+        const remove=button(el,"×",()=>{reviewDirty=true;tags.delete(tag);clearTopicEditor(editor);render();},"quiet");
         remove.setAttribute("aria-label","Remove "+tag);
       }
       for(const tag of approved)chip(assigned.chips,tag);
-      if(!approved.length)quietText(assigned.chips,"No assigned tags selected.");
-      for(const tag of proposed){
-        const topic=indexTopics.find(t=>t.path===tag);
-        chip(pending.chips,tag,topic?.provisional?"New topic — approval required":
-          item.pending.includes(tag)?"Existing topic — assignment pending":
-          topic?"Added — existing topic":"Added — new topic");
-      }
-      if(!proposed.length)quietText(pending.chips,"No tags awaiting approval.");
+      if(!approved.length)quietText(assigned.chips,"None");
+      for(const tag of proposed)chip(pending.chips,tag);
+      if(!proposed.length)quietText(pending.chips,"None");
       if(removed.length){
-        const deletion=group("Removed on save",removed,"removed","These committed assignments remain in the note until you save.");
+        const deletion=group("Removed on save",removed,"removed");
         for(const tag of removed){
           const el=append(deletion.chips,"span","");el.className="semantic-tag-chip";
           append(el,"span",tag).className="semantic-tag-path";
@@ -1310,10 +1396,10 @@ function canReloadReview() {
   return !reviewDirty||confirm("Reload the review queue? Unsaved tag edits and selections will be discarded.");
 }
 field("semantic-review-mode-form").onsubmit=report(async()=>{
-  if(!canReloadReview())return;
   const mode=field("semantic-review-mode").value;
   await call(indexEndpoint("review-mode"),{revision:reviewModeRevision,mode});
-  reviewSavedMode=null;await indexDashboard(false);await reviewPanel();
+  reviewSavedMode=null;await settings();
+  if(!reviewDirty)reviewLoaded=false;
   field("status").textContent="Review mode saved. Existing proposals are unchanged.";
 });
 field("semantic-review-filter").onsubmit=report(()=>canReloadReview()?reviewPanel(0):undefined);
@@ -1322,6 +1408,7 @@ field("semantic-review-next").onclick=report(()=>canReloadReview()?reviewPanel(r
 
 async function showIndexTab(id) {
   activeIndexTab=id;rememberNavigation();
+  if(indexState)renderManualRun(indexState);
   for(const p of document.querySelectorAll("[data-index-view]"))p.hidden=p.id!==id;
   for(const b of document.querySelectorAll("[data-index-tab]"))b.setAttribute("aria-pressed",String(b.dataset.indexTab===id));
   if(id==="index-review-view"&&!reviewDirty)await reviewPanel(reviewLoaded?reviewOffset:0);

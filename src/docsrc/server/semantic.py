@@ -97,12 +97,17 @@ class ReviewModeInput(Strict):
 class ReviewTopicInput(Strict):
     revision: int=Field(ge=0)
     topic_id: str=Field(pattern=r"^[0-9a-f]{32}$")
-    action: Literal["approve","merge","reject"]
+    action: Literal["edit","approve","merge","reject"]
     path: str|None=Field(default=None,min_length=1,max_length=240)
     label: str|None=Field(default=None,min_length=1,max_length=160)
     description: str|None=Field(default=None,min_length=1,max_length=1024)
     aliases: list[str]|None=Field(default=None,max_length=32)
     target_id: str|None=Field(default=None,pattern=r"^[0-9a-f]{32}$")
+
+
+class SeedTopicsInput(Strict):
+    revision: int=Field(ge=0)
+    paths: list[str]=Field(min_length=1,max_length=128)
 
 
 class ReviewDocumentInput(Strict):
