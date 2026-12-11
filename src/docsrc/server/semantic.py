@@ -1,0 +1,187 @@
+"""Owner-only dashboard controls for semantic indexing.
+
+The HTTP adapter accepts typed parameters, never filesystem paths, model
+responses, credentials or arbitrary commands. The shared service worker
+handles inference outside the registry writer.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict
+
+from pydantic import BaseModel,ConfigDict,Field
+from typing import Literal
+
+from docsrc.core import author_views,semantic_consolidation,semantic_dossiers,semantic_schedule,semantic_pipeline
+from docsrc.core.catalog import Catalog,Selection
+from docsrc.core.commands import CoreError,Conflict
+from docsrc.core.semantic_registry import SemanticRegistry
+from docsrc.core.semantic_provider import parse_model
+
+
+class Strict(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+
+
+class ModelInput(Strict):
+    model: str=Field(min_length=1,max_length=256)
+    max_input_tokens: int=Field(default=40000,ge=4000,le=100000)
+    max_output_tokens: int=Field(default=16384,ge=1024,le=16384)
+    allow_hosted: bool=False
+
+
+class BatchInput(ModelInput):
+    author: list[str]=Field(default_factory=list,max_length=32)
+    tags: list[str]=Field(default_factory=list,max_length=32)
+    kind: list[str]=Field(default_factory=list,max_length=32)
+    since: str|None=Field(default=None,max_length=10)
+    until: str|None=Field(default=None,max_length=10)
+    all_sources: bool=False
+    max_documents: int=Field(default=64,ge=1,le=128)
+
+    def selection(self) -> Selection:
+        selection=Selection(tuple(self.author),tuple(self.tags),tuple(self.kind),self.since,self.until)
+        if (selection==Selection())!=self.all_sources:
+            raise ValueError("explicitly select all sources or at least one filter, not both")
+        return selection
+
+
+class ScheduleInput(BatchInput):
+    revision: int=Field(default=0,ge=0)
+    interval_seconds: int=Field(default=60,ge=10,le=86400)
+    max_batches_per_day: int=Field(default=10,ge=1,le=100)
+
+
+class ControlInput(Strict):
+    revision: int=Field(ge=1)
+    action: Literal["pause","resume"]
+    allow_hosted: bool=False
+
+
+class DossierInput(ModelInput):
+    topic: str=Field(min_length=1,max_length=512)
+    author: str|None=Field(default=None,max_length=512)
+    max_input_tokens: int=Field(default=100000,ge=4000,le=100000)
+    max_output_tokens: int=Field(default=8192,ge=1024,le=16384)
+
+
+class ProposalInput(Strict):
+    proposal_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    digest: str=Field(pattern=r"^[0-9a-f]{64}$")
+    action: Literal["apply","discard"]
+
+
+class CancelInput(Strict):
+    job_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class PublishInput(Strict):
+    limit: int=Field(default=128,ge=1,le=1000)
+
+
+def status(library,actor,collection: str) -> dict:
+    value=SemanticRegistry(library.db).status(actor,collection)
+    recent=[dict(r) for r in library.db.execute("""SELECT id,kind,model,state,created_at,finished_at,
+        input_tokens,output_tokens,cost,error_code FROM semantic_jobs
+        WHERE collection=? ORDER BY created_at DESC,id LIMIT 20""",(collection,))]
+    inventory=author_views.inventory(library,collection)
+    return {**value,"collection":collection,"recent_jobs":recent,
+            "views":{"enabled":inventory is not None,"complete":bool(inventory and inventory["complete"])},
+            "catalog_missing":Catalog(library).missing_count(actor,collection)}
+
+
+def topics(library,actor,collection: str) -> dict:
+    revision,taxonomy=SemanticRegistry(library.db).taxonomy(actor,collection)
+    counts={r["topic_id"]:r["n"] for r in library.db.execute("""SELECT a.topic_id,count(*) AS n
+        FROM semantic_topic_assignments a JOIN semantic_classifications c
+        ON (c.collection,c.source_id)=(a.collection,a.source_id)
+        JOIN sources s ON (s.collection,s.id,s.current_version_id)=(c.collection,c.source_id,c.version_id)
+        WHERE a.collection=? AND s.visibility='active' GROUP BY a.topic_id""",(collection,))}
+    return {"revision":revision,"items":[{**asdict(t),"direct_sources":counts.get(t.id,0)}
+        for t in sorted(taxonomy.by_id.values(),key=lambda t:t.path)]}
+
+
+def authors(library,actor,collection: str,*,limit: int=50,offset: int=0) -> dict:
+    actor.require(collection)
+    if not 1<=limit<=100 or not 0<=offset<=1000000:
+        raise ValueError("invalid author coverage page")
+    rows=[dict(r) for r in library.db.execute("""SELECT u.author_key,min(u.display) AS display,
+        count(*) AS sources,count(c.source_id) AS indexed,
+        coalesce(sum(c.source_id IS NULL AND EXISTS (
+            SELECT 1 FROM semantic_job_items ji JOIN semantic_jobs j
+                ON (j.collection,j.id)=(ji.collection,ji.job_id)
+            WHERE ji.collection=s.collection AND ji.source_id=s.id AND ji.version_id=s.current_version_id
+                AND j.kind='classify' AND j.state='failed')),0) AS failed_unindexed,
+        coalesce(sum(p.source_id IS NOT NULL AND (p.version_id<>c.version_id OR
+            p.job_id<>c.job_id OR p.taxonomy_revision<>t.revision OR c.source_id IS NULL)),0) AS stale_projections
+        FROM library_authors u JOIN sources s ON s.id=u.source_id
+        JOIN library_catalog lc ON lc.source_id=s.id AND lc.version_id=s.current_version_id
+        LEFT JOIN semantic_classifications c ON (c.collection,c.source_id,c.version_id)=(s.collection,s.id,s.current_version_id)
+        LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id)=(s.collection,s.id)
+        LEFT JOIN semantic_taxonomies t ON t.collection=s.collection
+        WHERE s.collection=? AND s.visibility='active'
+        GROUP BY u.author_key ORDER BY u.author_key LIMIT ? OFFSET ?""",(collection,limit+1,offset))]
+    for row in rows:
+        row["unindexed"]=row["sources"]-row["indexed"]
+    return {"items":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None}
+
+
+def configure(library,actor,collection: str,m: ScheduleInput) -> dict:
+    # Saving configuration does not authorize any external call.
+    if m.allow_hosted:
+        raise ValueError("configure a paused schedule, then explicitly resume")
+    return semantic_schedule.configure(library.db,actor,collection,m.revision,m.selection(),m.model,
+        all_sources=m.all_sources,interval_seconds=m.interval_seconds,max_input_tokens=m.max_input_tokens,
+        max_output_tokens=m.max_output_tokens,max_documents=m.max_documents,max_batches_per_day=m.max_batches_per_day)
+
+
+def control(library,actor,collection: str,m: ControlInput) -> dict:
+    return semantic_schedule.control(library.db,actor,collection,m.revision,
+        enable=m.action=="resume",allow_hosted=m.allow_hosted)
+
+
+def start(worker,actor,collection: str,kind: str,m: ModelInput) -> dict:
+    if not m.allow_hosted:
+        raise CoreError("explicit hosted model authorization required")
+    if worker is None:
+        raise Conflict("semantic worker not available")
+    parse_model(m.model)
+    options={"max_input_tokens":m.max_input_tokens,"max_output_tokens":m.max_output_tokens}
+    if kind=="classify":
+        options.update(selection=m.selection(),max_documents=m.max_documents)
+    elif kind=="dossier":
+        options.update(topic=m.topic,author=m.author)
+    return worker.start_manual(actor,collection,kind,m.model,**options)
+
+
+def cancel(library,actor,collection: str,m: CancelInput) -> dict:
+    # Cancellation fences a result, not a promise that an already transmitted
+    # request stopped or was free. Pause a scheduled flight to stop scheduling.
+    SemanticRegistry(library.db).cancel(actor,collection,m.job_id)
+    return {"job_id":m.job_id,"state":"cancelled"}
+
+
+def dossier_detail(library,actor,collection: str,job_id: str) -> dict:
+    actor.require(collection)
+    db=library.db
+    row=db.execute("""SELECT d.*,j.model,j.finished_at FROM semantic_dossier_runs d
+        JOIN semantic_jobs j ON (j.collection,j.id)=(d.collection,d.job_id)
+        WHERE d.collection=? AND d.job_id=? AND d.result IS NOT NULL AND j.state='succeeded'""",
+        (collection,job_id)).fetchone()
+    if row is None:
+        raise CoreError("unknown cached dossier")
+    _,taxonomy=SemanticRegistry(db).taxonomy(actor,collection)
+    members=semantic_dossiers._members(library,actor,collection,row["topic_id"],row["author_key"])
+    info=semantic_dossiers.cache_info(db,row,semantic_dossiers.topic_digest(taxonomy,row["topic_id"]),members)
+    if not info["usable"]:
+        return {"cache":info,"synthesis":None,"sources":[]}
+    import json
+    versions={r[0] for r in db.execute("SELECT version_id FROM semantic_job_items WHERE collection=? AND job_id=?",
+                                        (collection,job_id))}
+    sources=[]
+    for member in members:
+        if member["version_id"] in versions:
+            library.read_markdown(actor,member["source_id"],collection,version_id=member["version_id"])
+            sources.append({"source_id":member["source_id"],"version_id":member["version_id"],
+                            "title":member["metadata"]["title"],"date":member["date_key"]})
+    return {"cache":info,"sources":sources,
+            "synthesis":semantic_dossiers.validate_result(json.loads(row["result"]),versions)}

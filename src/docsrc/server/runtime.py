@@ -81,6 +81,7 @@ class Application:
     service_id: str
     nonce: str
     authentication: str
+    semantic_scheduler: object | None = None
 
 
 def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: str | None=None,
@@ -108,7 +109,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         semantic_scheduler=SemanticScheduler(lib)
         credentials=Credentials(db)
         app=Application(lib,credentials,Sessions(credentials,trusted=authentication=="trusted"),
-                        uuid4().hex,secrets.token_urlsafe(32),authentication)
+                        uuid4().hex,secrets.token_urlsafe(32),authentication,semantic_scheduler)
         descriptor=installation.state/DESCRIPTOR
         socket_path=installation.state/SOCKET
         for path,is_socket in ((descriptor,False),(socket_path,True)):

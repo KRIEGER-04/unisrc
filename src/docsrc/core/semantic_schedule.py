@@ -130,16 +130,18 @@ def recover_interrupted(db: sqlite3.Connection, *, now: datetime | None = None) 
 @dataclass
 class Flight:
     collection: str
-    revision: int
+    revision: int | None
     job_id: str
     result: Future
+    kind: str = "classify"
+    max_documents: int = 64
 
 
-def _infer(future: Future, provider, model: str, payload: dict, max_output_tokens: int) -> None:
+def _infer(future: Future, provider, model: str, payload: dict, max_output_tokens: int, system: str) -> None:
     # This is the only function run on the worker. No DB, file or service
     # access; no provider exceptions or untrusted output in logs.
     try:
-        value = provider(model, pipeline.SYSTEM, payload, max_output_tokens=max_output_tokens)
+        value = provider(model, system, payload, max_output_tokens=max_output_tokens)
         future.set_result(asdict(value))
     except Exception:
         future.set_result(None)
@@ -152,6 +154,96 @@ class Scheduler:
         self.provider = provider
         self.clock = clock
         self.flight: Flight | None = None
+
+
+    def _launch(self, collection: str, revision: int|None, job_id: str, kind: str,
+                model: str, payload: dict, system: str, max_output_tokens: int, max_documents: int) -> None:
+        if self.flight is not None:
+            raise Conflict("semantic service worker is busy")
+        future=Future()
+        self.flight=Flight(collection,revision,job_id,future,kind,max_documents)
+        try:
+            Thread(target=_infer,args=(future,self.provider,model,payload,max_output_tokens,system),
+                   daemon=True,name="docsrc-semantic-inference").start()
+        except RuntimeError:
+            future.set_result(None)
+
+    def start_manual(self, actor: Actor, collection: str, kind: str, model: str, *,
+                     max_input_tokens: int, max_output_tokens: int, max_documents: int=64,
+                     selection: Selection=Selection(),topic: str|None=None,author: str|None=None) -> dict:
+        """Explicit owner-triggered job; shares the one service inference worker."""
+        from . import semantic_consolidation as consolidation,semantic_dossiers as dossiers
+        actor.require(collection,save=True)
+        if not actor.can_manage_identity:
+            raise CoreError("manual semantic jobs require owner access")
+        require_collection_writable(self.db,collection)
+        if self.flight is not None:
+            raise Conflict("semantic service worker is busy; inspect indexing status")
+        if not 1024<=max_output_tokens<=16384:
+            raise ValueError("invalid output budget")
+        if kind=="classify":
+            key_for(model)
+            prepared=pipeline.prepare(self.library,actor,collection,selection,model,
+                max_input_tokens=max_input_tokens,max_documents=max_documents)
+            if prepared["batch"] is None:
+                return {"state":"idle","oversized":prepared["oversized"],"scan_limited":prepared["scan_limited"]}
+            job_id=prepared["batch"]["id"]
+            system=pipeline.SYSTEM
+        elif kind=="consolidate":
+            key_for(model)
+            prepared=consolidation.prepare(self.library,actor,collection,model,max_input_tokens=max_input_tokens)
+            job_id=prepared["job_id"]
+            if job_id is None:
+                return {"state":"idle","reason":prepared["reason"]}
+            system=consolidation.SYSTEM
+        elif kind=="dossier":
+            prepared=dossiers.prepare(self.library,actor,collection,topic,author,model,
+                max_input_tokens=max_input_tokens,max_output_tokens=max_output_tokens)
+            if prepared["state"]=="cached":
+                # Do not return private source text or the prepared prompt.
+                return {k:v for k,v in prepared.items() if k not in {"payload","synthesis"}}
+            job_id=prepared["job_id"]
+            system=dossiers.SYSTEM
+            try:
+                key_for(model)
+            except CoreError:
+                SemanticRegistry(self.db).fail(actor,collection,job_id,"provider_error")
+                raise
+        else:
+            raise ValueError("unknown manual semantic job kind")
+        self._launch(collection,None,job_id,kind,model,prepared["payload"],system,max_output_tokens,max_documents)
+        return {"state":"running","job_id":job_id,"kind":kind,
+                "estimated_input_tokens":prepared["estimated_input_tokens"]}
+
+    def _finish_manual(self, flight: Flight) -> None:
+        row=self.db.execute("SELECT state FROM semantic_jobs WHERE collection=? AND id=?",
+                            (flight.collection,flight.job_id)).fetchone()
+        if row is None or row["state"]!="running":
+            self.flight=None
+            return
+        require_collection_writable(self.db,flight.collection)
+        actor=local_collection_actor(self.db,flight.collection)
+        code="provider_error" if flight.result.result() is None else "interrupted"
+        try:
+            if flight.result.result() is not None:
+                if flight.kind=="classify":
+                    answer=pipeline.complete(self.library,actor,flight.collection,flight.job_id,flight.result.result())
+                    if answer["state"]=="succeeded" and answer["indexed"]:
+                        pipeline.publish_pending(self.library,actor,flight.collection,limit=flight.max_documents)
+                elif flight.kind=="consolidate":
+                    from .semantic_consolidation import complete
+                    complete(self.library,actor,flight.collection,flight.job_id,flight.result.result())
+                elif flight.kind=="dossier":
+                    from .semantic_dossiers import complete
+                    complete(self.library,actor,flight.collection,flight.job_id,flight.result.result())
+        except (CoreError,OSError,ValueError):
+            # Never repeat a paid request after a writer or publication failure.
+            pass
+        with self.db:
+            self.db.execute("""UPDATE semantic_jobs SET state='failed',error_code=?,finished_at=?
+                WHERE collection=? AND id=? AND state='running'""",
+                (code,_stamp(self.clock()),flight.collection,flight.job_id))
+        self.flight=None
 
     def _advance(self, row, code: str, *, pause: bool = False, tomorrow: bool = False) -> None:
         require_collection_writable(self.db,row["collection"])
@@ -177,6 +269,9 @@ class Scheduler:
     def _finish(self) -> None:
         flight = self.flight
         if flight is None or not flight.result.done():
+            return
+        if flight.revision is None:
+            self._finish_manual(flight)
             return
         # Keep the completed future available until the writer settles it;
         # transient DB failures do not trigger another provider request.
@@ -272,11 +367,6 @@ class Scheduler:
             self._advance(row,"blocked_sources" if blocked else "idle",pause=blocked)
             return True
         job_id=prepared["batch"]["id"]
-        future=Future()
-        self.flight=Flight(collection,row["revision"],job_id,future)
-        try:
-            Thread(target=_infer,args=(future,self.provider,row["model"],prepared["payload"],row["max_output_tokens"]),
-                   daemon=True,name="docsrc-semantic-inference").start()
-        except RuntimeError:
-            future.set_result(None)
+        self._launch(collection,row["revision"],job_id,"classify",row["model"],prepared["payload"],
+                     pipeline.SYSTEM,row["max_output_tokens"],row["max_documents"])
         return True

@@ -144,7 +144,9 @@ class SearchInput(Strict):
 _METADATA_GET={"/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/overview","/api/v2/operations",
                "/api/v2/settings","/api/v2/connectors","/api/v2/consumers",
-               "/api/v2/library","/api/v2/library/withdrawn"}
+               "/api/v2/library","/api/v2/library/withdrawn",
+               "/api/v2/index/status","/api/v2/index/topics","/api/v2/index/authors",
+               "/api/v2/index/proposals","/api/v2/index/dossiers"}
 
 def snapshot_route(method,path):
     parsed=urlsplit(path)
@@ -515,6 +517,54 @@ class Handler(BaseHTTPRequestHandler):
         collection=select_collection(actor.collections)
         actor=replace(actor,collections=frozenset({collection}))
         # Owner endpoints are typed commands, not access to paths or shell.
+        if path.startswith("/api/v2/index/"):
+            from . import semantic as index
+            action=path.removeprefix("/api/v2/index/")
+            if parsed.query and (post or action not in {"authors","dossiers"}):
+                raise HttpError(404,"unknown indexing route")
+            if not post:
+                if action=="status":
+                    value=index.status(lib,actor,collection)
+                elif action=="topics":
+                    value=index.topics(lib,actor,collection)
+                elif action in {"authors","dossiers"}:
+                    q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
+                    if set(q)-{"limit","offset"} or any(len(v)!=1 for v in q.values()):
+                        raise ValueError("invalid index page")
+                    params={"limit":int(q.get("limit",["50"])[0]),"offset":int(q.get("offset",["0"])[0])}
+                    value=(index.authors(lib,actor,collection,**params) if action=="authors"
+                           else index.semantic_dossiers.status(lib,actor,collection,**params))
+                elif action=="proposals":
+                    value=index.semantic_consolidation.proposals(lib,actor,collection)
+                elif re.fullmatch("dossiers/"+HEX,action):
+                    value=index.dossier_detail(lib,actor,collection,action.split("/")[1])
+                else:
+                    raise HttpError(404,"unknown indexing route")
+            else:
+                if action=="schedule":
+                    value=index.configure(lib,actor,collection,self._model(index.ScheduleInput))
+                elif action=="control":
+                    value=index.control(lib,actor,collection,self._model(index.ControlInput))
+                elif action in {"build","consolidate","dossier"}:
+                    model={"build":index.BatchInput,"consolidate":index.ModelInput,"dossier":index.DossierInput}[action]
+                    value=index.start(app.semantic_scheduler,actor,collection,
+                        "classify" if action=="build" else action,self._model(model))
+                elif action=="cancel":
+                    value=index.cancel(lib,actor,collection,self._model(index.CancelInput))
+                elif action=="proposal":
+                    m=self._model(index.ProposalInput)
+                    value=index.semantic_consolidation.apply(lib,actor,collection,m.proposal_id,m.digest,
+                        discard=m.action=="discard")
+                elif action=="publish":
+                    value=index.semantic_pipeline.publish_pending(lib,actor,collection,limit=self._model(index.PublishInput).limit)
+                elif action=="views":
+                    self._model(EmptyInput)
+                    lib.recover()
+                    value=index.author_views.refresh(lib,collection,enable=True)
+                else:
+                    raise HttpError(404,"unknown indexing route")
+            self._json(200,value)
+            return
         if path=="/api/v2/consumers":
             if post:
                 m=self._model(ConsumerInput)
