@@ -1,29 +1,46 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Docsrc</title><link rel="stylesheet" href="/capture.css">
-<main><h1>Docsrc</h1>
-<p id="lan-warning" hidden>Private LAN HTTP is unencrypted. Only connect on a trusted network; do not expose this service to the internet.</p>
-<p id="trusted-warning" hidden>Authentication disabled: every reachable private-network peer has full access.</p>
-<form id="connect" hidden><label>Access token <input id="token" type="password" required autocomplete="off"></label> <button>Connect</button></form>
-<p role="status" id="status"></p>
+<main id="app">
+<div class="login-brand" id="login-brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><div><h1>Docsrc</h1><span class="muted">Personal research workspace</span></div></div>
+<p id="lan-warning" class="connection-warning" hidden>Private LAN HTTP is unencrypted. Only connect on a trusted network; do not expose this service to the internet.</p>
+<p id="trusted-warning" class="connection-warning" hidden>Authentication disabled: every reachable private-network peer has full access.</p>
+<form id="connect" class="card login-card" hidden><h2>Connect to your workspace</h2><label>Access token <input id="token" type="password" required autocomplete="off"></label><button class="primary">Connect</button></form>
+<div id="notice"><p role="status" id="status"></p><button id="dismiss-status" type="button" aria-label="Dismiss notification">×</button></div>
 <section id="dashboard" hidden>
-<header class="toolbar"><nav id="dashboard-nav" aria-label="Dashboard sections">
-<button type="button" data-panel="overview-page" aria-pressed="true">Overview</button>
-<button type="button" data-panel="capture-page" aria-pressed="false">Capture</button>
-<button type="button" data-panel="staging-page" aria-pressed="false">Staging</button>
-<button type="button" data-panel="library-page" aria-pressed="false">Library</button>
-<button type="button" data-panel="index-page" aria-pressed="false">Indexing &amp; research</button>
-<button type="button" data-panel="connectors-page" aria-pressed="false">Connectors</button>
-<button type="button" data-panel="consumers-page" aria-pressed="false">Consumers</button>
-<button type="button" data-panel="settings-page" aria-pressed="false">Settings</button>
-<button type="button" data-panel="operations-page" aria-pressed="false">Operations</button>
-</nav><button id="logout">Sign out</button></header>
-<label id="collection-picker" hidden>Collection <select id="collection-select"></select></label>
-<form id="collection-create"><label>New collection <input id="collection-id" pattern="[a-z0-9][a-z0-9_-]{0,63}" maxlength="64" required></label> <button>Create</button></form>
-<section id="overview-page" class="dashboard-page"><h2>Overview</h2><div id="overview" class="rows"></div></section>
+<aside class="sidebar">
+<div class="brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><div><strong>Docsrc</strong><span>Research workspace</span></div></div>
+<nav id="dashboard-nav" aria-label="Dashboard sections">
+<span class="nav-group">Workspace</span>
+<button type="button" data-panel="overview-page" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg><span>Overview</span></button>
+<button type="button" data-panel="capture-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14 M5 12h14"/></svg><span>Capture</span></button>
+<button type="button" data-panel="staging-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12l3-8h12l3 8v7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z M3 12h6l2 3h2l2-3h6"/></svg><span>Staging</span></button>
+<button type="button" data-panel="library-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h4v16H4z M10 4h4v16h-4z M16 5l4-1 4 15-4 1z"/></svg><span>Library</span></button>
+<button type="button" data-panel="index-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 5a7 7 0 1 0 0 14 7 7 0 0 0 0-14z M15 15l6 6 M7 10h6 M10 7v6"/></svg><span>Indexing &amp; research</span></button>
+<span class="nav-group">Automation</span>
+<button type="button" data-panel="connectors-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3v5 M17 3v5 M5 8h14v2a7 7 0 0 1-14 0z M12 17v4"/></svg><span>Connectors</span></button>
+<button type="button" data-panel="consumers-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15 M14 7l5 5-5 5 M4 4v16"/></svg><span>Consumers</span></button>
+<span class="nav-group">Administration</span>
+<button type="button" data-panel="settings-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16 M4 17h16 M8 4v6 M16 14v6"/></svg><span>Settings</span></button>
+<button type="button" data-panel="operations-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Operations</span></button>
+</nav>
+<div class="sidebar-footer"><span class="connection-dot"></span><span id="session-label">Local workspace</span><button id="logout" type="button" class="quiet">Sign out</button></div>
+</aside>
+<div class="workspace">
+<header class="topbar">
+<div class="breadcrumb"><span>Workspace</span><span class="muted">/</span><strong id="page-label">Overview</strong></div>
+<div class="workspace-controls"><span id="current-collection" class="collection-chip"></span>
+<label id="collection-picker" hidden>Collection <select id="collection-select" aria-label="Collection"></select></label>
+<details id="collection-menu" class="collection-menu"><summary>Manage collections</summary>
+<form id="collection-create"><label>New collection <input id="collection-id" pattern="[a-z0-9][a-z0-9_-]{0,63}" maxlength="64" required></label><button class="primary">Create</button></form>
+</details>
+<label class="theme-label">Theme <select id="theme-select" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+</div></header>
+<div class="workspace-content">
+<section id="overview-page" class="dashboard-page"><div class="page-heading"><div><p class="eyebrow">Workspace</p><h2>Overview</h2><p class="muted">Your collection, research index and outstanding work at a glance.</p></div><button class="primary" type="button" id="overview-capture">New capture</button></div><div id="overview"></div></section>
 <section id="capture-page" class="dashboard-page" hidden>
-<form id="capture" hidden>
-<h2>Capture</h2>
+<div class="page-heading"><div><p class="eyebrow">Workspace</p><h2>Capture</h2><p class="muted">Save an original source or send it to private staging.</p></div></div>
+<form id="capture" class="card capture-form" hidden>
 <label hidden>Destination <select id="dest"></select></label>
 <label>Input <select id="kind"><option value="text">Text</option><option value="url">Retrieve URL</option><option value="bookmark">Bookmark URL</option><option value="snapshot">Supplied page snapshot</option><option value="image">Single image (local OCR)</option></select></label>
 <p id="capture-content"><label>Content or URL <textarea id="content" rows="5" cols="50"></textarea></label></p>
@@ -33,18 +50,18 @@
 <label>Handling <select id="handling"><option value="retain">Retain</option><option value="stage">Stage for review</option></select></label>
 <label>Confidence <select id="confidence"><option>unassessed</option><option>low</option><option>medium</option><option>high</option></select></label>
 <label>Private note <textarea id="capture-note" rows="2" maxlength="2000"></textarea></label>
-<button>Submit</button></form>
-<h2>Capture receipts</h2><div id="capture-results" class="rows"></div><button id="capture-next" hidden>Next captures</button>
+<button class="primary">Submit</button></form>
+<h3>Capture receipts</h3><div id="capture-results" class="rows"></div><button id="capture-next" hidden>Next captures</button>
 </section>
 <section id="staging-page" class="dashboard-page" hidden>
-<h2>Private staging</h2>
+<p class="eyebrow">Workspace</p><h2>Private staging</h2><p class="muted">Review captured inputs before admitting them to the library.</p>
 <form id="filters"><label>State <select id="state"><option value="inbox">Inbox</option><option value="filtered">Filtered</option><option value="promoting">Promoting</option><option value="all">All</option></select></label><button>Refresh</button></form>
 <p id="staging-capacity"></p><div id="bulk" class="toolbar" hidden></div>
 <div id="results" class="rows"></div><div id="review" class="detail"></div><button id="next" hidden>Next candidates</button>
 </section>
 <section id="library-page" class="dashboard-page" hidden>
-<h2>Library</h2>
-<form id="library-filters" class="toolbar">
+<p class="eyebrow">Workspace</p><h2>Library</h2><p class="muted">Browse accepted sources, versions, metadata and original evidence.</p>
+<form id="library-filters" class="card toolbar filter-form">
 <label>Keyword <input id="library-keyword" maxlength="200"></label>
 <label>Author <input id="library-author" maxlength="200"></label>
 <label>Tag <input id="library-tag" maxlength="200"></label>
@@ -55,12 +72,20 @@
 <div id="library-results" class="rows"></div><button id="library-next" hidden>Next sources</button><div id="library-detail" class="detail"></div>
 </section>
 <section id="index-page" class="dashboard-page" hidden>
-<h2>Indexing &amp; research</h2>
-<p class="muted">Semantic metadata stays in this collection. Hosted inference is optional; source acquisition and consumer delivery are independent.</p>
+<div class="page-heading"><div><p class="eyebrow">Research</p><h2>Indexing &amp; research</h2><p class="muted">Manage semantic classification, topic review and research exports.</p></div><button id="index-refresh" type="button" class="quiet">Refresh indexing</button></div>
+<div class="index-nav" aria-label="Indexing sections">
+<button type="button" data-index-tab="index-build-view" aria-pressed="true">Indexing</button>
+<button type="button" data-index-tab="index-review-view" aria-pressed="false">Semantic review<span id="review-nav-count" class="nav-count" hidden></span></button>
+<button type="button" data-index-tab="index-search-view" aria-pressed="false">Research</button>
+<button type="button" data-index-tab="index-taxonomy-view" aria-pressed="false">Taxonomy</button>
+<button type="button" data-index-tab="index-dossiers-view" aria-pressed="false">Dossiers</button>
+<button type="button" data-index-tab="index-history-view" aria-pressed="false">Job history</button>
+</div>
+<section id="index-build-view" data-index-view>
 <div id="index-progress" class="index-metrics"></div>
-<div class="toolbar"><button id="index-refresh" type="button">Refresh indexing</button><button id="index-publish" type="button">Retry note publication</button><button id="index-views" type="button">Enable / refresh topic views</button></div>
+<div class="toolbar"><button id="index-publish" type="button">Retry note publication</button><button id="index-views" type="button">Enable / refresh topic views</button></div>
 <div id="index-job" class="detail"></div>
-<div class="research-grid">
+<div class="research-grid build-grid">
 <section class="card"><h3>Indexing configuration</h3>
 <form id="index-config">
 <fieldset><legend>Source scope</legend>
@@ -74,12 +99,15 @@
 <label>Documents per batch <input id="index-documents" type="number" min="1" max="128" value="64" required></label>
 <label>Interval (seconds) <input id="index-interval" type="number" min="10" max="86400" value="60" required></label>
 <label>Daily scheduled batches <input id="index-daily" type="number" min="1" max="100" value="10" required></label>
-<div class="toolbar"><button type="submit">Save paused schedule</button><button id="index-build" type="button">Index one batch</button><button id="index-load-config" type="button">Reload saved configuration</button></div>
+<div class="toolbar"><button id="index-build" type="button" class="primary">Index one batch</button><button type="submit">Save paused schedule</button><button id="index-load-config" type="button" class="quiet">Reload saved configuration</button></div>
 </form>
 <p class="muted">Use provider credentials in the server process environment. Saving a schedule does not send documents. Manual batches are separate from the daily scheduled limit.</p>
-<div id="index-schedule" class="rows"></div>
 </section>
-<section class="card"><h3>Research corpus</h3>
+<section class="card"><h3>Automatic indexing</h3><p class="muted">A paused schedule never starts a model call. Resume only when you want recurring classification.</p><div id="index-schedule" class="rows"></div></section>
+</div>
+<section class="card"><h3>Author coverage</h3><div id="index-author-coverage" class="table-scroll"></div><button id="index-authors-next" type="button" hidden>Next authors</button></section>
+</section>
+<section id="index-search-view" data-index-view hidden><section class="card"><h3>Research corpus</h3>
 <form id="research-form">
 <label>Research query <input id="research-query" maxlength="4096" placeholder="dollar liquidity stress"></label>
 <label>Research author <input id="research-author" maxlength="512"></label>
@@ -87,13 +115,13 @@
 <label>Since <input id="research-since" maxlength="10" placeholder="YYYY-MM-DD"></label>
 <label>Until <input id="research-until" maxlength="10" placeholder="YYYY-MM-DD"></label>
 <label>Token budget <input id="research-tokens" type="number" min="100" max="1000000" value="40000" required></label>
-<div class="toolbar"><button type="submit">Search corpus</button><button id="research-export" type="button">Download research Markdown</button></div>
-</form><p id="research-coverage" role="status"></p><div id="research-results" class="rows"></div><button id="research-next" type="button" hidden>Next research results</button>
+<div class="toolbar"><button type="submit" class="primary">Search corpus</button><button id="research-export" type="button">Download research Markdown</button></div>
+</form></section><p id="research-coverage" role="status"></p><div id="research-results" class="rows"></div><button id="research-next" type="button" hidden>Next research results</button>
 </section>
-</div>
-<h3>Author coverage</h3><div id="index-author-coverage" class="table-scroll"></div><button id="index-authors-next" type="button" hidden>Next authors</button>
-<h3>Semantic review</h3>
-<section class="card">
+<section id="index-review-view" data-index-view hidden>
+<div class="section-heading"><div><h3>Semantic review</h3><p id="semantic-review-status" class="muted"></p></div></div>
+<div class="review-layout">
+<section class="card"><h3>Review policy</h3>
 <form id="semantic-review-mode-form" class="toolbar">
 <label>Review mode <select id="semantic-review-mode">
 <option value="automatic">Automatic — commit all</option>
@@ -101,57 +129,59 @@
 <option value="review-all">Review all assignments</option>
 </select></label><button type="submit">Save review mode</button>
 </form>
-<p id="semantic-review-status" class="muted"></p>
-<p class="muted">Changing mode affects future classifications. Existing unresolved proposals remain pending. No review operation calls a model.</p>
-<h4>Resolve provisional topics globally</h4>
-<div id="semantic-review-topic-picker"></div><div id="semantic-review-topic-detail" class="detail"></div>
-<h4>Document tag review</h4>
+<p class="muted">Changing mode affects future classifications. Existing unresolved proposals remain pending. No review operation calls a model.</p></section>
+<section class="card"><h3>Resolve provisional topics globally</h3>
+<div id="semantic-review-topic-picker"></div><div id="semantic-review-topic-detail" class="detail"></div></section>
+</div>
+<section class="card queue-controls"><h3>Document tag review</h3>
 <form id="semantic-review-filter" class="toolbar">
 <label>Show <select id="semantic-review-scope"><option value="1">Pending review</option><option value="0">All indexed documents</option></select></label>
 <label>Filter by title, author, summary or source ID <input id="semantic-review-query" maxlength="512"></label>
 <button type="submit">Refresh review queue</button>
 </form>
 <p class="muted">Select, remove or add semantic tags. Saving a selected provisional tag approves its definition globally; review-all documents still need individual approval. Original manual tags remain unchanged.</p>
-<div id="semantic-review-bulk" class="toolbar"></div>
-<div id="semantic-review-documents" class="rows"></div>
+<div id="semantic-review-bulk" class="toolbar"></div></section>
+<div id="semantic-review-documents" class="rows review-list"></div>
 <div class="toolbar"><button id="semantic-review-prev" type="button" hidden>Previous documents</button><button id="semantic-review-next" type="button" hidden>Next documents</button></div>
 </section>
-<h3>Taxonomy</h3>
+<section id="index-taxonomy-view" data-index-view hidden>
+<div class="card"><h3>Taxonomy</h3>
 <div class="toolbar"><label>Filter topics <input id="index-topic-filter" maxlength="200"></label><button id="index-consolidate" type="button">Propose taxonomy merges</button></div>
-<div id="index-topics" class="rows topic-list"></div><div id="index-proposals" class="rows"></div>
-<h3>Thematic dossiers</h3>
-<form id="dossier-form" class="card">
+<div id="index-topics" class="rows topic-list"></div></div><div id="index-proposals" class="rows"></div>
+</section>
+<section id="index-dossiers-view" data-index-view hidden><h3>Thematic dossiers</h3>
+<form id="dossier-form" class="card form-grid">
 <label>Dossier topic <input id="dossier-topic" maxlength="512" required></label>
 <label>Dossier author <input id="dossier-author" maxlength="512" placeholder="All authors"></label>
 <label>Synthesis model <input id="dossier-model" maxlength="256" required placeholder="codex or openai:MODEL"></label>
 <label>Synthesis input tokens <input id="dossier-input" type="number" min="4000" max="100000" value="100000" required></label>
 <label>Synthesis output tokens <input id="dossier-output" type="number" min="1024" max="16384" value="8192" required></label>
-<button type="submit">Generate / reuse dossier</button>
+<button type="submit" class="primary">Generate / reuse dossier</button>
 </form>
 <p class="muted">Matching cached syntheses cost no inference. New or changed evidence requires explicit regeneration. Originals, not earlier summaries, are used.</p>
 <div id="index-dossiers" class="rows"></div><button id="index-dossiers-next" type="button" hidden>Next dossiers</button><div id="dossier-detail" class="detail"></div>
-<h3>Recent semantic jobs</h3><div id="index-history" class="table-scroll"></div>
 </section>
-<section id="connectors-page" class="dashboard-page" hidden><h2>Source connectors</h2>
+<section id="index-history-view" data-index-view hidden class="card"><h3>Recent semantic jobs</h3><div id="index-history" class="table-scroll"></div></section>
+</section>
+<section id="connectors-page" class="dashboard-page" hidden><div class="page-heading"><div><p class="eyebrow">Automation</p><h2>Source connectors</h2><p class="muted">Configure recurring source discovery and ingestion.</p></div><button id="connector-new" class="primary" type="button">New connector</button></div>
 <p>New connectors are paused. Run once explicitly or resume recurring collection. Stage is the default.</p>
-<div id="connector-list" class="rows"></div><button id="connector-new">New connector</button>
-<div id="connector-editor" class="detail"></div>
+<div id="connector-editor" class="detail"></div><div id="connector-list" class="rows"></div>
 </section>
-<section id="consumers-page" class="dashboard-page" hidden><h2>Consumer subscriptions</h2>
+<section id="consumers-page" class="dashboard-page" hidden><p class="eyebrow">Automation</p><h2>Consumer subscriptions</h2>
 <p>New subscriptions start paused. Select whether existing current versions should be queued. Consumer acknowledgments are independent of library saves. Issue optional tokens using the local CLI.</p>
-<form id="consumer-create"><label>Name <input id="consumer-name" required maxlength="64" pattern="[a-z0-9][a-z0-9_-]{0,63}"></label>
+<form id="consumer-create" class="card toolbar"><label>Name <input id="consumer-name" required maxlength="64" pattern="[a-z0-9][a-z0-9_-]{0,63}"></label>
 <label>Backfill <select id="consumer-backfill"><option value="from_now">New versions only</option><option value="current">Existing current versions</option></select></label>
-<button>Create paused subscription</button></form><div id="consumer-list" class="rows"></div></section>
-<section id="settings-page" class="dashboard-page" hidden><h2>Settings</h2><div id="settings"></div>
-<h3>Private staging limits</h3><form id="staging-limits">
+<button class="primary">Create paused subscription</button></form><div id="consumer-list" class="rows"></div></section>
+<section id="settings-page" class="dashboard-page" hidden><p class="eyebrow">Administration</p><h2>Settings</h2><div id="settings" class="card"></div>
+<div class="settings-grid"><section class="card"><h3>Private staging limits</h3><form id="staging-limits" class="form-grid">
 <label>Maximum items <input id="max-items" type="number" min="1" max="10000" required></label>
 <label>Maximum bytes <input id="max-bytes" type="number" min="1" max="2147483648" required></label>
-<button>Save limits</button></form>
-<h3>Approved path tags</h3><div id="tag-vocabulary"></div>
+<button class="primary">Save limits</button></form></section>
+<section class="card"><h3>Approved path tags</h3><div id="tag-vocabulary"></div>
 <form id="tag-form"><label>Tags (one per line) <textarea id="tag-input" rows="3"></textarea></label>
 <label>Change <select id="tag-change"><option value="add">Add</option><option value="remove">Remove</option></select></label>
-<button>Update vocabulary</button></form>
+<button>Update vocabulary</button></form></section></div>
 <h3>Credentials</h3><p>Issue tokens with the trusted local CLI. Tokens are never displayed here.</p><div id="credentials" class="rows"></div>
 </section>
-<section id="operations-page" class="dashboard-page" hidden><h2>Operations</h2><div id="ops"></div></section>
-</section></main><script src="/capture.js" defer></script></html>
+<section id="operations-page" class="dashboard-page" hidden><p class="eyebrow">Administration</p><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new sources.</p><div id="ops"></div></section>
+</div></div></section></main><script src="/capture.js" defer></script></html>
