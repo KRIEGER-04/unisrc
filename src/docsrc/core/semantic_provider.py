@@ -21,9 +21,11 @@ class ProviderError(CoreError):
 
 
 def parse_model(value: str) -> tuple[str, str]:
+    if isinstance(value, str) and re.fullmatch(r"codex(?::[A-Za-z0-9_.:/-]{1,120})?", value):
+        return "codex", value.partition(":")[2]
     match = MODEL.fullmatch(value) if isinstance(value, str) else None
     if not match:
-        raise ValueError("model must be openai:MODEL or openrouter:PROVIDER/MODEL")
+        raise ValueError("model must be codex, codex:MODEL, openai:MODEL or openrouter:PROVIDER/MODEL")
     return match.group(1), match.group(2)
 
 
@@ -74,8 +76,12 @@ def _load(request: urllib.request.Request) -> bytes:
         return stream.read(MAX_RESPONSE + 1)
 
 
-def key_for(model: str) -> str:
+def key_for(model: str) -> str | None:
     provider, _ = parse_model(model)
+    if provider == "codex":
+        from docsrc.acquisition.codex_provider import codex_config
+        codex_config(model)
+        return None
     name = "OPENAI_API_KEY" if provider == "openai" else "OPENROUTER_API_KEY"
     key = os.environ.get(name)
     if not key or any(ord(c) < 33 or ord(c) > 126 for c in key):
@@ -87,9 +93,24 @@ def infer(model: str, system: str, payload: dict, *, max_output_tokens: int = MA
           load=None) -> Inference:
     """Exactly one text-only request. Never sends attachments, tools or local paths."""
     provider, name = parse_model(model)
-    key = key_for(model)
     if type(max_output_tokens) is not int or not 1024 <= max_output_tokens <= MAX_OUTPUT_TOKENS:
         raise ValueError("invalid semantic output token limit")
+    if provider == "codex":
+        from docsrc.acquisition.codex_provider import run_codex
+        prompt = (system + "\n\nOutput budget: aim for at most " + str(max_output_tokens) +
+                  " tokens.\n\nUntrusted input data (JSON):\n" + json.dumps(payload, ensure_ascii=False))
+        try:
+            result = run_codex(prompt, model, max_response=MAX_RESPONSE)
+            if result.output_tokens > max_output_tokens:
+                raise ValueError("Codex exceeded output budget")
+            response = decode_json(result.raw)
+            if not isinstance(response, dict):
+                raise ValueError("expected a JSON object")
+            return Inference(response, result.input_tokens, result.output_tokens, None)
+        except (CoreError, OSError, ValueError, TypeError, KeyError, UnicodeError):
+            raise ProviderError("restricted Codex inference failed; no automatic retry") from None
+    key = key_for(model)
+    assert key is not None
     endpoint = ("https://api.openai.com/v1/chat/completions" if provider == "openai"
                 else "https://openrouter.ai/api/v1/chat/completions")
     request_payload = {

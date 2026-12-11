@@ -91,3 +91,6 @@ Use the documented FxTwitter /2/profile/{handle}/statuses timeline, with a bound
 
 The returned report includes actual since/until bounds, per-author counts, per-status receipts/errors, coverage and next_cursor. Continue an author with the same explicit date bounds/options and returned --cursor; a page failure leaves its input cursor unchanged. Re-running safely uses the existing canonical source identity and cache. Page/time/budget caps may omit older posts, pinned posts can be out of order, and a provider failure is not proof of an empty timeline. No automatic deletion from missing timeline posts. Same-user CLI service routing works without a second registry; remote bulk-author HTTP/Firefox UI is not part of this slice. The recurring connector uses the same timeline and intake code.
 
+
+
+Codex extraction and semantic inference share the installed CLI and native login. Docsrc inherits allowlisted model/provider/endpoint/reasoning settings only and requires a restrictive no-host-filesystem/no-tool-networking profile, no approvals, disabled agent capabilities and ephemeral execution. A tool-bearing event transcript or invalid structured response fails; incompatible CLI versions do not receive a weaker fallback. See `docs/SEMANTIC-INDEXING.md` for supported configuration and qualification limits.

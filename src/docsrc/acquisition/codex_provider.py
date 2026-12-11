@@ -1,15 +1,19 @@
-"""Explicit Codex CLI extraction adapter with no agent tools.
+"""Restricted Codex inference, using the installed CLI and its native login.
 
-Only the supplied prompt and optional image are handed to a current installed
-Codex CLI. A dedicated scratch directory, ephemeral session, ignored user
-configuration, disabled tool features and read-only sandbox are mandatory.
+Only a small inference configuration projection is inherited. The regular
+agent configuration is never loaded into a document-processing session.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+import json
+import os
 from pathlib import Path
 import re
 import shutil
 import tempfile
+import tomllib
+from urllib.parse import urlsplit
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import read_regular
@@ -25,47 +29,309 @@ class CodexInvalidResponse(CoreError):
     pass
 
 
-def request_codex(prompt: str, model: str, *, image: bytes | None = None,
-                  suffix: str = ".png") -> tuple[dict,bytes]:
-    executable=shutil.which("codex")
+_MODEL = re.compile(r"codex(?::[A-Za-z0-9_.:/-]{1,120})?\Z")
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+_PROVIDER_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+_CONFIG_LIMIT = 1024 * 1024
+_EVENT_LIMIT = 8 * 1024 * 1024
+
+# These settings select inference/authentication, never agent capability.
+_TOP_LEVEL = {
+    "model", "model_provider", "model_reasoning_effort",
+    "model_reasoning_summary", "model_verbosity", "service_tier",
+    "openai_base_url", "chatgpt_base_url", "cli_auth_credentials_store",
+    "forced_login_method", "forced_chatgpt_workspace_id", "model_context_window",
+}
+_PROVIDER_FIELDS = {
+    "name", "base_url", "wire_api", "env_key", "env_key_instructions",
+    "env_http_headers", "http_headers", "requires_openai_auth",
+    "experimental_bearer_token", "supports_websockets", "query_params",
+    "request_max_retries", "stream_max_retries", "stream_idle_timeout_ms",
+}
+# Do not forward arbitrary environment variables to the CLI. Native login,
+# keyring, transport and explicitly configured provider credentials need these.
+_ENVIRONMENT = {
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
+    "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME",
+    "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+}
+# Strict config parsing and the deny-root permission profile are mandatory;
+# no fallback to the older read-only (host-readable) sandbox.
+_DISABLED = (
+    "shell_tool", "unified_exec", "view_image", "shell_snapshot", "hooks",
+    "code_mode_host", "code_mode", "code_mode_only", "multi_agent", "multi_agent_v2",
+    "apps", "plugins", "remote_plugin", "browser_use", "computer_use",
+    "image_generation", "goals", "memories", "external_agent_memory_import",
+    "host_skills_read", "skill_search", "skill_mcp_dependency_install",
+    "skill_env_var_dependency_prompt", "tool_suggest", "standalone_web_search",
+    "request_permissions_tool", "config_tools", "sleep_tool",
+    "unbounded_connection_retries",
+)
+_POLICY = (
+    'approval_policy="never"', 'approvals_reviewer="user"',
+    'default_permissions="docsrc_inference"',
+    'permissions.docsrc_inference.filesystem={":root"="deny"}',
+    'permissions.docsrc_inference.network.enabled=false',
+    'shell_environment_policy.inherit="none"',
+    'web_search="disabled"', 'mcp_servers={}', 'apps._default.enabled=false',
+    'plugins._default.enabled=false', 'project_doc_max_bytes=0',
+    'tools.update_plan.enabled=false', 'tools.experimental_request_user_input.enabled=false',
+    'features.skip_host_skill_discovery=true',
+    'features.omit_skill_descriptions=true',
+    'history.persistence="none"',
+)
+
+
+@dataclass(frozen=True)
+class CodexConfig:
+    executable: str
+    overrides: tuple[str, ...]
+    env: dict[str, str]
+
+
+@dataclass(frozen=True)
+class CodexResult:
+    raw: bytes
+    input_tokens: int
+    output_tokens: int
+
+
+def _read_config(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        return tomllib.loads(read_regular(path.resolve(strict=True), _CONFIG_LIMIT).decode("utf-8"))
+    except (OSError, CoreError, ValueError, UnicodeError):
+        raise CodexUnavailable("cannot read the Codex inference configuration") from None
+
+
+def _toml(value) -> str:
+    """Serialize only the deliberately supported scalar/table values."""
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if type(value) is bool:
+        return "true" if value else "false"
+    if type(value) is int:
+        return str(value)
+    if isinstance(value, dict):
+        return "{" + ",".join(_toml(k) + "=" + _toml(v) for k, v in sorted(value.items())) + "}"
+    raise CodexUnavailable("unsupported value in Codex inference configuration")
+
+
+def _endpoint(value) -> str:
+    # No embedded credentials or query secrets in process arguments.
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.query or parsed.fragment or any(ord(c) < 32 for c in value)):
+            raise ValueError()
+        if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError()
+    except (TypeError, ValueError, AttributeError):
+        raise CodexUnavailable("Codex endpoint must use HTTPS or an explicit loopback HTTP provider") from None
+    return value
+
+
+def _project_provider(value: dict, env: dict[str, str]) -> dict:
+    if not isinstance(value, dict):
+        raise CodexUnavailable("invalid configured Codex model provider")
+    # Auth subprocesses and external OAuth/device flows are not started by
+    # Docsrc. Fail instead of silently falling back to a different account.
+    if set(value) - _PROVIDER_FIELDS:
+        raise CodexUnavailable("selected Codex provider uses unsupported inference or authentication settings")
+    result = {k: v for k, v in value.items() if k not in {
+        "http_headers", "experimental_bearer_token", "env_key_instructions",
+        "request_max_retries", "stream_max_retries", "supports_websockets",
+    }}
+    if "base_url" in result:
+        result["base_url"] = _endpoint(result["base_url"])
+    if result.get("wire_api", "responses") != "responses":
+        raise CodexUnavailable("selected Codex provider must support the Responses API")
+    if "query_params" in result:
+        params = result["query_params"]
+        if not isinstance(params, dict) or any(
+                k != "api-version" or not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9.-]{1,40}", v)
+                for k, v in params.items()):
+            raise CodexUnavailable("unsupported Codex provider query parameters")
+    key = result.get("env_key")
+    if key is not None:
+        if not isinstance(key, str) or not _ENV_NAME.fullmatch(key):
+            raise CodexUnavailable("invalid Codex provider credential variable")
+        if key in os.environ:
+            env[key] = os.environ[key]
+    token = value.get("experimental_bearer_token")
+    if token is not None:
+        if key is not None or not isinstance(token, str) or not token or any(ord(c) < 33 for c in token):
+            raise CodexUnavailable("unsupported Codex bearer credential configuration")
+        # Never put credentials into argv, prompts, logs or the vault.
+        env["DOCSRC_CODEX_PROVIDER_TOKEN"] = token
+        result["env_key"] = "DOCSRC_CODEX_PROVIDER_TOKEN"
+    headers = value.get("env_http_headers", {})
+    static = value.get("http_headers", {})
+    if not isinstance(headers, dict) or not isinstance(static, dict):
+        raise CodexUnavailable("invalid Codex provider headers")
+    forwarded = {}
+    for name, var in headers.items():
+        if not isinstance(name, str) or not isinstance(var, str) or not _ENV_NAME.fullmatch(var):
+            raise CodexUnavailable("invalid Codex provider header variable")
+        if var in os.environ:
+            env[var] = os.environ[var]
+        forwarded[name] = var
+    for index, (name, header) in enumerate(sorted(static.items())):
+        if not isinstance(header, str) or name in forwarded or "\r" in header or "\n" in header:
+            raise CodexUnavailable("invalid Codex provider static headers")
+        var = f"DOCSRC_CODEX_HEADER_{index}"
+        env[var] = header
+        forwarded[name] = var
+    if forwarded:
+        result["env_http_headers"] = forwarded
+    result["request_max_retries"] = 0
+    result["stream_max_retries"] = 0
+    result["supports_websockets"] = False
+    return result
+
+
+def codex_config(model: str) -> CodexConfig:
+    if not isinstance(model, str) or not _MODEL.fullmatch(model):
+        raise ValueError("invalid Codex model selection")
+    executable = shutil.which("codex")
     if not executable:
         raise CodexUnavailable("Codex CLI is not installed or on PATH")
-    if model!="codex" and not re.fullmatch(r"codex:[A-Za-z0-9_.-]{1,120}",model):
-        raise ValueError("invalid Codex model selection")
-    if suffix not in {".png",".jpg",".jpeg",".webp",".heic",".tif",".tiff"}:
-        raise ValueError("unsupported Codex image suffix")
-    with tempfile.TemporaryDirectory(prefix="docsrc-codex-") as directory, conversion_budget(300):
-        scratch=Path(directory)
-        prompt_file=scratch/"prompt.txt"
-        output=scratch/"last-message.json"
-        prompt_file.write_text(prompt,encoding="utf-8")
-        # No ambient user config/MCP/hook/rules, no approval escalation or
-        # model-driven shell. Older incompatible clients fail closed.
-        argv=[executable,"--ask-for-approval","never",
-              "--disable","shell_tool","--disable","unified_exec",
-              "--disable","view_image","--disable","hooks","--disable","code_mode_host",
-              "-c",'web_search="disabled"',"-c","mcp_servers={}",
-              "exec","--ephemeral","--ignore-user-config","--ignore-rules",
-              "--sandbox","read-only","--skip-git-repo-check",
-              "--output-last-message",str(output)]
-        if image is not None:
-            path=scratch/("image"+suffix)
-            path.write_bytes(image)
-            argv.extend(["--image",str(path)])
-        if model!="codex":
-            argv.extend(["--model",model.split(":",1)[1]])
-        argv.append("-")
-        # A failed or timed-out subprocess is not proof that no paid request
-        # happened. Let the caller's durable attempt fence prevent retry.
-        try:
-            bounded_stdout(argv,timeout=300,limit=MAX_RESPONSE_BYTES,cwd=scratch,
-                           input_path=prompt_file,watch_directory=scratch,
-                           file_budget=len(image or b"")+prompt_file.stat().st_size+MAX_RESPONSE_BYTES)
-            raw=read_regular(output,MAX_RESPONSE_BYTES)
-        except (OSError,CoreError) as exc:
-            raise CoreError("Codex extraction failed; inspect installation/authentication before authorizing another attempt") from exc
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
+    config = _read_config(home / "config.toml")
+    # Preserve an explicitly selected user profile (old inline or new file
+    # form), but only project its model settings. Never read project config.
+    profile = config.get("profile")
+    if profile is not None:
+        if not isinstance(profile, str) or not _PROVIDER_ID.fullmatch(profile):
+            raise CodexUnavailable("invalid Codex configuration profile")
+        profiles = config.get("profiles", {})
+        if not isinstance(profiles, dict):
+            raise CodexUnavailable("invalid Codex configuration profiles")
+        layer = profiles.get(profile, {})
+        if not isinstance(layer, dict):
+            raise CodexUnavailable("invalid Codex configuration profile")
+        config = {**config, **layer, **_read_config(home / (profile + ".config.toml"))}
+    if config.get("config_server") or config.get("model_catalog_json"):
+        raise CodexUnavailable("managed config-server or custom model catalog requires separate Codex qualification")
+    env = {k: v for k, v in os.environ.items() if k in _ENVIRONMENT}
+    env["CODEX_HOME"] = str(home)  # native file/keyring auth; no token copying
+    selected = {k: v for k, v in config.items() if k in _TOP_LEVEL}
+    if model != "codex":
+        selected["model"] = model.split(":", 1)[1]
+    for key in ("openai_base_url", "chatgpt_base_url"):
+        if key in selected:
+            selected[key] = _endpoint(selected[key])
+    provider = selected.get("model_provider", "openai")
+    if not isinstance(provider, str) or not _PROVIDER_ID.fullmatch(provider):
+        raise CodexUnavailable("invalid Codex model provider selection")
+    providers = config.get("model_providers", {})
+    if not isinstance(providers, dict):
+        raise CodexUnavailable("invalid Codex model providers")
+    if provider != "openai" and provider in providers:
+        selected["model_providers"] = {provider: _project_provider(providers[provider], env)}
+    elif provider != "openai" and provider not in {"ollama", "lmstudio"}:
+        raise CodexUnavailable("selected Codex model provider is not supported by the restricted adapter")
+    # Values here contain no configured bearer tokens or static header values.
+    overrides = tuple(k + "=" + _toml(v) for k, v in sorted(selected.items()))
+    return CodexConfig(executable, overrides, env)
+
+
+def _decode_events(events: bytes, raw: bytes) -> CodexResult:
+    """Accept exactly one completed, text-only turn, never a tool transcript."""
+    started = completed = False
+    final = None
+    usage = None
     try:
-        parsed,_=decode_model_json(raw.decode("utf-8"))
-    except (ValueError,TypeError,KeyError,RuntimeError) as exc:
-        raise CodexInvalidResponse("Codex returned an unusable final JSON response") from exc
-    return parsed,raw
+        for line in events.splitlines():
+            item = json.loads(line)
+            kind = item["type"]
+            if completed:
+                raise ValueError()
+            if kind == "thread.started":
+                if started:
+                    raise ValueError()
+            elif kind == "turn.started":
+                if started:
+                    raise ValueError()
+                started = True
+            elif kind in {"item.started", "item.updated", "item.completed"}:
+                event = item["item"]
+                if not started or event["type"] not in {"reasoning", "agent_message"}:
+                    raise ValueError()
+                if kind == "item.completed" and event["type"] == "agent_message":
+                    if final is not None or not isinstance(event["text"], str):
+                        raise ValueError()
+                    final = event["text"]
+            elif kind == "turn.completed":
+                if not started:
+                    raise ValueError()
+                usage = item["usage"]
+                completed = True
+            else:
+                # Includes command/file/MCP calls, failures, errors and
+                # unexpected event protocols. No partial output is accepted.
+                raise ValueError()
+        if not completed or final is None or raw.decode("utf-8").strip() != final.strip():
+            raise ValueError()
+        counts = (usage["input_tokens"], usage["output_tokens"])
+        if any(type(v) is not int or not 0 <= v <= 10**9 for v in counts):
+            raise ValueError()
+    except (ValueError, KeyError, TypeError, AttributeError, UnicodeError):
+        raise CodexInvalidResponse("Codex did not return one completed tool-free text response") from None
+    return CodexResult(raw, *counts)
+
+
+def run_codex(prompt: str, model: str, *, image: bytes | None = None,
+              suffix: str = ".png", max_response: int = MAX_RESPONSE_BYTES) -> CodexResult:
+    config = codex_config(model)
+    if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".heic", ".tif", ".tiff"}:
+        raise ValueError("unsupported Codex image suffix")
+    if not isinstance(prompt, str) or not prompt.strip() or not 0 < max_response <= 4 * 1024 * 1024:
+        raise ValueError("invalid Codex inference request")
+    with tempfile.TemporaryDirectory(prefix="docsrc-codex-") as directory, conversion_budget(300):
+        scratch = Path(directory)
+        prompt_file = scratch / "prompt.txt"
+        output = scratch / "last-message.json"
+        prompt_file.write_text(
+            "Return only the requested JSON. Do not use tools, inspect files, or take actions.\n\n" + prompt,
+            encoding="utf-8",
+        )
+        argv = [config.executable, "--ask-for-approval", "never", "--strict-config"]
+        for name in _DISABLED:
+            argv.extend(["--disable", name])
+        for override in (*config.overrides, *_POLICY):
+            argv.extend(["-c", override])
+        argv.extend(["exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+                     "--skip-git-repo-check", "--json", "--output-last-message", str(output)])
+        if image is not None:
+            path = scratch / ("image" + suffix)
+            path.write_bytes(image)
+            argv.extend(["--image", str(path)])
+        argv.append("-")
+        try:
+            events = bounded_stdout(argv, timeout=300, limit=_EVENT_LIMIT, cwd=scratch,
+                                    env=config.env, input_path=prompt_file, watch_directory=scratch,
+                                    file_budget=len(image or b"") + prompt_file.stat().st_size + max_response)
+            raw = read_regular(output, max_response)
+            return _decode_events(events, raw)
+        except CodexInvalidResponse:
+            raise
+        except (OSError, CoreError):
+            # No fallback to weaker permissions or another provider. A failed
+            # attempt may already have consumed quota.
+            raise CoreError("restricted Codex inference failed; check CLI version, configuration and login") from None
+
+
+def request_codex(prompt: str, model: str, *, image: bytes | None = None,
+                  suffix: str = ".png") -> tuple[dict, bytes]:
+    result = run_codex(prompt, model, image=image, suffix=suffix)
+    try:
+        parsed, _ = decode_model_json(result.raw.decode("utf-8"))
+    except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+        raise CodexInvalidResponse("Codex returned an unusable final JSON response") from None
+    return parsed, result.raw

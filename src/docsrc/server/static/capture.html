@@ -68,7 +68,7 @@
 <label>Tags (one per line) <textarea id="index-tags" rows="2" maxlength="4096"></textarea></label>
 <label><input id="index-all" type="checkbox"> All accepted sources in this collection</label>
 </fieldset>
-<label>Indexing model <input id="index-model" required maxlength="256" placeholder="openai:MODEL"></label>
+<label>Indexing model <input id="index-model" required maxlength="256" placeholder="codex or openai:MODEL"></label>
 <label>Input token limit <input id="index-input" type="number" min="4000" max="100000" value="40000" required></label>
 <label>Output token limit <input id="index-output" type="number" min="1024" max="16384" value="16384" required></label>
 <label>Documents per batch <input id="index-documents" type="number" min="1" max="128" value="64" required></label>
@@ -99,7 +99,7 @@
 <form id="dossier-form" class="card">
 <label>Dossier topic <input id="dossier-topic" maxlength="512" required></label>
 <label>Dossier author <input id="dossier-author" maxlength="512" placeholder="All authors"></label>
-<label>Synthesis model <input id="dossier-model" maxlength="256" required placeholder="openai:MODEL"></label>
+<label>Synthesis model <input id="dossier-model" maxlength="256" required placeholder="codex or openai:MODEL"></label>
 <label>Synthesis input tokens <input id="dossier-input" type="number" min="4000" max="100000" value="100000" required></label>
 <label>Synthesis output tokens <input id="dossier-output" type="number" min="1024" max="16384" value="8192" required></label>
 <button type="submit">Generate / reuse dossier</button>
