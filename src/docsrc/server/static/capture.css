@@ -233,3 +233,12 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 }
 @media(max-width:480px){.metric-grid,.index-metrics{gap:9px}.metric-card{padding:13px;min-height:125px}.metric-value{font-size:23px}.card,.rows>section,.detail:not(:empty){padding:14px}.form-grid,#index-config,#research-form,.capture-form,#tag-form{grid-template-columns:1fr}.detail-list{grid-template-columns:1fr;gap:2px}.detail-list dd{text-align:left;margin-bottom:8px}.collection-menu form{position:static;width:100%;box-shadow:none}.index-nav button{font-size:12px;padding:7px 9px}.review-list .review-document{padding:15px}.sidebar-footer{font-size:10px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+
+#capture label:has(#capture-note){grid-column:1/-1}
+#capture label:has(#capture-note) textarea{min-height:72px}
+#semantic-review-mode-form{align-items:end}
+#semantic-review-mode-form label{flex:1;flex-direction:column;align-items:stretch}
+.review-document .tag-editor-chips:before{content:"Assigned and proposed tags";width:100%;font-size:11px;font-weight:650;color:var(--muted);letter-spacing:.02em}
+#semantic-review-documents .toolbar>input[type=search]{flex:1 1 260px}
+#semantic-review-documents .toolbar>select{flex:1 1 180px}
+#semantic-review-documents .toolbar{width:100%}

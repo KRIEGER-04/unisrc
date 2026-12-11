@@ -55,7 +55,7 @@
 </section>
 <section id="staging-page" class="dashboard-page" hidden>
 <p class="eyebrow">Workspace</p><h2>Private staging</h2><p class="muted">Review captured inputs before admitting them to the library.</p>
-<form id="filters"><label>State <select id="state"><option value="inbox">Inbox</option><option value="filtered">Filtered</option><option value="promoting">Promoting</option><option value="all">All</option></select></label><button>Refresh</button></form>
+<form id="filters" class="card toolbar filter-form"><label>State <select id="state"><option value="inbox">Inbox</option><option value="filtered">Filtered</option><option value="promoting">Promoting</option><option value="all">All</option></select></label><button>Refresh</button></form>
 <p id="staging-capacity"></p><div id="bulk" class="toolbar" hidden></div>
 <div id="results" class="rows"></div><div id="review" class="detail"></div><button id="next" hidden>Next candidates</button>
 </section>
@@ -67,15 +67,15 @@
 <label>Tag <input id="library-tag" maxlength="200"></label>
 <label>Since <input id="library-since" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <label>Until <input id="library-until" placeholder="YYYY-MM-DD" maxlength="10"></label>
-<button>Search</button></form>
-<button id="show-withdrawn">Withdrawn sources</button>
+<button class="primary">Search</button></form>
+<button id="show-withdrawn" class="quiet">Withdrawn sources</button>
 <div id="library-results" class="rows"></div><button id="library-next" hidden>Next sources</button><div id="library-detail" class="detail"></div>
 </section>
 <section id="index-page" class="dashboard-page" hidden>
 <div class="page-heading"><div><p class="eyebrow">Research</p><h2>Indexing &amp; research</h2><p class="muted">Manage semantic classification, topic review and research exports.</p></div><button id="index-refresh" type="button" class="quiet">Refresh indexing</button></div>
 <div class="index-nav" aria-label="Indexing sections">
 <button type="button" data-index-tab="index-build-view" aria-pressed="true">Indexing</button>
-<button type="button" data-index-tab="index-review-view" aria-pressed="false">Semantic review<span id="review-nav-count" class="nav-count" hidden></span></button>
+<button type="button" data-index-tab="index-review-view" aria-pressed="false">Semantic review<span id="review-nav-count" class="nav-count" aria-hidden="true" hidden></span></button>
 <button type="button" data-index-tab="index-search-view" aria-pressed="false">Research</button>
 <button type="button" data-index-tab="index-taxonomy-view" aria-pressed="false">Taxonomy</button>
 <button type="button" data-index-tab="index-dossiers-view" aria-pressed="false">Dossiers</button>

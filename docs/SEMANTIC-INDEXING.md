@@ -79,7 +79,7 @@ disposable test state for comparisons after prompt changes.
 
 ## Human-supervised semantic discovery
 
-Choose a collection review mode in Indexing & research → Semantic review:
+Choose a collection review mode in the dashboard's **Indexing & research → Semantic review** subpage:
 
 - **Automatic** (default): commit all newly discovered definitions and assignments.
 - **Review new**: commit assignments to approved topics immediately; keep new
