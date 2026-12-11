@@ -158,7 +158,8 @@ def render(library, collection: str) -> dict[str, bytes]:
                markdown_text(topic.description),
                f"**Sources:** {len(members)} (including descendant topics)",
                "Document summaries are generated semantic metadata, not primary evidence. Follow the source links for verification."]
-        lines.extend(render_cached(library.db,caches.get((key or "",tid)),topic_digest(taxonomy,tid),members,path))
+        cached=caches.get((key or "",tid))
+        lines.extend(render_cached(library.db,cached,topic_digest(taxonomy,tid) if cached else "",members,path))
         lines.append("## Sources")
         for row in members:
             lines.extend([

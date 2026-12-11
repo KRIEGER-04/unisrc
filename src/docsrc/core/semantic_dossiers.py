@@ -58,7 +58,10 @@ def member_digest(rows: list[dict]) -> str:
 def _author(value: str | None) -> str:
     if value is None:
         return ""
-    return Selection(author=(_text(value,512),)).author[0]
+    keys=Selection(author=(_text(value,512),)).author
+    if len(keys)!=1:
+        raise ValueError("invalid dossier author key")
+    return keys[0]
 
 
 def _members(library, actor: Actor, collection: str, topic_id: str, author_key: str) -> list[dict]:
@@ -280,7 +283,9 @@ def render_cached(db,row,definition_digest: str,members: list[dict],path: str) -
            "Model: "+markdown_text(info["model"])+" · Generated "+info["generated_at"],
            "LLM-generated synthesis; verify claims against the cited sources."]
     by_version={r["version_id"]:r for r in members}
-    result=validate_result(json.loads(row["result"]),set(by_version))
+    original_versions={r[0] for r in db.execute("""SELECT version_id FROM semantic_job_items
+        WHERE collection=? AND job_id=?""",(row["collection"],row["job_id"]))}
+    result=validate_result(json.loads(row["result"]),original_versions)
     for key,title in SECTIONS.items():
         if not result[key]:
             continue
