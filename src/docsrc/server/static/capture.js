@@ -150,6 +150,7 @@ async function showPage(page) {
   else if(page==="capture-page")await captures();
   else if(page==="staging-page")await list();
   else if(page==="library-page")await library();
+  else if(page==="index-page")await indexDashboard(true);
   else if(page==="connectors-page")await connectors();
   else if(page==="consumers-page")await consumers();
   else if(page==="settings-page")await settings();
@@ -481,6 +482,281 @@ function metadataForm(record,base,panel) {
     await library();field("status").textContent="Metadata saved.";
   });
 }
+
+// Owner-only semantic research dashboard. All model calls are prepared and
+// executed by the server's existing bounded worker, never in the browser.
+let indexState, indexFormRevision=0, indexTopics=[], indexSignature, indexPollBusy=false;
+let authorNext=null, dossierNext=null, researchNext=null, researchSelection=null;
+const indexEndpoint=action=>"/api/v2/index/"+action;
+const linesOf=id=>field(id).value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+const numberOf=id=>Number(field(id).value);
+const countOf=n=>Number(n||0).toLocaleString();
+function indexTable(panel,headers,rows) {
+  panel.replaceChildren();
+  if(!rows.length){append(panel,"p","No entries.");return;}
+  const table=append(panel,"table",""),head=append(append(table,"thead",""),"tr","");
+  for(const label of headers)append(head,"th",label).scope="col";
+  const body=append(table,"tbody","");
+  for(const row of rows){const tr=append(body,"tr","");for(const value of row)append(tr,"td",String(value??"—"));}
+}
+function loadIndexConfig() {
+  const s=indexState?.schedule;
+  indexFormRevision=s?.revision||0;
+  if(!s)return;
+  field("index-model").value=s.model;
+  field("index-authors").value=s.selector.author.join("\n");
+  field("index-tags").value=s.selector.tags.join("\n");
+  // Other selection fields configured by the CLI must not be silently
+  // removed by editing the dashboard's smaller author/tag form.
+  field("index-all").checked=!s.selector.author.length&&!s.selector.tags.length&&!s.selector.kind.length&&!s.selector.since&&!s.selector.until;
+  for(const [id,value] of [["index-input",s.max_input_tokens],["index-output",s.max_output_tokens],
+      ["index-documents",s.max_documents],["index-interval",s.interval_seconds],["index-daily",s.max_batches_per_day]])
+    field(id).value=String(value);
+  if(!field("dossier-model").value)field("dossier-model").value=s.model;
+}
+function modelOptions() {
+  return {model:field("index-model").value.trim(),max_input_tokens:numberOf("index-input"),
+    max_output_tokens:numberOf("index-output")};
+}
+function batchOptions() {
+  const s=indexState?.schedule;
+  // Preserve CLI-defined date/kind restrictions while editing an existing
+  // configuration. The saved revision fences concurrent owner edits.
+  const prior=s&&s.revision===indexFormRevision?s.selector:null;
+  return {...modelOptions(),author:linesOf("index-authors"),tags:linesOf("index-tags"),
+    kind:prior?.kind||[],since:prior?.since||null,until:prior?.until||null,
+    all_sources:field("index-all").checked,max_documents:numberOf("index-documents")};
+}
+function confirmHosted(model,description) {
+  return confirm(description+" in "+selectedCollection+" using "+model+
+    "? Selected source text or taxonomy may be sent to the configured hosted provider and incur charges.");
+}
+async function indexStatus() {
+  const s=await call(indexEndpoint("status"));indexState=s;
+  const panel=field("index-progress");panel.replaceChildren();
+  for(const [label,value] of [["Indexed",s.indexed+" / "+s.active_sources],["Unindexed",s.unindexed],
+      ["Partial sources",s.partial_sources],["Pending publication",s.pending_publication],
+      ["Stale notes",s.stale_projections],["Topics",s.topics],["Failed jobs",s.jobs.failed||0]]) {
+    const cell=append(panel,"div","");cell.className="index-metric";
+    append(cell,"span",label);append(cell,"strong",String(value));
+  }
+  const progress=append(panel,"div","");progress.className="index-progress";
+  const bar=append(progress,"progress","");bar.max=Math.max(1,s.active_sources);bar.value=s.indexed;
+  bar.setAttribute("aria-label","Semantic indexing coverage");
+  append(progress,"p",countOf(s.indexed)+" of "+countOf(s.active_sources)+" active sources indexed · "+
+    countOf(s.usage.input_tokens)+" reported input tokens · "+countOf(s.usage.output_tokens)+" reported output tokens");
+  append(progress,"p",s.usage.priced_batches?s.usage.reported_cost.toLocaleString(undefined,{maximumFractionDigits:6})+
+    " reported provider cost across "+s.usage.priced_batches+" priced jobs (not a complete bill).":"No provider cost reported.");
+  if(s.catalog_missing)append(progress,"p",s.catalog_missing+" catalog sources require reconciliation.");
+  const current=field("index-job");current.replaceChildren();
+  append(current,"p",s.running_job?"Running "+s.running_job.kind+" · "+s.running_job.model+" · "+s.running_job.created_at:"No running semantic job.");
+  if(s.running_job)button(current,"Cancel current job",async()=>{
+    if(!confirm("Fence this job's result? A request already sent may still incur charges."))return;
+    await call(indexEndpoint("cancel"),{job_id:s.running_job.id});await indexDashboard(false);
+  });
+  if(s.publication_intents)append(current,"p","Unfinished publication requires recovery before more indexing.");
+  append(current,"p",s.views.enabled?(s.views.complete?"Generated views enabled.":"Generated views require refresh."):"Generated views are disabled.");
+  const config=field("index-schedule");config.replaceChildren();
+  if(s.schedule){
+    const q=s.schedule;
+    append(config,"p",(q.enabled?"Active":"Paused")+" · "+q.last_status+" · revision "+q.revision);
+    append(config,"p","Scope: "+(q.selector.author.join(", ")||"all authors")+
+      (q.selector.tags.length?" · tags "+q.selector.tags.join(", "):"")+
+      (q.selector.kind.length?" · kinds "+q.selector.kind.join(", "):"")+
+      (q.selector.since?" · since "+q.selector.since:"")+(q.selector.until?" · until "+q.selector.until:""));
+    append(config,"p",q.model+" · "+q.attempts_today+"/"+q.max_batches_per_day+" attempted batches on "+(q.usage_day||"no usage day"));
+    if(q.due_at)append(config,"p","Next check: "+q.due_at);
+    button(config,q.enabled?"Pause indexing":"Resume indexing",async()=>{
+      if(!q.enabled&&!confirmHosted(q.model,"Resume automatic indexing of the saved source scope"))return;
+      await call(indexEndpoint("control"),{revision:q.revision,action:q.enabled?"pause":"resume",allow_hosted:!q.enabled});
+      await indexDashboard(false);
+      // This control changed the revision but not the selection. If the
+      // form had a different saved revision, require an explicit reload.
+      if(indexFormRevision===q.revision)indexFormRevision=indexState.schedule.revision;
+    });
+    field("index-config").querySelector("button[type=submit]").disabled=q.enabled;
+  }else append(config,"p","No automatic schedule configured.");
+  indexTable(field("index-history"),["Kind","Model","State","Started","Input / output","Error"],s.recent_jobs.map(j=>
+    [j.kind,j.model,j.state,j.created_at,(j.input_tokens??"—")+" / "+(j.output_tokens??"—"),j.error_code||"—"]));
+  return s;
+}
+async function authorCoverage(offset=0) {
+  const data=await call(indexEndpoint("authors")+"?limit=50&offset="+offset);
+  indexTable(field("index-author-coverage"),["Author","Indexed / total","Unindexed","Failed unindexed","Stale notes"],
+    data.items.map(a=>[a.display,a.indexed+" / "+a.sources,a.unindexed,a.failed_unindexed,a.stale_projections]));
+  authorNext=data.next_offset;field("index-authors-next").hidden=authorNext===null;
+}
+function renderIndexTopics() {
+  const panel=field("index-topics");panel.replaceChildren();
+  const q=field("index-topic-filter").value.trim().toLowerCase();
+  const topics=indexTopics.filter(t=>!q||[t.path,t.label,t.description,...t.aliases].some(x=>x.toLowerCase().includes(q)));
+  append(panel,"p",topics.length+" matching topics"+(topics.length>100?" · showing first 100; narrow the filter":""));
+  for(const topic of topics.slice(0,100)) {
+    const row=append(panel,"section","");
+    append(row,"h3",topic.label);
+    append(row,"p","topic/"+topic.path+" · "+topic.direct_sources+" direct sources");
+    append(row,"p",topic.description);
+    if(topic.aliases.length)append(row,"p","Aliases: "+topic.aliases.join(", "));
+    button(row,"Use topic",()=>{
+      field("research-topic").value=topic.path;field("dossier-topic").value=topic.path;
+      field("research-author").value=linesOf("index-authors").length===1?linesOf("index-authors")[0]:"";
+      field("dossier-author").value=field("research-author").value;
+      if(!field("dossier-model").value)field("dossier-model").value=field("index-model").value;
+    });
+  }
+}
+async function taxonomyPanel() {
+  const data=await call(indexEndpoint("topics"));indexTopics=data.items;renderIndexTopics();
+  const proposals=await call(indexEndpoint("proposals"));
+  const panel=field("index-proposals");panel.replaceChildren();
+  const names=new Map(indexTopics.map(t=>[t.id,t.path]));
+  for(const item of proposals.items) {
+    const row=append(panel,"section","");append(row,"h3",item.stale?"Stale merge proposal":"Review merge proposal");
+    for(const merge of item.merges)append(row,"p",(names.get(merge.source_id)||merge.source_id)+" → "+
+      (names.get(merge.target_id)||merge.target_id)+": "+merge.reason);
+    const act=async action=>{
+      if(!confirm((action==="apply"?"Apply the exact reviewed topic merges":"Discard this proposal")+"?"))return;
+      await call(indexEndpoint("proposal"),{proposal_id:item.proposal_id,digest:item.digest,action});
+      await indexDashboard(false);
+    };
+    if(!item.stale)button(row,"Apply reviewed merges",()=>act("apply"));
+    button(row,"Discard proposal",()=>act("discard"));
+  }
+}
+async function dossierPanel(offset=0) {
+  const data=await call(indexEndpoint("dossiers")+"?limit=50&offset="+offset);
+  const panel=field("index-dossiers");panel.replaceChildren();
+  for(const item of data.items) {
+    const row=append(panel,"section","");
+    append(row,"h3",item.topic+(item.author?" · "+item.author:" · all authors"));
+    append(row,"p",item.state+(item.usable?"":" · evidence changed; synthesis hidden")+" · "+item.model+
+      " · "+item.source_count+" input sources"+(item.current_source_count!==undefined?" / "+item.current_source_count+" current":""));
+    if(item.usable)button(row,"Read cached synthesis",()=>dossierDetail(item.job_id));
+    button(row,"Select for regeneration",()=>{
+      field("dossier-topic").value=item.topic;field("dossier-author").value=item.author||"";
+      field("dossier-model").value=item.model;
+    });
+  }
+  if(!data.items.length)append(panel,"p","No cached syntheses yet.");
+  dossierNext=data.next_offset;field("index-dossiers-next").hidden=dossierNext===null;
+}
+async function dossierDetail(job) {
+  const value=await call(indexEndpoint("dossiers/"+job)),panel=field("dossier-detail");
+  panel.replaceChildren();
+  append(panel,"h3","Cached synthesis");append(panel,"p",value.cache.state+" · "+value.cache.model);
+  if(!value.synthesis){append(panel,"p","Evidence changed. Regenerate this dossier.");return;}
+  const sources=new Map(value.sources.map(s=>[s.version_id,s]));
+  const headings={overview:"Overview",arguments:"Principal arguments and mechanisms",
+    development:"Developments over time",contradictions:"Contradictions and qualifications"};
+  for(const [key,label] of Object.entries(headings)){
+    if(!value.synthesis[key].length)continue;
+    append(panel,"h3",label);
+    for(const claim of value.synthesis[key]){
+      const p=append(panel,"p",claim.text+" ");
+      for(const vid of claim.versions){const s=sources.get(vid);if(s)link(p,s.title,
+        "/api/v2/library/"+s.source_id+"/versions/"+s.version_id+"/markdown",true);}
+    }
+  }
+}
+function signature(s) {
+  return JSON.stringify([s.taxonomy_revision,s.active_sources,s.indexed,s.published,s.pending_taxonomy_proposals,
+    s.running_job?.id,s.jobs,s.recent_jobs[0]?.id,s.recent_jobs[0]?.state]);
+}
+async function indexDashboard(load=false) {
+  const s=await indexStatus();indexSignature=signature(s);
+  if(load)loadIndexConfig();
+  await Promise.all([authorCoverage(),taxonomyPanel(),dossierPanel()]);
+}
+field("index-refresh").onclick=report(()=>indexDashboard(false));
+field("index-load-config").onclick=report(async()=>{await indexStatus();loadIndexConfig();});
+field("index-authors-next").onclick=report(()=>authorCoverage(authorNext));
+field("index-dossiers-next").onclick=report(()=>dossierPanel(dossierNext));
+field("index-topic-filter").oninput=renderIndexTopics;
+field("index-config").onsubmit=report(async()=>{
+  await call(indexEndpoint("schedule"),{...batchOptions(),revision:indexFormRevision,interval_seconds:numberOf("index-interval"),
+    max_batches_per_day:numberOf("index-daily"),allow_hosted:false});
+  await indexDashboard(true);field("status").textContent="Paused indexing schedule saved.";
+});
+field("index-build").onclick=report(async()=>{
+  if(!field("index-config").reportValidity())return;
+  const body=batchOptions();if(!confirmHosted(body.model,"Index one selected batch"))return;
+  const result=await call(indexEndpoint("build"),{...body,allow_hosted:true});await indexDashboard(false);
+  field("status").textContent=result.state==="idle"?"No eligible batch; inspect blocked or unindexed sources.":"Indexing batch started.";
+});
+field("index-publish").onclick=report(async()=>{
+  const result=await call(indexEndpoint("publish"),{limit:128});await indexDashboard(false);
+  field("status").textContent=result.published+" published · "+result.pending+" pending · "+result.failures.length+" failures";
+});
+field("index-views").onclick=report(async()=>{await call(indexEndpoint("views"),{});await indexDashboard(false);
+  field("status").textContent="Generated author and topic views refreshed.";});
+field("index-consolidate").onclick=report(async()=>{
+  const body=modelOptions();if(!body.model)throw Error("Specify an indexing model first.");
+  if(!confirmHosted(body.model,"Propose equivalent-topic merges using taxonomy only"))return;
+  const result=await call(indexEndpoint("consolidate"),{...body,allow_hosted:true});await indexDashboard(false);
+  field("status").textContent=result.state==="idle"?"Fewer than two topics.":"Taxonomy review job started.";
+});
+field("dossier-form").onsubmit=report(async()=>{
+  const body={topic:field("dossier-topic").value.trim(),author:field("dossier-author").value.trim()||null,
+    model:field("dossier-model").value.trim(),max_input_tokens:numberOf("dossier-input"),max_output_tokens:numberOf("dossier-output")};
+  if(!confirmHosted(body.model,"Reuse a matching dossier or synthesize its original sources"))return;
+  const result=await call(indexEndpoint("dossier"),{...body,allow_hosted:true});
+  await indexDashboard(false);
+  if(result.state==="cached"){await dossierDetail(result.cache.job_id);field("status").textContent="Dossier reused without inference.";}
+  else field("status").textContent="Dossier synthesis started.";
+});
+function researchFilters() {
+  return {query:field("research-query").value.trim()||null,
+    author:field("research-author").value.trim()?[field("research-author").value.trim()]:[],
+    topics:field("research-topic").value.trim()?[field("research-topic").value.trim()]:[],
+    since:field("research-since").value.trim()||null,until:field("research-until").value.trim()||null};
+}
+function showResearchCoverage(value) {
+  field("research-coverage").textContent=value?
+    value.indexed+" / "+value.sources+" scoped sources indexed · "+value.unindexed+" unindexed · "+value.partial+" partial":"";
+}
+async function researchSearch(offset=0) {
+  if(offset===0)researchSelection=researchFilters();
+  const response=await call("/api/v2/research/search",{...researchSelection,limit:25,offset});
+  const data=response.result,panel=field("research-results");panel.replaceChildren();
+  showResearchCoverage(data.semantic_coverage);
+  for(const item of data.items){
+    const row=append(panel,"section","");append(row,"h3",item.metadata.title);
+    append(row,"p",[item.date_key,...item.metadata.authors,item.coverage].filter(Boolean).join(" · "));
+    if(item.semantic_summary)append(row,"p","Summary: "+item.semantic_summary);
+    if(item.semantic_tags.length)append(row,"p",item.semantic_tags.join(" · "));
+    link(row,"Download original Markdown","/api/v2/library/"+item.source_id+"/versions/"+item.version_id+"/markdown",true);
+  }
+  if(!data.items.length)append(panel,"p","No matching saved sources.");
+  researchNext=data.next_offset;field("research-next").hidden=researchNext===null;
+}
+field("research-form").onsubmit=report(()=>researchSearch());
+field("research-next").onclick=report(()=>researchSearch(researchNext));
+field("research-export").onclick=report(async()=>{
+  if(!field("research-form").reportValidity())return;
+  const data=(await call("/api/v2/research/export",{...researchFilters(),tokens:numberOf("research-tokens")})).result;
+  showResearchCoverage(data.semantic_coverage);
+  const url=URL.createObjectURL(new Blob([data.markdown],{type:"text/markdown;charset=utf-8"}));
+  try{
+    const a=document.createElement("a");a.href=url;a.download="docsrc-"+selectedCollection+"-corpus.md";
+    document.body.append(a);a.click();a.remove();
+  }finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
+  field("status").textContent=data.sources+" sources · "+data.estimated_tokens+" estimated tokens · "+
+    (data.omitted_sources===null?data.omitted+" omitted entries":data.omitted_sources+" omitted sources");
+});
+setInterval(async()=>{
+  if(activePage!=="index-page"||!selectedCollection||indexPollBusy||document.hidden)return;
+  indexPollBusy=true;
+  try{
+    const s=await indexStatus(),nextSignature=signature(s);
+    if(nextSignature!==indexSignature){
+      indexSignature=nextSignature;await Promise.all([authorCoverage(),taxonomyPanel(),dossierPanel()]);
+      // Never keep displaying a cached text panel after its source set may
+      // have changed. Reopen from the current cache list.
+      field("dossier-detail").replaceChildren();
+    }
+  }catch(error){field("status").textContent=error.message;}
+  finally{indexPollBusy=false;}
+},3000);
 
 chooseInput();
 async function startDashboard() {

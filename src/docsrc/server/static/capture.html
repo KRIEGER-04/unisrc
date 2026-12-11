@@ -12,6 +12,7 @@
 <button type="button" data-panel="capture-page" aria-pressed="false">Capture</button>
 <button type="button" data-panel="staging-page" aria-pressed="false">Staging</button>
 <button type="button" data-panel="library-page" aria-pressed="false">Library</button>
+<button type="button" data-panel="index-page" aria-pressed="false">Indexing &amp; research</button>
 <button type="button" data-panel="connectors-page" aria-pressed="false">Connectors</button>
 <button type="button" data-panel="consumers-page" aria-pressed="false">Consumers</button>
 <button type="button" data-panel="settings-page" aria-pressed="false">Settings</button>
@@ -52,6 +53,60 @@
 <button>Search</button></form>
 <button id="show-withdrawn">Withdrawn sources</button>
 <div id="library-results" class="rows"></div><button id="library-next" hidden>Next sources</button><div id="library-detail" class="detail"></div>
+</section>
+<section id="index-page" class="dashboard-page" hidden>
+<h2>Indexing &amp; research</h2>
+<p class="muted">Semantic metadata stays in this collection. Hosted inference is optional; source acquisition and consumer delivery are independent.</p>
+<div id="index-progress" class="index-metrics"></div>
+<div class="toolbar"><button id="index-refresh" type="button">Refresh indexing</button><button id="index-publish" type="button">Retry note publication</button><button id="index-views" type="button">Enable / refresh topic views</button></div>
+<div id="index-job" class="detail"></div>
+<div class="research-grid">
+<section class="card"><h3>Indexing configuration</h3>
+<form id="index-config">
+<fieldset><legend>Source scope</legend>
+<label>Authors (one per line) <textarea id="index-authors" rows="2" maxlength="4096" placeholder="@haremfinacer"></textarea></label>
+<label>Tags (one per line) <textarea id="index-tags" rows="2" maxlength="4096"></textarea></label>
+<label><input id="index-all" type="checkbox"> All accepted sources in this collection</label>
+</fieldset>
+<label>Indexing model <input id="index-model" required maxlength="256" placeholder="openai:MODEL"></label>
+<label>Input token limit <input id="index-input" type="number" min="4000" max="100000" value="40000" required></label>
+<label>Output token limit <input id="index-output" type="number" min="1024" max="16384" value="16384" required></label>
+<label>Documents per batch <input id="index-documents" type="number" min="1" max="128" value="64" required></label>
+<label>Interval (seconds) <input id="index-interval" type="number" min="10" max="86400" value="60" required></label>
+<label>Daily scheduled batches <input id="index-daily" type="number" min="1" max="100" value="10" required></label>
+<div class="toolbar"><button type="submit">Save paused schedule</button><button id="index-build" type="button">Index one batch</button><button id="index-load-config" type="button">Reload saved configuration</button></div>
+</form>
+<p class="muted">Use provider credentials in the server process environment. Saving a schedule does not send documents. Manual batches are separate from the daily scheduled limit.</p>
+<div id="index-schedule" class="rows"></div>
+</section>
+<section class="card"><h3>Research corpus</h3>
+<form id="research-form">
+<label>Research query <input id="research-query" maxlength="4096" placeholder="dollar liquidity stress"></label>
+<label>Research author <input id="research-author" maxlength="512"></label>
+<label>Topic ID, path or alias <input id="research-topic" maxlength="512"></label>
+<label>Since <input id="research-since" maxlength="10" placeholder="YYYY-MM-DD"></label>
+<label>Until <input id="research-until" maxlength="10" placeholder="YYYY-MM-DD"></label>
+<label>Token budget <input id="research-tokens" type="number" min="100" max="1000000" value="40000" required></label>
+<div class="toolbar"><button type="submit">Search corpus</button><button id="research-export" type="button">Download research Markdown</button></div>
+</form><p id="research-coverage" role="status"></p><div id="research-results" class="rows"></div><button id="research-next" type="button" hidden>Next research results</button>
+</section>
+</div>
+<h3>Author coverage</h3><div id="index-author-coverage" class="table-scroll"></div><button id="index-authors-next" type="button" hidden>Next authors</button>
+<h3>Taxonomy</h3>
+<div class="toolbar"><label>Filter topics <input id="index-topic-filter" maxlength="200"></label><button id="index-consolidate" type="button">Propose taxonomy merges</button></div>
+<div id="index-topics" class="rows topic-list"></div><div id="index-proposals" class="rows"></div>
+<h3>Thematic dossiers</h3>
+<form id="dossier-form" class="card">
+<label>Dossier topic <input id="dossier-topic" maxlength="512" required></label>
+<label>Dossier author <input id="dossier-author" maxlength="512" placeholder="All authors"></label>
+<label>Synthesis model <input id="dossier-model" maxlength="256" required placeholder="openai:MODEL"></label>
+<label>Synthesis input tokens <input id="dossier-input" type="number" min="4000" max="100000" value="100000" required></label>
+<label>Synthesis output tokens <input id="dossier-output" type="number" min="1024" max="16384" value="8192" required></label>
+<button type="submit">Generate / reuse dossier</button>
+</form>
+<p class="muted">Matching cached syntheses cost no inference. New or changed evidence requires explicit regeneration. Originals, not earlier summaries, are used.</p>
+<div id="index-dossiers" class="rows"></div><button id="index-dossiers-next" type="button" hidden>Next dossiers</button><div id="dossier-detail" class="detail"></div>
+<h3>Recent semantic jobs</h3><div id="index-history" class="table-scroll"></div>
 </section>
 <section id="connectors-page" class="dashboard-page" hidden><h2>Source connectors</h2>
 <p>New connectors are paused. Run once explicitly or resume recurring collection. Stage is the default.</p>
