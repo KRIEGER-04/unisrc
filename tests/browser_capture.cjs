@@ -247,10 +247,14 @@ const assert = require("node:assert/strict");
     await page.getByRole("button",{name:"Reject globally",exact:true}).click();
     await page.getByRole("button",{name:"Edit topic obsolete",exact:true}).waitFor({state:"detached"});
     await page.getByRole("button",{name:"Add topics",exact:true}).click();
-    await page.getByLabel("Topic paths (one per line)",{exact:true}).fill("geopolitics\ngeopolitics/energy");
+    await page.getByLabel("Topic paths (one per line)",{exact:true}).fill("geopolitics \n\n geopolitics/energy \n"+
+      Array.from({length:140},(_,i)=>"zz-fixture/topic-"+i+"  ").join("\n"));
+    await page.locator("#taxonomy-editor").filter({hasText:"142 unique paths"}).waitFor();
     await page.getByRole("button",{name:"Create topics",exact:true}).click();
     await page.getByRole("button",{name:"Edit topic geopolitics/energy",exact:true}).waitFor();
-    assert.equal(cli("index","topics").items.find(t=>t.path==="geopolitics/energy").direct_sources,0);
+    const seededTopics=cli("index","topics").items;
+    assert.equal(seededTopics.find(t=>t.path==="geopolitics/energy").direct_sources,0);
+    assert.equal(seededTopics.filter(t=>t.path.startsWith("zz-fixture/")).length,140);
     await page.getByRole("button",{name:"Edit topic dollar-funding",exact:true}).click();
     await page.locator("#taxonomy-editor").getByLabel("Tag path",{exact:true}).fill("dollar-liquidity");
     await page.locator("#taxonomy-editor").getByRole("button",{name:"Save changes",exact:true}).click();

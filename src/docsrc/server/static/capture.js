@@ -1120,7 +1120,8 @@ async function dossierDetail(job) {
   }
 }
 
-// Taxonomy entries are cached in indexTopics (at most 2048 definitions).
+// Taxonomy entries are cached in indexTopics; the model input budget
+// rather than a fixed topic count bounds classification.
 // Search, dropdown selection and tag editing make no requests per keystroke.
 function updateReviewStatus(s) {
   field("semantic-review-status").textContent=s.pending_review_documents+" documents awaiting review · "+
@@ -1274,12 +1275,21 @@ field("taxonomy-add").onclick=report(()=>{
   quietText(panel,"Add top-level or nested tags to guide future indexing. No documents are assigned.");
   const form=append(panel,"form","");form.className="topic-edit-form";
   const label=append(form,"label","Topic paths (one per line)"),input=append(label,"textarea","");
-  input.placeholder="finance\nfinance/monetary-policy\ngeopolitics";input.rows=4;input.required=true;input.maxLength=32000;
-  append(form,"button","Create topics").className="primary";
+  input.placeholder="finance\nfinance/monetary-policy\ngeopolitics";input.rows=10;input.required=true;
+  const count=quietText(form,"0 unique paths");count.className="muted";
+  const submit=append(form,"button","Create topics");submit.className="primary";submit.disabled=true;
+  function updateCount(){
+    const unique=new Set(input.value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean));
+    count.textContent=formatNumber(unique.size)+" unique paths · missing parents created automatically";
+    submit.disabled=!unique.size;
+  }
+  input.addEventListener("input",updateCount);
   form.onsubmit=report(async()=>{
-    const paths=[...new Set(input.value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean))];
-    if(!paths.length)throw Error("Enter at least one topic path.");
-    await topicMutation(revision,{paths},"seed-topics");
+    const paths=input.value.split(/\r?\n/);
+    if(!paths.some(path=>path.trim()))throw Error("Enter at least one topic path.");
+    submit.disabled=true;
+    try{await topicMutation(revision,{paths},"seed-topics");}
+    finally{updateCount();}
   });
   input.focus();
 });

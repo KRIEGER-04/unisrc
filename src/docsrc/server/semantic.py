@@ -107,14 +107,14 @@ class ReviewTopicInput(Strict):
 
 class SeedTopicsInput(Strict):
     revision: int=Field(ge=0)
-    paths: list[str]=Field(min_length=1,max_length=128)
+    paths: list[str]
 
 
 class ReviewDocumentInput(Strict):
     source_id: str=Field(pattern=r"^[0-9a-f]{32}$")
     version_id: str=Field(pattern=r"^[0-9a-f]{32}$")
     job_id: str=Field(pattern=r"^[0-9a-f]{32}$")
-    tags: list[str]=Field(max_length=2048)
+    tags: list[str]
 
 
 class ReviewDocumentsInput(Strict):

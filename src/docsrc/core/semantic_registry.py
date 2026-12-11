@@ -18,7 +18,6 @@ from .commands import Actor, Conflict, CoreError
 from .semantic import Classification, Taxonomy, Topic, validate_batch
 from . import semantic_sections as sections
 
-MAX_TOPICS = 2048
 MAX_BATCH = 128
 _ID = re.compile(r"[0-9a-f]{32}\Z")
 _FAILURES = frozenset({"provider_error", "invalid_response", "budget_exceeded", "interrupted"})
@@ -75,8 +74,6 @@ class SemanticRegistry:
         The writer fences taxonomy changes while a model batch is in flight.
         """
         self._write(actor, collection)
-        if len(taxonomy.by_id) > MAX_TOPICS:
-            raise ValueError("taxonomy exceeds topic budget")
         # Reconstruct from the immutable topic values rather than trusting
         # mutable lookup dictionaries on a caller-supplied Taxonomy instance.
         taxonomy = Taxonomy(tuple(taxonomy.by_id.values()))
@@ -223,8 +220,7 @@ class SemanticRegistry:
                             for r in items):
             raise Conflict("source changed during semantic batch")
         expected = tuple(r["version_id"] for r in items)
-        if (any(t.id in taxonomy.by_id or t.path in taxonomy.by_path for t in additions)
-                or len(taxonomy.by_id) + len(additions) > MAX_TOPICS):
+        if any(t.id in taxonomy.by_id or t.path in taxonomy.by_path for t in additions):
             raise ValueError("invalid semantic taxonomy additions")
         combined = Taxonomy((*taxonomy.by_id.values(), *additions))
         results = validate_batch(response, expected, combined)

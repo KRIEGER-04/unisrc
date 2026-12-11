@@ -106,6 +106,17 @@ class SemanticPipelineTest(unittest.TestCase):
             self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.source_id),raw)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_discovery_can_add_more_than_32_topics(self):
+        from docsrc.core.semantic import Taxonomy
+        paths=[f"topic-{n}" for n in range(40)]
+        version="a"*32
+        additions,response=pipeline.discovery_response(
+            {"new_topics":[topic(path,path) for path in paths],
+             "documents":[{"version_id":version,"topics":paths,"summary":"Many central themes."}]},
+            (version,),Taxonomy(()))
+        self.assertEqual(len(additions),40)
+        self.assertEqual(len(response["documents"][0]["topic_ids"]),40)
+
     def test_no_per_document_topic_count_limit(self):
         from docsrc.core.semantic import Taxonomy, Topic
         with open_installation(self.state) as (i,db):

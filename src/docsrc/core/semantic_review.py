@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from .commands import Actor, Conflict, CoreError
 from .semantic import Topic, Taxonomy
-from .semantic_registry import SemanticRegistry, MAX_TOPICS
+from .semantic_registry import SemanticRegistry
 
 MODES = ("automatic", "review-new", "review-all")
 
@@ -179,8 +179,6 @@ def _ensure_path(by_path: dict[str,Topic], path: str, added: list[Topic]) -> Top
             topic=Topic(uuid4().hex,key,label,"Operator-defined topic: "+key)
             by_path[key]=topic
             added.append(topic)
-    if len(by_path)>MAX_TOPICS:
-        raise ValueError("taxonomy exceeds topic budget")
     return by_path[path]
 
 
@@ -205,19 +203,40 @@ def _published(library,actor: Actor,collection: str,revision: int,changed: set[s
             "publication":publication}
 
 
+class SeedTopicsError(ValueError):
+    """Safe, line-numbered diagnostic for an invalid bulk import."""
+
+
 def seed_topics(library,actor: Actor,collection: str,revision: int,paths: list[str]) -> dict:
-    """Define an optional owner-curated taxonomy without assigning any sources."""
+    """Define an optional owner-curated taxonomy without assigning any sources.
+
+    Normalize pasted lists at the shared core boundary. Validate the entire
+    import before changing registry state or generated views.
+    """
     taxonomy=_begin(library,actor,collection,revision)
-    if (not isinstance(paths,list) or not 1<=len(paths)<=128
-            or any(not isinstance(path,str) for path in paths) or len(set(paths))!=len(paths)):
-        raise ValueError("invalid or duplicate seed paths")
+    if not isinstance(paths,list):
+        raise SeedTopicsError("Provide one topic path per line.")
     by_path=dict(taxonomy.by_path)
     added=[]
     provisional=provisional_ids(library.db,collection)
-    for path in paths:
-        _ensure_path(by_path,path,added)
+    seen=set()
+    for line,value in enumerate(paths,1):
+        if not isinstance(value,str):
+            raise SeedTopicsError(f"Invalid topic on line {line}: expected a path.")
+        path=value.strip()
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        try:
+            _ensure_path(by_path,path,added)
+        except ValueError:
+            raise SeedTopicsError(f"Invalid topic on line {line}: use lowercase ASCII, hyphens and slashes (at most 240 characters per path).") from None
         if _ancestors(by_path,path)&provisional:
-            raise Conflict("approve the provisional path or parent before seeding")
+            # Existing proposals are never implicitly approved by a seed
+            # import. Explain the affected line instead of a generic conflict.
+            raise SeedTopicsError(f"Line {line} matches or descends from a provisional topic. Approve or rename that topic first.")
+    if not seen:
+        raise SeedTopicsError("Enter at least one nonempty topic path.")
     Taxonomy(tuple(by_path.values()))
     if not added:
         return {"revision":revision,"created":0,"changed_sources":0,**review_status(library.db,collection)}
@@ -272,8 +291,6 @@ def resolve_topic(library,actor: Actor,collection: str,revision: int,topic_id: s
             if t.path in by_path:
                 raise Conflict("topic path already exists; merge instead")
             by_path[t.path]=t
-        if len(by_path)>MAX_TOPICS:
-            raise ValueError("taxonomy exceeds topic budget")
         Taxonomy(tuple(by_path.values()))
         ancestors=_ancestors(by_path,new_path)
         if not is_provisional and ancestors&provisional:
@@ -365,7 +382,7 @@ def save_documents(library,actor: Actor,collection: str,revision: int,edits: lis
         if row is None or (row["version_id"],row["job_id"])!=(edit["version_id"],edit["job_id"]):
             raise Conflict("classified source version changed; reload review")
         tags=edit["tags"]
-        if (not isinstance(tags,list) or len(tags)>MAX_TOPICS or any(not isinstance(t,str) for t in tags)
+        if (not isinstance(tags,list) or any(not isinstance(t,str) for t in tags)
                 or len(set(tags))!=len(tags)):
             raise ValueError("invalid or duplicate edited tags")
         ids=set()

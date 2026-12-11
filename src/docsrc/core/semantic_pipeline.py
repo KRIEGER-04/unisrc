@@ -10,10 +10,9 @@ from .catalog import Catalog, Selection
 from .commands import Actor, Conflict, CoreError, IntegrityError
 from .semantic import Taxonomy, Topic, validate_batch
 from . import semantic_sections as sections
-from .semantic_registry import MAX_BATCH, MAX_TOPICS, SemanticRegistry
+from .semantic_registry import MAX_BATCH, SemanticRegistry
 from .semantic_provider import parse_model, validate_envelope
 
-MAX_NEW_TOPICS = 32
 MAX_INPUT_TOKENS = 100000
 MIN_INPUT_TOKENS = 4000
 MAX_SCAN = 512
@@ -70,8 +69,9 @@ Do not assign an ancestor merely because a descendant is assigned; parent
 retrieval already includes descendants. Use lowercase ASCII hyphenated path
 components with "/" for meaningful hierarchy. Paths are the actual tags.
 New topics must have their parents defined and be used by at least one
-document or its assigned descendants. Propose no more than 32 new taxonomy
-nodes in a batch. Do not rename, remove, or redefine existing topics.
+document or its assigned descendants. Propose only the new nodes genuinely
+needed by the supplied documents. Do not rename, remove, or redefine
+existing topics.
 Use concise single-line summaries of what the actual source argues; respect
 uncertainty, quoted material and coverage. Never invent source IDs or citations.
 For a document carrying section_start, section_end, and total_chars, classify
@@ -90,7 +90,7 @@ def discovery_response(response: object, expected: tuple[str, ...],
                        taxonomy: Taxonomy) -> tuple[tuple[Topic, ...], dict]:
     """Model proposes paths, not registry identities; existing topics are immutable."""
     if (not isinstance(response, dict) or set(response) != {"new_topics", "documents"}
-            or not isinstance(response["new_topics"], list) or len(response["new_topics"]) > MAX_NEW_TOPICS
+            or not isinstance(response["new_topics"], list)
             or not isinstance(response["documents"], list) or len(response["documents"]) != len(expected)):
         raise ValueError("invalid semantic discovery response")
     additions = []
@@ -105,8 +105,6 @@ def discovery_response(response: object, expected: tuple[str, ...],
         additions.append(topic)
         seen.add(topic.path)
     combined = Taxonomy((*taxonomy.by_id.values(), *additions))
-    if len(combined.by_id) > MAX_TOPICS:
-        raise ValueError("taxonomy exceeds budget; consolidate before continuing")
     converted = []
     assigned = set()
     for item in response["documents"]:
@@ -118,8 +116,12 @@ def discovery_response(response: object, expected: tuple[str, ...],
         converted.append({"version_id": item["version_id"],
                           "topic_ids": [combined.by_path[path].id for path in item["topics"]],
                           "summary": item["summary"]})
-    if any(not any(path == t.path or path.startswith(t.path + "/") for path in assigned)
-           for t in additions):
+    used=set(assigned)
+    for path in assigned:
+        while "/" in path:
+            path=path.rsplit("/",1)[0]
+            used.add(path)
+    if any(t.path not in used for t in additions):
         raise ValueError("unused proposed topic")
     output = {"documents": converted}
     validate_batch(output, expected, combined)

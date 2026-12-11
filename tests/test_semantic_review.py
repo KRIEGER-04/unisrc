@@ -104,6 +104,22 @@ class SemanticReviewTest(unittest.TestCase):
             _check_tables(db)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_large_seed_import_normalizes_lines_and_has_no_topic_count_ceiling(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);reg=SemanticRegistry(db)
+            paths=[f"  finance/topic-{n:04d} \t" for n in range(2100)]
+            result=review.seed_topics(lib,LOCAL_OWNER,C,0,["",*paths," finance/topic-0000 ", " \t "])
+            self.assertEqual(result["created"],2101)
+            revision,taxonomy=reg.taxonomy(LOCAL_OWNER,C)
+            self.assertEqual(len(taxonomy.by_id),2101)
+            self.assertEqual(reg.status(LOCAL_OWNER,C)["indexed"],0)
+            self.assertEqual(review.seed_topics(lib,LOCAL_OWNER,C,revision,[" finance/topic-0000 "])["created"],0)
+            with self.assertRaisesRegex(review.SeedTopicsError,"line 3"):
+                review.seed_topics(lib,LOCAL_OWNER,C,revision,["new-root"," ","bad path"])
+            self.assertEqual(reg.taxonomy(LOCAL_OWNER,C)[0],revision)
+            self.assertNotIn("new-root",reg.taxonomy(LOCAL_OWNER,C)[1].by_path)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
     def test_seed_and_global_edits_keep_membership_and_approval_independent(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);reg=SemanticRegistry(db)
@@ -130,7 +146,7 @@ class SemanticReviewTest(unittest.TestCase):
             self.assertEqual(renamed["pending_sources"],2)
             for item in review.documents(lib,LOCAL_OWNER,C)["items"]:
                 self.assertEqual(item["pending"],["economics/liquidity"])
-            with self.assertRaises(Conflict):
+            with self.assertRaisesRegex(review.SeedTopicsError,"Line 1.*provisional"):
                 review.seed_topics(lib,LOCAL_OWNER,C,self.revision(lib),["economics/policy"])
             self.assertNotIn(b'"economics/liquidity"',(self.vault/a.markdown_path).read_bytes())
             review.resolve_topic(lib,LOCAL_OWNER,C,self.revision(lib),original["id"],"approve")

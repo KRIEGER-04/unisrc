@@ -5,7 +5,7 @@ Optional per-collection library organization, independent of admission classific
 ## Invariants
 
 - Classify active accepted versions, never private staging, withdrawn sources or unauthorized collections. Treat source text and model responses as untrusted data.
-- Stable collection-scoped topic IDs, hierarchical native Obsidian tags (the topic path itself, with no namespace prefix), aliases and definitions. Classify central, distinct arguments, themes and subjects rather than every supporting detail. Prefer existing topics and their naming, hierarchy and granularity; new topics must be durable and reusable, including central enduring entities where appropriate. Give each concept or entity a canonical taxonomy home, reuse newly proposed topics across a batch, preserve distinct research scopes, and use true synonyms and alternate names as aliases rather than duplicate paths. No per-document topic-count target or limit; request and collection budgets still bound work. Retain a concise source-grounded summary and separate registry ownership from accepted owner metadata.
+- Stable collection-scoped topic IDs, hierarchical native Obsidian tags (the topic path itself, with no namespace prefix), aliases and definitions. Classify central, distinct arguments, themes and subjects rather than every supporting detail. Prefer existing topics and their naming, hierarchy and granularity; new topics must be durable and reusable, including central enduring entities where appropriate. Give each concept or entity a canonical taxonomy home, reuse newly proposed topics across a batch, preserve distinct research scopes, and use true synonyms and alternate names as aliases rather than duplicate paths. No fixed topic-count target or limit; actual request and inference-token budgets still bound work. Retain a concise source-grounded summary and separate registry ownership from accepted owner metadata.
 - Obsidian must show tags in the existing visible source note's tags property. Render from verified accepted bytes; preserve manual tags, unrelated properties and the body, including links. Use docsrc_semantic_summary to avoid overwriting an existing human/source summary. Unsupported or conflicting frontmatter is reported, not rewritten.
 - A semantic revision is not an accepted source revision: no delivery event, new consumer-visible version, changed manifest digest or consumer notification. Backfills and historical reads continue to use the exact accepted bytes. Once a note is enriched, preserve those bytes in registered adjacent hidden storage and independently register the visible projection, its digest and exact base version. No duplicate source body before enrichment; no archive of superseded disposable projections. Review path resolution, replacement/recovery, legacy adoption, deletion, reconciliation, transfer, author views and backup before enabling publication.
 - Inference runs outside the writer and HTTP handler; claim and commit via existing writer authority. Commit only if collection authority, active source, expected version, taxonomy/config generation and job identity still match. Persist bounded jobs and budgets; do not retry uncertain hosted calls automatically. No credentials in vault, transfer or logs. Explicit owner opt-in to provider and scope; no automatic hosted processing merely from Save.
@@ -103,9 +103,16 @@ available through taxonomy consolidation when review decisions are settled;
 direct merge/reject is restricted to provisional leaves. Save document tags
 to commit local additions and removals. Global edits reload the review queue
 and require confirmation before discarding unsaved document edits.
-In Taxonomy, Add topics accepts one path per line and creates missing parents.
-These approved, unassigned definitions optionally seed the indexer's hierarchy;
-they are not a closed whitelist and never cause automatic document assignment.
+In Taxonomy, Add topics accepts one path per line, trims surrounding whitespace
+at the backend, ignores blanks and duplicates, and creates missing parents.
+There is no fixed count cap on a seed import, collection taxonomy or generated
+topic discovery. The existing 2 MiB HTTP JSON request budget and 240-character
+path validation still apply. These approved, unassigned definitions optionally
+seed the indexer's hierarchy; they are not a closed whitelist and never cause
+automatic document assignment. Imports are atomic; invalid paths and conflicts
+with provisional definitions report their input line. The full taxonomy is
+currently included in model requests: if it exceeds the selected input-token
+budget, increase the budget where possible or consolidate/narrow the taxonomy.
 Existing provisional paths must be resolved before seeding beneath them.
 No model calls are made for these operations. Source review uses
 a read-only rendered CommonMark preview of the current verified accepted body

@@ -336,6 +336,23 @@ serve(state,0,authentication="required")
         self.assertEqual(self.owner_call("GET",base+"dossiers")["total"],0)
         self.assertEqual(self.http("GET",base+"dossiers/"+cached["job_id"],headers=auth)[0],422)
 
+    def test_bulk_seed_http_normalizes_and_reports_invalid_line(self):
+        self.start(authentication="required")
+        auth=self.login()
+        base="/api/v2/collections/reference/index/"
+        result=self.owner_call("POST",base+"seed-topics",{"revision":0,
+            "paths":[" ",*[f" finance/market-{n} \t" for n in range(150)],"finance/market-0"]})
+        self.assertEqual(result["created"],151)
+        revision=result["revision"]
+        code,_,raw=self.http("POST",base+"seed-topics",{"revision":revision,
+            "paths":["valid-new-root","", "Not valid"]},auth)
+        self.assertEqual(code,422)
+        self.assertIn("line 3",json.loads(raw)["detail"])
+        data=self.owner_call("GET",base+"topics")
+        self.assertEqual(data["revision"],revision)
+        self.assertEqual(len(data["items"]),151)
+        self.assertTrue(all(not t["provisional"] and not t["direct_sources"] for t in data["items"]))
+
     def test_consumer_http_independent_grants_and_acks(self):
         self.start(authentication="required")
         def cli_json(*args):
