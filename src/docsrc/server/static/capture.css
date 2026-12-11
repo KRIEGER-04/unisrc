@@ -1,28 +1,28 @@
 /* Local, dependency-free workspace design. No remote fonts, scripts or imagery. */
 :root {
   color-scheme:light; font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
-  --bg:#f4f6f8; --sidebar:#fff; --surface:#fff; --surface-2:#f7f9fb; --surface-3:#edf1f4;
-  --text:#17232e; --muted:#667584; --border:#c8d2db; --border-strong:#bdc9d3;
-  --accent:#117a6a; --accent-hover:#0b6658; --accent-ink:#fff; --accent-soft:#e2f3ee;
+  --bg:#f5f4f6; --sidebar:#fff; --surface:#fff; --surface-2:#f9f8fa; --surface-3:#eeedf0;
+  --text:#242129; --muted:#706c77; --border:#cbc7d0; --border-strong:#bcb6c3;
+  --accent:#6745a1; --accent-hover:#573587; --accent-ink:#fff; --accent-soft:#eee8f6;
   --good:#147a56; --good-soft:#e2f3e9; --warn:#925c0b; --warn-soft:#fff1d9;
-  --danger:#b12d3c; --danger-soft:#fce9eb; --focus:#168dba;
-  --shadow:0 1px 2px #1526380b; --radius:12px; --side-width:232px; --top-height:68px;
+  --danger:#b12d3c; --danger-soft:#fce9eb; --focus:#8258b9;
+  --shadow:0 1px 2px #241c330b; --radius:12px; --side-width:232px; --top-height:68px;
 }
 @media(prefers-color-scheme:dark) {
   :root:not([data-theme="light"]) {
-    color-scheme:dark; --bg:#101317; --sidebar:#111519; --surface:#191e24; --surface-2:#14191f; --surface-3:#242b32;
-    --text:#e6edf3; --muted:#a2afbc; --border:#3b4651; --border-strong:#45515e;
-    --accent:#47c9a6; --accent-hover:#79dfc2; --accent-ink:#10241e; --accent-soft:#203b35;
+    color-scheme:dark; --bg:#141316; --sidebar:#171619; --surface:#1e1d21; --surface-2:#18171b; --surface-3:#2c2931;
+    --text:#eae7ee; --muted:#aaa5b0; --border:#48424e; --border-strong:#5b5463;
+    --accent:#c2a4ed; --accent-hover:#d5bdf8; --accent-ink:#251b35; --accent-soft:#373044;
     --good:#6fd6ac; --good-soft:#203a30; --warn:#edbb69; --warn-soft:#3b3020; --danger:#f3969c; --danger-soft:#3d252d;
-    --focus:#72c7fa; --shadow:none;
+    --focus:#c8a6f5; --shadow:none;
   }
 }
 :root[data-theme="dark"] {
-  color-scheme:dark; --bg:#101317; --sidebar:#111519; --surface:#191e24; --surface-2:#14191f; --surface-3:#242b32;
-  --text:#e6edf3; --muted:#a2afbc; --border:#3b4651; --border-strong:#45515e;
-  --accent:#47c9a6; --accent-hover:#79dfc2; --accent-ink:#10241e; --accent-soft:#203b35;
+  color-scheme:dark; --bg:#141316; --sidebar:#171619; --surface:#1e1d21; --surface-2:#18171b; --surface-3:#2c2931;
+  --text:#eae7ee; --muted:#aaa5b0; --border:#48424e; --border-strong:#5b5463;
+  --accent:#c2a4ed; --accent-hover:#d5bdf8; --accent-ink:#251b35; --accent-soft:#373044;
   --good:#6fd6ac; --good-soft:#203a30; --warn:#edbb69; --warn-soft:#3b3020; --danger:#f3969c; --danger-soft:#3d252d;
-  --focus:#72c7fa; --shadow:none;
+  --focus:#c8a6f5; --shadow:none;
 }
 *{box-sizing:border-box}
 [hidden]{display:none!important}
@@ -310,3 +310,35 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .taxonomy-topic-cell p{margin:3px 0 0;font-size:11px}
 .taxonomy-actions button{padding:3px 6px;min-height:26px}
 .topic-list{max-height:none}
+
+/* Source review: body in normal document flow, not a nested scroll pane. */
+.review-document .review-ai-summary{width:100%;margin:3px 0 7px;color:var(--muted)}
+.review-ai-summary .summary-label{display:block;font-size:10px;font-weight:650;text-transform:uppercase;letter-spacing:.05em;margin:0 0 2px}
+.review-ai-summary .source-summary{color:var(--muted);font-size:12px;line-height:1.55;margin:0}
+.review-document .source-actions{gap:9px}
+.review-document .source-actions a{font-size:12px}
+.review-source-preview{width:100%;min-width:0;margin:4px 0 11px;border-top:1px solid var(--border);padding-top:12px}
+.rendered-markdown{font-size:14px;line-height:1.68;color:var(--text);overflow-wrap:anywhere;min-width:0;max-width:100%;white-space:normal}
+.rendered-markdown p,.rendered-markdown ul,.rendered-markdown ol,.rendered-markdown blockquote,.rendered-markdown pre,.rendered-markdown table{margin:0 0 12px}
+.rendered-markdown h1,.rendered-markdown h2{font-size:18px;line-height:1.35;margin:16px 0 8px}
+.rendered-markdown h3,.rendered-markdown h4,.rendered-markdown h5,.rendered-markdown h6{font-size:15px;line-height:1.4;margin:14px 0 7px}
+.rendered-markdown ul,.rendered-markdown ol{padding-left:24px}
+.rendered-markdown li{margin:3px 0}
+.rendered-markdown li>p{margin:3px 0 6px}
+.rendered-markdown blockquote{border-left:3px solid var(--border-strong);padding:3px 0 3px 14px;color:var(--muted)}
+.rendered-markdown blockquote>*:last-child{margin-bottom:0}
+.rendered-markdown code{font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--surface-3);border-radius:4px;padding:1px 4px;overflow-wrap:anywhere}
+.rendered-markdown pre{max-height:none;overflow:visible;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px 12px}
+.rendered-markdown pre code{display:block;background:none;padding:0;white-space:pre-wrap}
+.rendered-markdown table{width:100%;table-layout:fixed;border-collapse:collapse}
+.rendered-markdown th,.rendered-markdown td{border:1px solid var(--border);padding:6px 8px;vertical-align:top;overflow-wrap:anywhere}
+.rendered-markdown th{background:var(--surface-2)}
+.rendered-markdown hr{border:0;border-top:1px solid var(--border);margin:14px 0}
+.rendered-markdown .markdown-media{color:var(--muted);font-size:12px}
+.rendered-markdown>*:first-child{margin-top:0}
+.rendered-markdown>*:last-child{margin-bottom:0}
+.taxonomy-card .state-pill{white-space:nowrap;overflow-wrap:normal;word-break:normal;max-width:none;margin-right:0}
+.taxonomy-card th:nth-child(2),.taxonomy-card td:nth-child(2){min-width:104px;width:104px;white-space:nowrap}
+.taxonomy-card th:nth-child(3),.taxonomy-card th:nth-child(4),.taxonomy-card td:nth-child(3),.taxonomy-card td:nth-child(4){min-width:70px;width:70px}
+.taxonomy-topic-cell{min-width:210px}
+#review-expand-all{white-space:nowrap}

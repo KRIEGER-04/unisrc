@@ -108,8 +108,12 @@ These approved, unassigned definitions optionally seed the indexer's hierarchy;
 they are not a closed whitelist and never cause automatic document assignment.
 Existing provisional paths must be resolved before seeding beneath them.
 No model calls are made for these operations. Source review uses
-a read-only preview of the current verified accepted Markdown body without
-frontmatter; downloading the original note preserves the complete evidence.
+a read-only rendered CommonMark preview of the current verified accepted body
+without frontmatter. The dashboard expands source bodies by default, loads
+them serially while review is visible, and supports collapsing individual
+sources or the whole page. The bounded renderer sends allowlisted DOM nodes,
+not HTML; raw HTML remains literal and embedded media never initiates network
+requests. Downloading the original note preserves the complete evidence.
 The dashboard loads the bounded taxonomy into a collection-local client cache.
 Search by path, label or alias, choose from the filtered dropdown, or create a
 new path. Edit one or several document tag sets; previously committed

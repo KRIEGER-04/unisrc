@@ -349,6 +349,8 @@ async function connected(session) {
   field("token").value="";field("connect").hidden=true;field("dashboard").hidden=false;
   if(resume){
     field("status").textContent="Signed in. Your unsaved edits are unchanged.";
+    for(const p of reviewPreviews)if(p.open&&p.state==="error")setReviewPreview(p,true);
+    void pumpReviewPreviews();
     return;
   }
   const available=session.collections||[];
@@ -842,6 +844,7 @@ function metadataForm(record,base,panel) {
 // executed by the server's existing bounded worker, never in the browser.
 let indexState, indexFormRevision=0, indexTopics=[], indexSignature, indexPollBusy=false;
 let indexTopicRevision=null,reviewRevision=null,reviewOffset=0,reviewNext=null,reviewLoaded=false,reviewDirty=false;
+let reviewPreviews=[],reviewPreviewsExpanded=true,reviewPreviewBusy=false;
 let reviewModeRevision=null,reviewSavedMode=null;
 const reviewSelected=new Map();
 let authorNext=null, dossierNext=null, researchNext=null, researchSelection=null;
@@ -927,10 +930,16 @@ function runReason(reason){
 }
 function renderManualRun(s){
   const panel=field("index-run-status");panel.replaceChildren();
+  const run=s.manual_run,active=run&&["running","stopping"].includes(run.state);
+  field("index-build").disabled=!!(runSubmitting||active||s.running_job||s.schedule?.enabled);
+  field("index-build-all").disabled=field("index-build").disabled;
+  // A completed run is visible in job history and the index counts, not
+  // a permanent activity card. Failures/recovery still need attention.
+  const actionable=run&&["failed","blocked"].includes(run.state)&&activeIndexTab==="index-build-view";
+  panel.hidden=!(active||s.running_job||s.publication_intents||actionable);
+  if(panel.hidden)return;
   const head=append(panel,"div","");head.className="section-heading";
   const left=append(head,"div","");append(left,"h3","Indexing activity");
-  const run=s.manual_run,active=run&&["running","stopping"].includes(run.state);
-  panel.hidden=activeIndexTab!=="index-build-view"&&!active&&!s.running_job;
   badge(head,active?run.state:s.running_job?"running":run?.state||"idle",active?"accent":run?.state==="failed"?"danger":run?.state==="blocked"?"warn":run?.state==="completed"?"good":"neutral");
   if(run){
     quietText(left,run.model+" · "+formatNumber(run.selected)+" selected documents"+(run.max_batches===null?"":" · "+run.max_batches+" model-call limit"));
@@ -951,9 +960,6 @@ function renderManualRun(s){
     },"danger");
   }
   if(s.publication_intents)badge(panel,"Unfinished publication requires recovery","warn");
-  quietText(panel,s.views.enabled?(s.views.complete?"Generated views enabled.":"Generated views require refresh."):"Generated views disabled.");
-  field("index-build").disabled=!!(runSubmitting||active||s.running_job||s.schedule?.enabled);
-  field("index-build-all").disabled=field("index-build").disabled;
   if(s.schedule?.enabled)quietText(panel,"Pause recurring indexing to start a manual run.");
 }
 function confirmHosted(model,description) {
@@ -961,7 +967,12 @@ function confirmHosted(model,description) {
     "? Selected source text or taxonomy may be sent to the configured hosted provider and incur charges.");
 }
 async function indexStatus() {
-  const s=await call(indexEndpoint("status"));indexState=s;
+  const s=await call(indexEndpoint("status"));
+  const prior=indexState?.manual_run,run=s.manual_run;
+  indexState=s;
+  if(prior&&run&&prior.run_id===run.run_id&&["running","stopping"].includes(prior.state)&&
+      ["completed","stopped"].includes(run.state)&&activePage==="index-page"&&activeIndexTab==="index-build-view")
+    field("status").textContent="Indexing "+run.state+" · "+formatNumber(run.indexed)+" documents indexed.";
   const panel=field("index-progress");panel.replaceChildren();
   metricCard(panel,"Indexed sources",formatNumber(s.indexed)+" / "+formatNumber(s.active_sources),formatNumber(s.unindexed)+" awaiting classification","accent");
   metricCard(panel,"Approved topics",formatNumber(s.topics),formatNumber(s.provisional_topics)+" provisional definitions","good");
@@ -1285,6 +1296,90 @@ function updateReviewBulk(){
     await reviewMutation("review-documents",{edits:[...reviewSelected.values()].map(x=>documentEdit(x.item,x.tags))});
   });
 }
+
+// The server supplies a small CommonMark DOM tree, never executable HTML.
+// Recheck the allowlist here so no future renderer can introduce unsafe
+// elements/attributes, image requests, or same-tab navigation.
+const markdownTags=new Set(["p","h1","h2","h3","h4","h5","h6","blockquote","ul","ol","li",
+  "em","strong","s","a","span","code","pre","br","hr","table","thead","tbody","tr","th","td"]);
+function renderSourceMarkdown(parent,nodes){
+  const body=document.createElement("div");body.className="rendered-markdown";
+  function addChildren(target,children,depth=0){
+    if(!Array.isArray(children)||depth>48)throw Error("Invalid source preview.");
+    for(const node of children){
+      if(typeof node==="string"){target.append(document.createTextNode(node));continue;}
+      if(!Array.isArray(node)||!markdownTags.has(node[0])||!Array.isArray(node[1]))
+        throw Error("Invalid source preview.");
+      const el=document.createElement(node[0]),attrs=node[2]||{};
+      if(node[0]==="a"&&typeof attrs.href==="string"){
+        try{
+          const url=new URL(attrs.href);
+          if(["http:","https:"].includes(url.protocol)&&!url.username&&!url.password){
+            el.href=url.href;el.target="_blank";el.rel="noopener noreferrer";
+          }
+        }catch{}
+      }
+      if(node[0]==="ol"&&Number.isInteger(attrs.start)&&attrs.start>=0&&attrs.start<=999999999)el.start=attrs.start;
+      if(node[0]==="span"&&attrs.class==="markdown-media")el.className="markdown-media";
+      addChildren(el,node[1],depth+1);target.append(el);
+    }
+  }
+  addChildren(body,nodes);parent.append(body);
+}
+function reviewPreviewsVisible(){
+  return activePage==="index-page"&&activeIndexTab==="index-review-view"&&
+    !field("index-review-view").hidden&&!document.hidden&&!sessionSuspended;
+}
+function updateReviewExpandControl(){
+  const control=field("review-expand-all");
+  const anyOpen=reviewPreviews.some(p=>p.open);
+  control.disabled=!reviewPreviews.length;
+  control.textContent=anyOpen?"Collapse all sources":"Expand all sources";
+}
+function setReviewPreview(p,open){
+  p.open=open;p.generation++;p.state=open?"queued":"closed";
+  p.preview.hidden=!open;p.preview.replaceChildren();
+  p.toggle.textContent=open?"Hide source":"Read source";
+  p.toggle.setAttribute("aria-expanded",String(open));
+  if(open)quietText(p.preview,"Loading source…");
+}
+async function pumpReviewPreviews(){
+  if(reviewPreviewBusy||!reviewPreviewsVisible())return;
+  reviewPreviewBusy=true;
+  try{
+    while(reviewPreviewsVisible()){
+      const p=reviewPreviews.find(x=>x.open&&x.state==="queued"&&x.preview.isConnected);
+      if(!p)break;
+      const generation=p.generation;p.state="loading";
+      try{
+        const value=await call(p.version+"/body-preview");
+        if(!p.open||p.generation!==generation||!p.preview.isConnected)continue;
+        p.preview.replaceChildren();renderSourceMarkdown(p.preview,value.nodes);
+        if(value.truncated)quietText(p.preview,"Preview limited to 64 KiB. Download the original note for the rest.");
+        p.state="loaded";
+      }catch(error){
+        if(!p.open||p.generation!==generation||!p.preview.isConnected)continue;
+        p.preview.replaceChildren();quietText(p.preview,error.message);
+        p.state="error";
+        button(p.preview,"Retry source",()=>{setReviewPreview(p,true);void pumpReviewPreviews();},"quiet");
+      }
+    }
+  }finally{
+    reviewPreviewBusy=false;
+    // A fast close/reopen or sign-in can enqueue more work while the
+    // previous request is settling. Nothing is loaded off-tab.
+    if(reviewPreviewsVisible()&&reviewPreviews.some(p=>p.open&&p.state==="queued"&&p.preview.isConnected))
+      void pumpReviewPreviews();
+  }
+}
+field("review-expand-all").onclick=report(()=>{
+  const open=!reviewPreviews.some(p=>p.open);
+  reviewPreviewsExpanded=open;
+  for(const p of reviewPreviews)if(p.open!==open)setReviewPreview(p,open);
+  updateReviewExpandControl();void pumpReviewPreviews();
+});
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)void pumpReviewPreviews();});
+
 async function reviewPanel(offset=0) {
   const params=new URLSearchParams({limit:"20",offset:String(offset),pending:field("semantic-review-scope").value,
     query:field("semantic-review-query").value.trim()});
@@ -1299,7 +1394,7 @@ async function reviewPanel(offset=0) {
   reviewRevision=data.revision;reviewOffset=offset;reviewNext=data.next_offset;reviewLoaded=true;reviewDirty=false;
   updateReviewStatus({...indexState,...data,taxonomy_revision:data.revision});
   reviewSelected.clear();updateReviewBulk();
-  const panel=field("semantic-review-documents");panel.replaceChildren();
+  const panel=field("semantic-review-documents");panel.replaceChildren();reviewPreviews=[];
   for(const item of data.items){
     const row=append(panel,"section",""),tags=new Set([...item.approved,...item.pending]);row.className="review-document";
     const heading=append(row,"div","");heading.className="row-heading";
@@ -1309,30 +1404,21 @@ async function reviewPanel(offset=0) {
       else reviewSelected.delete(item.source_id);updateReviewBulk();};
     if(item.mode==="review-all")badge(row,"Review all assignments","warn");
     quietText(row,[item.date_key,...item.authors].filter(Boolean).join(" · "));
-    append(row,"p",item.summary).className="source-summary";
+    const summary=append(row,"div","");summary.className="review-ai-summary";
+    append(summary,"span","AI summary").className="summary-label";
+    append(summary,"p",item.summary).className="source-summary";
     const version="/api/v2/library/"+item.source_id+"/versions/"+item.version_id;
     const previewControls=append(row,"div","");previewControls.className="toolbar source-actions";
     const preview=document.createElement("div");preview.className="review-source-preview";preview.hidden=true;
-    const toggle=button(previewControls,"Read source",async()=>{
-      if(!preview.hidden){
-        preview.hidden=true;preview.replaceChildren();
-        toggle.textContent="Read source";toggle.setAttribute("aria-expanded","false");return;
-      }
-      toggle.disabled=true;
-      try{
-        // Read the current authorized source each time. No stale source
-        // content survives a close or a collection/source withdrawal.
-        const value=await call(version+"/body-preview");
-        preview.replaceChildren();append(preview,"pre",value.text).className="source-preview";
-        if(value.truncated)quietText(preview,"Preview limited to 64 KiB; download the accepted note for full content.");
-        preview.hidden=false;
-        toggle.textContent="Hide source";toggle.setAttribute("aria-expanded","true");
-      }finally{toggle.disabled=false;}
-    });
+    const p={version,preview,toggle:null,open:false,state:"closed",generation:0};
+    const toggle=button(previewControls,"Read source",()=>{
+      setReviewPreview(p,!p.open);updateReviewExpandControl();void pumpReviewPreviews();
+    },"quiet");
+    p.toggle=toggle;
     preview.id="review-source-"+item.source_id;
     toggle.setAttribute("aria-controls",preview.id);toggle.setAttribute("aria-expanded","false");
     link(previewControls,"Download original note",version+"/markdown",true);
-    row.append(preview);
+    row.append(preview);reviewPreviews.push(p);setReviewPreview(p,reviewPreviewsExpanded);
     const chosen=append(row,"div","");chosen.className="review-tag-groups";
     const editor=append(row,"div","");editor.className="topic-inline-editor";editor.hidden=true;
     function render(){
@@ -1391,6 +1477,7 @@ async function reviewPanel(offset=0) {
   if(!data.items.length)emptyState(panel,"No documents in this review view.");
   field("semantic-review-prev").hidden=offset===0;
   field("semantic-review-next").hidden=reviewNext===null;
+  updateReviewExpandControl();void pumpReviewPreviews();
 }
 function canReloadReview() {
   return !reviewDirty||confirm("Reload the review queue? Unsaved tag edits and selections will be discarded.");
@@ -1411,7 +1498,10 @@ async function showIndexTab(id) {
   if(indexState)renderManualRun(indexState);
   for(const p of document.querySelectorAll("[data-index-view]"))p.hidden=p.id!==id;
   for(const b of document.querySelectorAll("[data-index-tab]"))b.setAttribute("aria-pressed",String(b.dataset.indexTab===id));
-  if(id==="index-review-view"&&!reviewDirty)await reviewPanel(reviewLoaded?reviewOffset:0);
+  if(id==="index-review-view"){
+    if(!reviewDirty)await reviewPanel(reviewLoaded?reviewOffset:0);
+    void pumpReviewPreviews();
+  }
 }
 for(const b of document.querySelectorAll("[data-index-tab]"))b.onclick=report(()=>showIndexTab(b.dataset.indexTab));
 function signature(s) {
@@ -1425,9 +1515,8 @@ async function indexDashboard(load=false) {
   indexSignature=nextSignature;
   if(load)loadIndexConfig();
   await Promise.all([authorCoverage(),taxonomyPanel(),dossierPanel()]);
-  if(!reviewLoaded)await reviewPanel();
 }
-field("index-refresh").onclick=report(async()=>{if(!canReloadReview())return;await indexDashboard(false);await reviewPanel();});
+field("index-refresh").onclick=report(async()=>{if(!canReloadReview())return;await indexDashboard(false);if(activeIndexTab==="index-review-view")await reviewPanel();});
 field("index-load-config").onclick=report(async()=>{await indexStatus();loadIndexConfig();});
 field("index-authors-next").onclick=report(()=>authorCoverage(authorNext));
 field("index-dossiers-next").onclick=report(()=>dossierPanel(dossierNext));

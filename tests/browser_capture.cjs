@@ -99,7 +99,7 @@ const assert = require("node:assert/strict");
     await page.locator("#ops").filter({hasText:"Recovery status"}).waitFor();
     assert.equal(await page.locator("#ops pre").count(),0);
     await page.getByRole("button",{name:"Capture",exact:true}).click();
-    await page.locator("#content").fill("A staged browser input");
+    await page.locator("#content").fill("A staged browser input\n\n**Bold evidence** and *emphasis*.\n\n- First item\n- Second item\n\n> Quoted source\n\n<script>preview_marker()</script>\n\n![Remote image](https://example.invalid/preview.png)");
     await page.locator("#handling").selectOption("stage");
     await page.locator("#confidence").selectOption("low");
     const reason="<script>private_marker()</script>\nA second line";
@@ -181,18 +181,29 @@ const assert = require("node:assert/strict");
     await reviewRow.locator(".review-tag-group[data-kind=proposed]").filter({hasText:"Proposed tags"}).waitFor();
     assert.equal(await reviewRow.locator('[data-kind=assigned] .semantic-tag-chip').count(),0);
     assert.equal(await reviewRow.locator('[data-kind=proposed] .semantic-tag-chip').count(),2);
-    const firstPreview=page.waitForResponse(r=>r.url().endsWith("/body-preview"));
-    await reviewRow.getByRole("button",{name:"Read source",exact:true}).click();
-    assert.equal((await firstPreview).status(),200,"Initial review preview request");
-    const sourcePreview=reviewRow.locator(".review-source-preview pre");
+    // Source bodies are expanded on arrival, rendered as safe DOM, and
+    // do not contain generated metadata or fetch embedded media.
+    const sourcePreview=reviewRow.locator(".review-source-preview .rendered-markdown");
     await sourcePreview.filter({hasText:"A staged browser input"}).waitFor();
     assert.ok(!(await sourcePreview.textContent()).includes("docsrc_source_id"));
     assert.ok(!(await sourcePreview.textContent()).startsWith("---"));
     assert.equal(await sourcePreview.getAttribute("contenteditable"),null);
+    await sourcePreview.locator("strong").filter({hasText:"Bold evidence"}).waitFor();
+    await sourcePreview.locator("em").filter({hasText:"emphasis"}).waitFor();
+    assert.equal(await sourcePreview.locator("li").count(),2);
+    assert.equal(await sourcePreview.locator("blockquote").count(),1);
+    assert.equal(await sourcePreview.locator("script,img").count(),0);
+    assert.ok((await sourcePreview.textContent()).includes("<script>preview_marker()</script>"));
+    assert.equal(await sourcePreview.evaluate(el=>getComputedStyle(el).overflowY),"visible");
+    assert.equal(await page.locator("#index-run-status").isVisible(),false);
+    await page.getByRole("button",{name:"Collapse all sources",exact:true}).click();
+    assert.equal(await sourcePreview.count(),0);
+    await page.getByRole("button",{name:"Expand all sources",exact:true}).click();
+    await sourcePreview.filter({hasText:"A staged browser input"}).waitFor();
     await reviewRow.getByRole("button",{name:"Hide source",exact:true}).click();
     assert.equal(await sourcePreview.count(),0);
-    // Simulate an expired cookie on reopen. Trusted listeners establish a
-    // fresh same-origin session; required listeners request explicit login.
+    // Force expired credentials and verify recovery without losing the
+    // selected review row. No mutation is automatically replayed.
     await page.context().clearCookies();
     await reviewRow.getByRole("button",{name:"Read source",exact:true}).click();
     if(!trusted){
@@ -200,9 +211,6 @@ const assert = require("node:assert/strict");
       await page.getByLabel("Access token").fill(owner.token);
       await page.getByRole("button",{name:"Connect",exact:true}).click();
       await page.locator("#status").filter({hasText:"Signed in."}).waitFor();
-      const reopened=page.waitForResponse(r=>r.url().endsWith("/body-preview"));
-      await reviewRow.getByRole("button",{name:"Read source",exact:true}).click();
-      assert.equal((await reopened).status(),200,"Preview after reauthentication");
     }
     await sourcePreview.filter({hasText:"A staged browser input"}).waitFor();
     await reviewRow.getByRole("button",{name:"Hide source",exact:true}).click();
@@ -230,6 +238,9 @@ const assert = require("node:assert/strict");
     assert.deepEqual(finalTags,["dollar-funding","finance/research"]);
     // Removing a proposal from one source does not implicitly delete it globally.
     await page.locator('[data-index-tab="index-taxonomy-view"]').click();
+    const proposedBadge=page.locator("#index-topics .state-pill").filter({hasText:"Proposed"}).first();
+    assert.equal(await proposedBadge.evaluate(el=>getComputedStyle(el).whiteSpace),"nowrap");
+    assert.ok(await proposedBadge.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     await page.getByRole("button",{name:"Edit topic obsolete",exact:true}).click();
     await page.getByRole("button",{name:"Reject globally",exact:true}).waitFor();
     page.once("dialog",dialog=>dialog.accept());

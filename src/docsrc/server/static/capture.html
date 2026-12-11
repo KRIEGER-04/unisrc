@@ -73,7 +73,7 @@
 </section>
 <section id="index-page" class="dashboard-page" hidden>
 <div class="page-heading"><div><p class="eyebrow">Research</p><h2>Indexing &amp; research</h2><p class="muted">Manage semantic classification, topic review and research exports.</p></div><button id="index-refresh" type="button" class="quiet">Refresh indexing</button></div>
-<div id="index-run-status" class="card manual-run-status"></div>
+<div id="index-run-status" class="card manual-run-status" hidden></div>
 <div class="index-nav" aria-label="Indexing sections">
 <button type="button" data-index-tab="index-build-view" aria-pressed="true">Indexing</button>
 <button type="button" data-index-tab="index-review-view" aria-pressed="false">Semantic review<span id="review-nav-count" class="nav-count" aria-hidden="true" hidden></span></button>
@@ -135,6 +135,7 @@
 <select id="semantic-review-scope" aria-label="Review filter"><option value="1">Pending review</option><option value="0">All indexed documents</option></select>
 <input id="semantic-review-query" aria-label="Filter documents" placeholder="Filter documents…" maxlength="512">
 <button type="submit">Refresh review queue</button>
+<button id="review-expand-all" type="button" class="quiet">Collapse all sources</button>
 </form>
 <div id="semantic-review-bulk" class="toolbar" hidden></div></div>
 <div id="semantic-review-documents" class="rows review-list"></div>

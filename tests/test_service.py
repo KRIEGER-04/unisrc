@@ -991,6 +991,32 @@ serve(state,0,authentication="required")
 
 
 class CaptureCoreTest(unittest.TestCase):
+    def test_source_markdown_nodes_are_structured_and_inert(self):
+        from docsrc.server.markdown_preview import markdown_nodes
+        text=("# Heading\n\n**Bold** and *italic* ~~strike~~\n\n"
+              "> Quoted\n\n3. First\n4. Second\n\n"
+              "[safe](https://example.org) [bad](javascript:alert(1)) [relative](/api/v2/overview)\n\n"
+              "![remote](https://example.org/tracker.png)\n\n"
+              "<script>alert(1)</script>\n\n"
+              "| A | B |\n| --- | --- |\n| C | D |\n\n"
+              "~~~html\n<img src=x onerror=alert(1)>\n~~~")
+        nodes=markdown_nodes(text)
+        def flatten(values):
+            for value in values:
+                if isinstance(value,list):
+                    yield value
+                    yield from flatten(value[1])
+        elements=list(flatten(nodes))
+        tags={n[0] for n in elements}
+        self.assertTrue({"h1","strong","em","s","blockquote","ol","li","a","table","pre","code"} <= tags)
+        self.assertFalse({"script","img","iframe"} & tags)
+        links=[n[2]["href"] for n in elements if n[0]=="a"]
+        self.assertEqual(links,["https://example.org"])
+        self.assertTrue(any(n[0]=="ol" and n[2]["start"]==3 for n in elements))
+        self.assertIn("<script>alert(1)</script>",json.dumps(nodes))
+        self.assertNotIn("tracker.png",json.dumps(nodes))
+        self.assertIn("remote",json.dumps(nodes))
+
     def test_body_preview_hides_header_before_applying_byte_limit(self):
         from docsrc.server.semantic import body_preview
         data=("\ufeff---\r\nprivate: "+("m"*70000)+"\r\n---not-a-delimiter\r\n---\r\n\r\nBody <script> is literal.\n").encode()

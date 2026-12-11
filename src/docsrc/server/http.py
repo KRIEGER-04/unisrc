@@ -719,7 +719,9 @@ class Handler(BaseHTTPRequestHandler):
                 if current is None:
                     raise Conflict("source version changed; refresh review")
                 from .semantic import body_preview
-                self._json(200,body_preview(data))
+                from .markdown_preview import markdown_nodes
+                value=body_preview(data)
+                self._json(200,{**value,"nodes":markdown_nodes(value["text"])})
             elif match[3]=="preview":
                 self._json(200,{"text":data[:65536].decode("utf-8","ignore"),"truncated":len(data)>65536})
             else:
