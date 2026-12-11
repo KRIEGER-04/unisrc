@@ -180,6 +180,41 @@ class CheckpointTest(unittest.TestCase):
         with self.assertRaises(IntegrityError):
             checkpoint.verify_checkpoint(self.vault,private_state=backup)
 
+    def test_private_collection_settings_are_verified_and_restored_without_staging(self):
+        from docsrc.core.author_aliases import _save_rules, load_rules, rule_path
+        from docsrc.core.staging import overflow_policy_path
+        rules={"synthetic private display name":{"handle":"fixture","display":"Fixture (@fixture)"}}
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=11,max_bytes=1024,overflow="reject")
+            _save_rules(i.state,"reference",rules)
+            report=checkpoint.create(lib)
+            self.assertEqual(report["private_payload_files"],2)
+            self.assertEqual(report["private_payload_directories"],0)
+        self.assertNotIn(b"synthetic private display name",(self.folder/"manifest.json").read_bytes())
+        verified,manifest=checkpoint.verify_checkpoint(self.vault)
+        self.assertTrue(verified["ok"])
+        self.assertFalse(verified["restore_ready"])
+        self.assertEqual({f["path"] for f in manifest["private_files"]},
+                         {"author-aliases-reference.json","staging-overflow-reference.json"})
+        restored=self.root/"restored-settings"
+        with self.assertRaises(Conflict):
+            checkpoint.restore(self.vault,restored,confirm=report["digest"])
+        backup=self.root/"settings-backup"
+        backup.mkdir()
+        for source in (rule_path(self.state,"reference"),overflow_policy_path(self.state,"reference")):
+            shutil.copy2(source,backup/source.name)
+        self.assertTrue(checkpoint.verify_checkpoint(self.vault,private_state=backup)[0]["restore_ready"])
+        checkpoint.restore(self.vault,restored,confirm=report["digest"],private_state=backup)
+        with open_installation(restored) as (i,db):
+            self.assertEqual(load_rules(i.state,"reference"),rules)
+            capacity=Staging(Library(i,db)).capacity(LOCAL_OWNER)
+            self.assertEqual(capacity["overflow_policy"],"reject")
+            self.assertEqual(capacity["max_items"],11)
+        overflow_policy_path(backup,"reference").write_text('"oldest-first"')
+        with self.assertRaises(IntegrityError):
+            checkpoint.verify_checkpoint(self.vault,private_state=backup)
+
     def test_adopted_legacy_vault_checkpoint_without_modifying_reference(self):
         # A fresh registry bound to an existing legacy tree must not be
         # backed up as though it had already adopted that tree.

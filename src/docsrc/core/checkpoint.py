@@ -118,10 +118,11 @@ def _corpus(vault: Path, collections: list[str]) -> dict:
     return entries
 
 
-def _owned(db: sqlite3.Connection, collections: list[str]) -> tuple[list[dict], list[dict], list[str]]:
+def _owned(db: sqlite3.Connection, collections: list[str],
+           roots: dict[str, Path] | None = None) -> tuple[list[dict], list[dict], list[str]]:
     library, private, stage_dirs = [], [], []
     for name in collections:
-        files, dirs = _owned_files(db, name)
+        files, dirs = _owned_files(db, name, roots)
         library.extend(e for e in files if e["root"] == "library")
         private.extend(e for e in files if e["root"] == "state")
         stage_dirs.extend(dirs)
@@ -155,15 +156,51 @@ def _assert_views(entries: dict, views: dict) -> None:
                 raise IntegrityError("generated author view missing or changed: "+repr(item["path"]))
 
 
-def _private_files(root: Path, files: list[dict], dirs: list[str]) -> None:
+def _private_settings(collections: list[str]) -> dict:
+    """Only these private collection files may accompany staging bytes."""
+    from .staging import overflow_policy, overflow_policy_path
+    from .author_aliases import load_rules, rule_path, LIMIT as AUTHOR_RULE_LIMIT
+    paths={}
+    for collection in collections:
+        paths[overflow_policy_path(Path("."),collection).name]=(collection,overflow_policy,1024)
+        paths[rule_path(Path("."),collection).name]=(collection,load_rules,AUTHOR_RULE_LIMIT)
+    return paths
+
+
+def _validate_private_manifest(files: list[dict], registered: list[dict], collections: list[str]) -> None:
+    settings=_private_settings(collections)
+    payloads=[]
+    seen=set()
+    for file in files:
+        if (not isinstance(file,dict) or set(file)!={"root","path","sha256","size"}
+                or file["root"]!="state" or not isinstance(file["path"],str)
+                or file["path"] in seen or not isinstance(file["sha256"],str) or not HEX.fullmatch(file["sha256"])
+                or type(file["size"]) is not int or file["size"]<0):
+            raise IntegrityError("invalid checkpoint private-file manifest")
+        seen.add(file["path"])
+        if file["path"] in settings:
+            if not 0<file["size"]<=settings[file["path"]][2]:
+                raise IntegrityError("invalid private collection setting size")
+        else:
+            payloads.append(file)
+    if payloads!=registered or files!=sorted(files,key=lambda f:f["path"]):
+        raise IntegrityError("checkpoint private-payload manifest differs from database")
+
+
+def _private_files(root: Path, files: list[dict], dirs: list[str], collections: list[str]) -> None:
     expected={d:set() for d in dirs}
+    settings=_private_settings(collections)
     for file in files:
         path=PurePosixPath(file["path"])
-        if path.parent.as_posix() not in expected:
+        if file["path"] in settings:
+            collection,load,_=settings[file["path"]]
+            load(root,collection)
+        elif path.parent.as_posix() in expected:
+            expected[path.parent.as_posix()].add(path.name)
+        else:
             raise IntegrityError("private payload outside registered staging directory")
-        expected[path.parent.as_posix()].add(path.name)
         if _hash_file(managed_path(root,file["path"]))!={"sha256":file["sha256"],"size":file["size"]}:
-            raise IntegrityError("private staged payload missing or changed: "+repr(file["path"]))
+            raise IntegrityError("private file missing or changed: "+repr(file["path"]))
     for directory,names in expected.items():
         path=managed_path(root,directory+"/probe").parent
         checked_dir(path)
@@ -291,8 +328,9 @@ def _registry_check(path: Path, value: dict):
                ("service_credentials","consumer_credentials","collection_transfers")):
             raise IntegrityError("checkpoint database contains credentials or active transfer state")
         owned,private,dirs=_owned(db,value["collections"])
-        if private!=value["private_files"] or dirs!=value["stage_directories"]:
-            raise IntegrityError("checkpoint private-payload manifest differs from database")
+        _validate_private_manifest(value["private_files"],private,value["collections"])
+        if dirs!=value["stage_directories"]:
+            raise IntegrityError("checkpoint staging directories differ from database")
         _assert_owned(value["corpus"],owned)
         _assert_views(value["corpus"],value["author_views"])
         acknowledgements=value.get("legacy_link_acknowledgements",[])
@@ -332,7 +370,7 @@ def _report(vault: Path,value: dict,counts: dict,*,private_verified: bool) -> di
             "private_payload_directories":len(value["stage_directories"]),
             "private_payloads_verified":private_verified,
             "credentials_included":False,
-            "restore_ready":private_verified or not value["stage_directories"]}
+            "restore_ready":private_verified or not (value["stage_directories"] or value["private_files"])}
 
 
 def create(library: Library) -> dict:
@@ -346,9 +384,9 @@ def create(library: Library) -> dict:
     # The DB and complete corpus inventory are bound under the same writer
     # authority; two scans detect edits by Obsidian/sync outside that authority.
     before=_corpus(vault,collections)
-    owned,private,dirs=_owned(library.db,collections)
+    owned,private,dirs=_owned(library.db,collections,{"state":installation.state,"library":vault})
     _assert_owned(before,owned)
-    _private_files(installation.state,private,dirs)
+    _private_files(installation.state,private,dirs,collections)
     views={}
     for name in collections:
         value=view_inventory(library,name)
@@ -378,7 +416,7 @@ def create(library: Library) -> dict:
         counts=_registry_check(dbpath,value)
         if _corpus(vault,collections)!=before:
             raise Conflict("corpus changed during checkpoint; stop Obsidian and sync, then retry")
-        _private_files(installation.state,private,dirs)
+        _private_files(installation.state,private,dirs,collections)
         folder=_directory(vault,create=True)
         existing=[os.path.lexists(folder/name) for name in (REGISTRY,MANIFEST)]
         for suffix in ("-wal","-shm","-journal"):
@@ -426,11 +464,11 @@ def verify_checkpoint(vault: Path, *, private_state: Path|None=None) -> tuple[di
     missing=sorted(expected.keys()-actual.keys())
     added=sorted(actual.keys()-expected.keys())
     changed=sorted(p for p in expected.keys()&actual.keys() if expected[p]!=actual[p])
-    private_verified=not value["stage_directories"]
+    private_verified=not (value["stage_directories"] or value["private_files"])
     if private_state is not None:
         root=normalized_root(private_state)
         ensure_separate(root,vault)
-        _private_files(root,value["private_files"],value["stage_directories"])
+        _private_files(root,value["private_files"],value["stage_directories"],value["collections"])
         private_verified=True
     # A concurrent checkpoint must not be confused with the inspected pair.
     if _read_manifest(folder/MANIFEST)!=value or _hash_file(folder/REGISTRY)!=value["registry"]:
@@ -454,7 +492,7 @@ def restore(vault: Path,state: Path,*,confirm: str,private_state: Path|None=None
         ensure_separate(previous,state)
     report,value=verify_checkpoint(vault,private_state=private_state)
     if not report["restore_ready"]:
-        raise Conflict("checkpoint or required private staging files are incomplete; verify before restore")
+        raise Conflict("checkpoint or required private files are incomplete; verify before restore")
     if confirm!=value["digest"]:
         raise Conflict("restore confirmation does not match verified checkpoint digest")
     state.parent.mkdir(parents=True,exist_ok=True)

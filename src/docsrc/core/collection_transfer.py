@@ -139,7 +139,13 @@ def _check_quiescent(db: sqlite3.Connection, collection: str) -> list[str]:
     return [message for sql, message in checks if db.execute(sql, (collection,)).fetchone()]
 
 
-def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]) -> tuple[list[dict], list[str]]:
+def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path] | None = None) -> tuple[list[dict], list[str]]:
+    """Registry-owned files, plus collection settings when actual roots exist.
+
+    Offline checkpoint registry verification can reconstruct the database
+    ownership without private files; their separate manifest is verified
+    against the operator's private backup before restoration.
+    """
     entries: dict[tuple[str, str], dict] = {}
     stage_dirs: list[str] = []
 
@@ -198,20 +204,20 @@ def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]
         stage_dirs.append(directory)
         for digest, size in blobs.items():
             add("state", directory + "/" + digest, digest, size)
-    # An explicitly configured staging retention policy is authoritative
-    # collection state, not installation-global configuration.
-    from .staging import overflow_policy, overflow_policy_path
-    policy=overflow_policy_path(roots["state"],collection)
-    if os.path.lexists(policy):
-        overflow_policy(roots["state"],collection)
-        data=read_regular(policy,1024)
-        add("state",policy.name,hashlib.sha256(data).hexdigest(),len(data))
-    from .author_aliases import load_rules, rule_path, LIMIT as AUTHOR_RULE_LIMIT
-    rules=rule_path(roots["state"],collection)
-    if os.path.lexists(rules):
-        load_rules(roots["state"],collection)
-        data=read_regular(rules,AUTHOR_RULE_LIMIT)
-        add("state",rules.name,hashlib.sha256(data).hexdigest(),len(data))
+    if roots is not None:
+        # Explicit collection settings are authoritative portable state.
+        from .staging import overflow_policy, overflow_policy_path
+        from .author_aliases import load_rules, rule_path, LIMIT as AUTHOR_RULE_LIMIT
+        policy=overflow_policy_path(roots["state"],collection)
+        if os.path.lexists(policy):
+            overflow_policy(roots["state"],collection)
+            data=read_regular(policy,1024)
+            add("state",policy.name,hashlib.sha256(data).hexdigest(),len(data))
+        rules=rule_path(roots["state"],collection)
+        if os.path.lexists(rules):
+            load_rules(roots["state"],collection)
+            data=read_regular(rules,AUTHOR_RULE_LIMIT)
+            add("state",rules.name,hashlib.sha256(data).hexdigest(),len(data))
     return [entries[key] for key in sorted(entries)], sorted(stage_dirs)
 
 
