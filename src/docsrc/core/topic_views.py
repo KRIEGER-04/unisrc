@@ -56,14 +56,15 @@ def _header(title: str, *, topic=None, author: str | None = None) -> str:
             + "---\n\n# " + markdown_text(sx_line(title)) + "\n\n<!-- Generated; do not edit. -->\n\n")
 
 
-def render(library, collection: str) -> dict[str, bytes]:
+def render(library, collection: str, folders: dict[str,str] | None = None) -> dict[str, bytes]:
     """Build linked summary views, verifying each included version exactly once.
 
     Parent topics include all descendant memberships; the same source appears
     only once in each dossier. Both collection and exact-author views use the
     registry's current author/catalog projection and canonical visible path.
     """
-    from .author_views import _slug
+    from .author_views import author_folders
+    folders=author_folders(library,collection) if folders is None else folders
     actor = local_collection_actor(library.db, collection)
     revision, taxonomy = SemanticRegistry(library.db).taxonomy(actor, collection)
     if not revision or not taxonomy.by_id:
@@ -144,7 +145,7 @@ def render(library, collection: str) -> dict[str, bytes]:
 
     def folder(key: str | None) -> PurePosixPath:
         return (collection_root(collection) if key is None else
-                PurePosixPath(collection)/"authors"/_slug(key)/"topics")
+                PurePosixPath(collection)/"authors"/folders[key]/"topics")
 
     from .semantic_dossiers import cache_rows,render_cached,topic_digest
     caches=cache_rows(library.db,collection)

@@ -67,8 +67,9 @@ class LocalParityRestorationTest(unittest.TestCase):
             self.save(lib,"bob","Bob original",namespace="tweet_status",identity="124",author="Bob")
             refresh(lib,"reference",enable=True)
             entries=inventory(lib,"reference")["files"]
-            alice=next(self.notes/e["path"] for e in entries if "alice-" in e["path"] and e["path"].endswith("2024.md"))
-            bob=next(self.notes/e["path"] for e in entries if "bob-" in e["path"] and e["path"].endswith("2024.md"))
+            alice=self.notes/"reference"/"authors"/"Alice"/"2024.md"
+            bob=self.notes/"reference"/"authors"/"Bob"/"2024.md"
+            self.assertEqual({p.name for p in alice.parent.parent.iterdir()},{"Alice","Bob"})
             old=alice.read_bytes()
             before=bob.stat()
             unchanged=refresh(lib,"reference",enable=True)

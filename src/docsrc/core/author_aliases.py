@@ -108,6 +108,44 @@ def project_authors(metadata: dict, kind: str, tweet_handle: str | None,
     return tuple(sorted(authors.items()))
 
 
+def repair_tweet_author_projections(library, collection: str) -> int:
+    """Repair only derived current tweet author rows, using recorded evidence.
+
+    Called on explicit view regeneration; no source changes, model calls or
+    reconstruction of missing catalog/FTS rows.
+    """
+    db=library.db
+    require_collection_writable(db,collection)
+    rules=load_rules(library.installation.state,collection)
+    rows=db.execute("""SELECT s.id AS source_id,s.namespace,v.metadata,t.author_key,c.rowid AS catalog_rowid
+        FROM sources s JOIN versions v ON v.id=s.current_version_id
+        JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
+        JOIN library_keywords f ON f.rowid=c.rowid
+        LEFT JOIN tweet_match_index t ON t.source_id=s.id
+        WHERE s.collection=? AND s.visibility='active' AND v.kind='tweet'
+        ORDER BY s.id""",(collection,)).fetchall()
+    old={}
+    for row in db.execute("""SELECT u.source_id,u.author_key,u.display FROM library_authors u
+        JOIN library_catalog c ON c.source_id=u.source_id JOIN sources s ON s.id=c.source_id
+        WHERE s.collection=? AND s.visibility='active' AND c.kind='tweet'
+        ORDER BY u.source_id,u.author_key""",(collection,)):
+        old.setdefault(row["source_id"],[]).append((row["author_key"],row["display"]))
+    changes=0
+    with db:
+        for row in rows:
+            source=row["source_id"]
+            pairs=project_authors(json.loads(row["metadata"]),"tweet",row["author_key"],
+                                  rules if row["namespace"]=="tweet_screenshot" else None)
+            if tuple(old.get(source,[]))==pairs:
+                continue
+            db.execute("DELETE FROM library_authors WHERE source_id=?",(source,))
+            db.executemany("INSERT INTO library_authors VALUES (?,?,?)",((source,k,v) for k,v in pairs))
+            author_text=unicodedata.normalize("NFKC"," ".join(v for _,v in pairs)).casefold()
+            db.execute("UPDATE library_keywords SET authors=? WHERE rowid=?",(author_text,row["catalog_rowid"]))
+            changes+=1
+    return changes
+
+
 def _scan(library, collection: str, rules: dict) -> tuple[dict,dict]:
     groups={}
     accounts={}

@@ -14,12 +14,15 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import tempfile
+import unicodedata
 
 from docsrc.acquisition.render import markdown_text
+from docsrc.acquisition.tweet_identity import normalize_twitter_author_key
 from docsrc.export.corpus import strip_markdown_frontmatter
 from .collections import local_collection_actor, require_collection_writable, validate_collection_id
 from .commands import Conflict, CoreError, IntegrityError
-from .filesystem import fsync_dir, managed_path, read_regular, verify, write_new
+from .filesystem import checked_dir, fsync_dir, managed_path, read_regular, verify, write_new
+from .storage_layout import _stem
 from .links import relative_wikilink, restore_asset_links, resolve_asset_links
 
 MANIFEST_LIMIT = 16 * 1024**2
@@ -112,34 +115,50 @@ def invalidate(library, collection: str, *, source_id: str | None = None) -> Non
         return
     entries = check_inventory(library, collection)
     folders=None
-    if source_id is not None:
-        keys={r[0] for r in library.db.execute("SELECT author_key FROM library_authors WHERE source_id=?",(source_id,))}
-        folders={_slug(key) for key in keys}
     from .topic_views import collection_root,is_topic_page,source_marker
     affected=set()
     if source_id is not None:
-        # Read exact manifested pages rather than infer membership from the
-        # *current* taxonomy. An interrupted refresh may leave older topic
-        # assignments in a previously generated page.
+        keys={r[0] for r in library.db.execute("SELECT author_key FROM library_authors WHERE source_id=?",(source_id,))}
+        folders=set()
+        targets={r[0] for r in library.db.execute("""SELECT a.path FROM sources s JOIN artifacts a
+            ON a.version_id=s.current_version_id WHERE s.id=? AND s.collection=? AND a.role='markdown'
+            UNION SELECT p.path FROM semantic_note_projections p WHERE p.source_id=? AND p.collection=?""",
+            (source_id,collection,source_id,collection))}
+        # Match actual manifested ownership and content, not a re-derived
+        # folder slug. This also invalidates old duplicate-key views during
+        # the transition and after an interrupted catalog repair.
         for entry in entries:
-            if not is_topic_page(collection,entry["path"]):
-                continue
-            path=managed_path(library.installation.library,entry["path"])
-            if source_marker(source_id) in verify(path,entry["sha256"],entry["size"]):
-                affected.add(entry["path"])
-                affected.add(PurePosixPath(entry["path"]).with_name("index.md").as_posix())
+            rel=entry["path"]
+            p=PurePosixPath(rel)
+            data=verify(managed_path(library.installation.library,rel),entry["sha256"],entry["size"])
+            contains=source_marker(source_id) in data
+            if p.parts[:2] in {(collection,"authors"),(collection,"_authors")} and len(p.parts)>=4:
+                if not contains and not is_topic_page(collection,rel):
+                    for target in targets:
+                        link=relative_wikilink(target,rel)[:-2].encode()
+                        if link+b"|" in data or link+b"]]" in data:
+                            contains=True
+                            break
+                if contains or _view_key(data) in keys:
+                    folders.add(p.parts[:3])
+            if is_topic_page(collection,rel) and contains:
+                affected.add(rel)
+                affected.add(p.with_name("index.md").as_posix())
                 affected.add((collection_root(collection)/"index.md").as_posix())
     retained=[]
+    removed=[]
     for entry in entries:
         if (folders is not None and entry["path"] not in affected
-                and PurePosixPath(entry["path"]).parts[2] not in folders):
+                and PurePosixPath(entry["path"]).parts[:3] not in folders):
             retained.append(entry)
             continue
         path = managed_path(library.installation.library, entry["path"])
         verify(path, entry["sha256"], entry["size"])
         path.unlink()
         fsync_dir(path.parent)
+        removed.append(entry["path"])
     _publish_manifest(library, collection, {"complete": False, "files": retained})
+    _prune_empty_author_dirs(library,collection,removed)
 
 
 def invalidate_topic_memberships(library, collection: str, source_ids: set[str] | None) -> None:
@@ -176,9 +195,110 @@ def invalidate_topic_memberships(library, collection: str, source_ids: set[str] 
         "files":[entry for entry in entries if entry["path"] not in affected]})
 
 
-def _slug(key: str) -> str:
-    prefix = re.sub(r"[^a-z0-9_-]+", "-", key.lower()).strip("-")[:64] or "author"
-    return prefix + "-" + hashlib.sha256(key.encode()).hexdigest()[:12]
+def _view_key(data: bytes) -> str | None:
+    """Read the exact key in a verified generated page, not its folder name."""
+    if not data.startswith(b"---\n"):
+        return None
+    header=data.split(b"\n---\n",1)[0]
+    if not (b'generated_by: "docsrc-author-views"' in header or b'generated_by: "docsrc-topic-views"' in header):
+        return None
+    for line in header.splitlines():
+        if line.startswith(b"author_key: "):
+            try:
+                value=json.loads(line[len(b"author_key: "):])
+            except (ValueError,UnicodeError):
+                return None
+            return value if isinstance(value,str) else None
+    return None
+
+
+def _portable_name(name: str) -> str:
+    return unicodedata.normalize("NFKC",name).casefold()
+
+
+def author_folders(library, collection: str, prior: dict[str,dict] | None = None) -> dict[str,str]:
+    """One shared author-directory map for annual and semantic topic views.
+
+    Verified handles have stable @handle names. Other authors retain their
+    readable label; only an actual portable-name collision needs a suffix.
+    """
+    from .author_aliases import load_rules
+    approved={r["handle"] for r in load_rules(library.installation.state,collection).values()}
+    labels={}
+    handles=set()
+    for row in library.db.execute("""SELECT DISTINCT u.author_key,u.display,c.kind,t.author_key AS observed
+        FROM library_authors u JOIN library_catalog c ON c.source_id=u.source_id
+        JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
+        LEFT JOIN tweet_match_index t ON t.source_id=s.id
+        WHERE s.collection=? AND s.visibility='active'
+        ORDER BY u.author_key,u.display""",(collection,)):
+        key=row["author_key"]
+        labels.setdefault(key,row["display"])
+        if (row["kind"]=="tweet" and key and normalize_twitter_author_key(key)==key and
+                (normalize_twitter_author_key(row["observed"])==key or key in approved)):
+            handles.add(key)
+    previous={}
+    if prior is None:
+        prior={e["path"]:e for e in check_inventory(library,collection)}
+    for path,entry in prior.items():
+        p=PurePosixPath(path)
+        if len(p.parts)==4 and p.parts[:2]==(collection,"authors") and p.name=="index.md":
+            key=_view_key(verify(managed_path(library.installation.library,path),entry["sha256"],entry["size"]))
+            if key is not None:
+                previous[key]=p.parts[2]
+    names={}
+    for key,label in labels.items():
+        if key in handles:
+            name="@"+key
+        else:
+            if label.startswith("[[") and label.endswith("]]"):
+                label=label[2:-2].split("|",1)[0].rsplit("/",1)[-1]
+            name=_stem(label,"Unknown author",160)
+            # Retain existing readable capitalization when a later source
+            # spells the same canonical name differently.
+            old=previous.get(key)
+            if old and _portable_name(old)==_portable_name(name):
+                name=old
+        names[key]=name
+    occupied=set()
+    result={}
+    # Account handles take precedence over ambiguous non-account labels.
+    for key in sorted(names,key=lambda k:(k not in handles,k)):
+        name=names[key]
+        normalized=_portable_name(name)
+        if normalized in occupied:
+            digest=hashlib.sha256(key.encode()).hexdigest()
+            for length in range(8,65,4):
+                candidate=name+" ("+digest[:length]+")"
+                if _portable_name(candidate) not in occupied:
+                    name=candidate
+                    break
+            else:
+                raise IntegrityError("author directory name collision")
+        occupied.add(_portable_name(name))
+        result[key]=name
+    return result
+
+
+def _prune_empty_author_dirs(library, collection: str, removed: list[str]) -> None:
+    # Only directories that contained manifested generated files qualify.
+    # Never recursively delete, adopt, or rename an untracked Obsidian note.
+    roots={PurePosixPath(collection)/"authors",PurePosixPath(collection)/"_authors"}
+    candidates=set()
+    for path in removed:
+        for parent in PurePosixPath(path).parents:
+            if any(base in parent.parents for base in roots):
+                candidates.add(parent)
+    root=library.installation.library
+    for parent in sorted(candidates,key=lambda p:(-len(p.parts),p.as_posix())):
+        try:
+            directory=managed_path(root,(parent/"probe").as_posix()).parent
+            checked_dir(directory)
+            directory.rmdir()
+            fsync_dir(directory.parent)
+        except (CoreError,OSError):
+            # Missing/nonempty/externally changed directory: preserve it.
+            continue
 
 
 def _header(title: str, key: str, year: str | None = None) -> str:
@@ -188,7 +308,9 @@ def _header(title: str, key: str, year: str | None = None) -> str:
     return "---\n" + "".join(f"{k}: {json.dumps(v)}\n" for k,v in fields.items()) + "---\n\n# " + markdown_text(title) + "\n\n<!-- Generated; do not edit. -->\n\n"
 
 
-def _render(library, collection: str) -> dict[str, bytes]:
+def _render(library, collection: str, folders: dict[str,str] | None = None) -> dict[str, bytes]:
+    from .topic_views import source_marker
+    folders=author_folders(library,collection) if folders is None else folders
     actor = local_collection_actor(library.db, collection)
     rows = library.db.execute("""
         SELECT u.author_key,u.display,c.kind,c.year,c.date_key,s.id AS source_id,
@@ -206,7 +328,7 @@ def _render(library, collection: str) -> dict[str, bytes]:
         authors.setdefault(row["author_key"], []).append(dict(row))
     pages: dict[str, bytes] = {}
     for key, items in authors.items():
-        folder = _prefix(collection) / _slug(key)
+        folder = _prefix(collection) / folders[key]
         index = (folder / "index.md").as_posix()
         display = items[0]["display"]
         lines = [_header(display, key)]
@@ -225,7 +347,8 @@ def _render(library, collection: str) -> dict[str, bytes]:
                 library.read_markdown(actor,item["source_id"],collection,version_id=item["version_id"])
                 title = json.loads(item["metadata"])["title"]
                 date = item["date_key"] or "undated"
-                lines.append("- " + relative_wikilink(item["markdown_path"],index,title) + " — " + date)
+                lines.append("- " + relative_wikilink(item["markdown_path"],index,title) + " — " + date
+                    + " " + source_marker(item["source_id"]).decode("ascii") + item["version_id"] + " -->")
             lines.append("")
         lines.append(f"## Tweets ({sum(map(len,years.values()))})\n")
         for year, entries in sorted(years.items()):
@@ -242,7 +365,8 @@ def _render(library, collection: str) -> dict[str, bytes]:
                 # are not inferred or silently rewritten.
                 new = {a["sha256"]:posixpath.relpath(a["path"],new_dir) for a in assets}
                 raw = resolve_asset_links(raw,new)
-                body.extend(["**Date:** " + (item["date_key"] or "undated"),
+                body.extend([source_marker(item["source_id"]).decode("ascii")+item["version_id"]+" -->",
+                             "**Date:** " + (item["date_key"] or "undated"),
                              relative_wikilink(item["markdown_path"],annual,"Canonical source"), raw, "---"])
             pages[annual] = ("\n\n".join(body).rstrip() + "\n").encode()
         pages[index] = ("\n".join(lines).rstrip() + "\n").encode()
@@ -254,15 +378,24 @@ def refresh(library, collection: str, *, enable: bool = False) -> dict:
     if inventory(library,collection) is None and not enable:
         return {"enabled": False}
     from .topic_views import render
-    pages = _render(library,collection)
-    pages.update(render(library,collection))
+    from .author_aliases import repair_tweet_author_projections
     prior={entry["path"]:entry for entry in check_inventory(library,collection)}
-    return _publish_pages(library,collection,pages,prior)
+    # Full regeneration repairs stale three-key tweet author projections
+    # from older versions without touching accepted notes or classifications.
+    # It already scans the collection to render views, so this metadata-only
+    # pass does not introduce a new corpus-body scan.
+    repaired=repair_tweet_author_projections(library,collection)
+    folders=author_folders(library,collection,prior)
+    pages = _render(library,collection,folders)
+    pages.update(render(library,collection,folders))
+    return {**_publish_pages(library,collection,pages,prior),"author_projections_repaired":repaired}
 
 
 def _publish_pages(library, collection: str, pages: dict[str,bytes],
                    prior: dict[str,dict], *, keep: dict[str,dict] | None = None) -> dict:
     root = library.installation.library
+    old_manifest=inventory(library,collection)
+    old_paths={entry["path"] for entry in old_manifest["files"]} if old_manifest else set()
     keep=keep or {}
     if set(keep).intersection(pages):
         raise IntegrityError("topic and author view paths overlap")
@@ -292,6 +425,7 @@ def _publish_pages(library, collection: str, pages: dict[str,bytes],
         if entry["path"] not in unchanged:
             write_new(managed_path(root,entry["path"]),pages[entry["path"]])
     _publish_manifest(library,collection,{"complete":True,"files":entries})
+    _prune_empty_author_dirs(library,collection,sorted(old_paths-set(wanted)))
     return {"enabled": True,"pages":len(entries),"unchanged":len(unchanged),
             "written":len(entries)-len(unchanged),"removed":len(set(prior)-set(wanted))}
 
@@ -306,8 +440,15 @@ def refresh_topics(library, collection: str) -> dict:
     prior={entry["path"]:entry for entry in check_inventory(library,collection)}
     if not value["complete"] or len(prior)!=len(value["files"]):
         return refresh(library,collection)
+    folders=author_folders(library,collection,prior)
+    expected_indexes={(_prefix(collection)/name/"index.md").as_posix() for name in folders.values()}
     keep={path:entry for path,entry in prior.items() if not is_topic_page(collection,path)}
-    return _publish_pages(library,collection,render(library,collection),prior,keep=keep)
+    actual_indexes={path for path in keep if PurePosixPath(path).name=="index.md"}
+    # Never put topics into a new tree while annual pages remain in the old
+    # hashed tree. A layout transition needs one full verified regeneration.
+    if actual_indexes!=expected_indexes:
+        return refresh(library,collection,enable=True)
+    return _publish_pages(library,collection,render(library,collection,folders),prior,keep=keep)
 
 
 def refresh_topics_enabled(library, collection: str) -> dict:

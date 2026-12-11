@@ -227,6 +227,81 @@ class CatalogExportTest(unittest.TestCase):
             self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.source_id,version_id=first.version_id),
                              lib.read_markdown(LOCAL_OWNER,first.source_id))
 
+    def test_views_repair_legacy_duplicate_author_folders_without_touching_personal_notes(self):
+        from docsrc.core import author_views, topic_views
+        from docsrc.core.semantic_registry import SemanticRegistry
+        from docsrc.core.semantic import Taxonomy, Topic
+        import hashlib
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            def tweet(key,label,handle):
+                match={"status_id":key,"author_key":handle,"timestamp_minute":None,
+                       "timestamp_date":None,"text":"Synthetic tweet "+key}
+                value=DocumentPacket(SourceIdentity("tweet_status",key),
+                    DocumentMetadata("Tweet by "+label,authors=(label,),published_at="2026-01-01",
+                                     source_url="https://x.com/"+handle+"/status/"+key),
+                    ("Synthetic tweet "+key).encode(),
+                    (Artifact("tweet_identity","identity.json","application/json",json.dumps(match).encode()),),
+                    "partial",Provenance("native-tweet-fetch",datetime.now(timezone.utc)))
+                return self.save(lib,"tweet-"+key,value)
+            first=tweet("401","Display Name (@fixture)","fixture")
+            second=tweet("402","Changed Name (@fixture)","fixture")
+            other=tweet("403","Display Name (@other)","other")
+            self.save(lib,"named",packet("named","Research note","Body.",authors=("Jane Example",)))
+            self.save(lib,"collision-a",packet("collision-a","One","Body.",authors=("A/B",)))
+            self.save(lib,"collision-b",packet("collision-b","Two","Body.",authors=("AB",)))
+            # Reproduce the old three-key catalog, then generate the old
+            # hashed layout from its exact registered projections.
+            with db:
+                db.executemany("INSERT INTO library_authors VALUES (?,?,?)",[
+                    (first.source_id,"display name","Display Name"),
+                    (first.source_id,"display name (@fixture)","Display Name (@fixture)")])
+            keys={r[0] for r in db.execute("SELECT DISTINCT author_key FROM library_authors")}
+            import re
+            legacy={key:(re.sub(r"[^a-z0-9_-]+","-",key.lower()).strip("-")[:64] or "author")
+                +"-"+hashlib.sha256(key.encode()).hexdigest()[:12] for key in keys}
+            with patch("docsrc.core.author_views.author_folders",return_value=legacy),patch(
+                    "docsrc.core.author_aliases.repair_tweet_author_projections",return_value=0):
+                author_views.refresh(lib,"reference",enable=True)
+            root=i.library/"reference"/"authors"
+            old_dirs={root/name for name in legacy.values()}
+            personal=root/legacy["display name"]/"Personal.md"
+            personal.write_text("Personal Obsidian note")
+            original=lib.read_markdown(LOCAL_OWNER,first.source_id)
+            result=author_views.refresh(lib,"reference",enable=True)
+            self.assertEqual(result["author_projections_repaired"],1)
+            self.assertEqual({r["author_key"]:r["sources"] for r in Catalog(lib).authors(LOCAL_OWNER)["items"]
+                if r["author_key"] in {"fixture","other","display name","display name (@fixture)"}},
+                {"fixture":2,"other":1})
+            self.assertIn("Synthetic tweet 401",(root/"@fixture"/"2026.md").read_text())
+            self.assertIn("Synthetic tweet 402",(root/"@fixture"/"2026.md").read_text())
+            self.assertNotIn("Synthetic tweet 403",(root/"@fixture"/"2026.md").read_text())
+            self.assertTrue((root/"@other"/"2026.md").exists())
+            self.assertTrue((root/"Jane Example"/"index.md").exists())
+            collisions=[p for p in root.iterdir() if p.name=="AB" or p.name.startswith("AB (")]
+            self.assertEqual(len(collisions),2)
+            self.assertTrue(all((p/"index.md").is_file() for p in collisions))
+            self.assertEqual(personal.read_text(),"Personal Obsidian note")
+            self.assertEqual({p for p in old_dirs if p.exists()},{personal.parent})
+            self.assertEqual(list(personal.parent.iterdir()),[personal])
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.source_id),original)
+            topic=Topic("a"*32,"research","Research","Research notes")
+            reg=SemanticRegistry(db)
+            rev=reg.replace_taxonomy(LOCAL_OWNER,"reference",0,Taxonomy((topic,)))
+            job=reg.claim(LOCAL_OWNER,"reference",rev,(first.version_id,second.version_id),"fixture")
+            reg.complete(LOCAL_OWNER,"reference",job.id,{"documents":[
+                {"version_id":r.version_id,"topic_ids":[topic.id],"summary":"Fixture summary."}
+                for r in (first,second)]})
+            from docsrc.core.semantic_pipeline import publish_pending
+            # Annual files are not rebuilt for a normal topic-only refresh.
+            annual=root/"@fixture"/"2026.md"
+            before=annual.stat().st_mtime_ns
+            publish_pending(lib,LOCAL_OWNER,"reference")
+            self.assertTrue((root/"@fixture"/"topics"/topic_views._name(topic)).exists())
+            self.assertIn(b"authors/@fixture/topics/index.md",
+                          (i.library/topic_views.collection_root("reference")/"index.md").read_bytes())
+            self.assertEqual(annual.stat().st_mtime_ns,before)
+
     def test_author_review_merge_preserves_versions_and_classifications(self):
         from docsrc.core.author_aliases import review, resolve, load_rules
         from docsrc.core.semantic_registry import SemanticRegistry
@@ -276,8 +351,14 @@ class CatalogExportTest(unittest.TestCase):
             different=tweet("502","other_account")
             group=review(lib,LOCAL_OWNER,"reference")["items"][0]
             self.assertEqual(group["candidate_count"],2)
+            from docsrc.core.author_views import refresh
+            refresh(lib,"reference",enable=True)
+            author_root=i.library/"reference"/"authors"
+            self.assertTrue((author_root/"Display Name"/"2026.md").exists())
             chosen=resolve(lib,LOCAL_OWNER,"reference",alias=group["alias"],digest=group["digest"],handle="@diff_handle")
             self.assertEqual(chosen["updated"],2)
+            self.assertFalse((author_root/"Display Name").exists())
+            self.assertIn("Synthetic screenshot one",(author_root/"@diff_handle"/"2026.md").read_text())
             catalog=Catalog(lib)
             self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(author=("diff_handle",)))),3)
             self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(author=("other_account",)))),1)

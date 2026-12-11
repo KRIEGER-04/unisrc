@@ -53,7 +53,7 @@ class TopicViewsTest(unittest.TestCase):
 
     def page(self,topic,author=None,collection="reference"):
         folder=topic_views.collection_root(collection) if author is None else (
-            Path(collection)/"authors"/author_views._slug(author)/"topics")
+            Path(collection)/"authors"/{"hf":"HF","other":"Other"}[author]/"topics")
         return self.vault/folder/topic_views._name(topic)
 
     def test_topic_views_use_current_versions_and_update_without_rebuilding_author_pages(self):
@@ -63,7 +63,7 @@ class TopicViewsTest(unittest.TestCase):
             second=self.save(lib,"second","Original trade body.","Other")
             raw=lib.read_markdown(LOCAL_OWNER,first.source_id)
             author_views.refresh(lib,"reference",enable=True)
-            author_index=self.vault/"reference"/"authors"/author_views._slug("hf")/"index.md"
+            author_index=self.vault/"reference"/"authors"/"HF"/"index.md"
             initial_mtime=author_index.stat().st_mtime_ns
             create_collection(db,"private",library=i.library)
             secret=self.save(lib,"secret","Private source.","HF",collection="private")
@@ -87,7 +87,7 @@ class TopicViewsTest(unittest.TestCase):
             self.assertIn(topic_views.source_marker(second.source_id),self.page(self.other,"other").read_bytes())
             root=self.vault/topic_views.collection_root("reference")/"index.md"
             self.assertIn(b"Author topics",root.read_bytes())
-            self.assertIn(author_views._slug("hf").encode(),root.read_bytes())
+            self.assertIn(b"authors/HF/topics/index.md",root.read_bytes())
             old_time=self.page(self.child).stat().st_mtime_ns
             self.assertEqual(author_views.refresh_topics(lib,"reference")["written"],0)
             self.assertEqual(self.page(self.child).stat().st_mtime_ns,old_time)
