@@ -72,6 +72,7 @@ class RestrictedCodexTest(unittest.TestCase):
             self.assertIn("--ignore-user-config", argv)
             self.assertIn("--strict-config", argv)
             self.assertIn("--ephemeral", argv)
+            self.assertIn("suppress_unstable_features_warning=true", argv)
             self.assertIn('permissions.docsrc_inference.filesystem={":root"="deny"}', argv)
             self.assertIn('permissions.docsrc_inference.network.enabled=false', argv)
             self.assertNotIn("secret-token-fixture", args)
@@ -116,7 +117,39 @@ class RestrictedCodexTest(unittest.TestCase):
                 infer("codex", "Classify", {})
             detail = cm.exception.detail()
             self.assertEqual(detail["provider_detail"], "codex_cli_configuration")
+            self.assertEqual(detail["provider_cli_issue"], "unknown_feature")
+            self.assertNotIn("provider_cli_setting", detail)
             self.assertNotIn("fixture-secret", str(detail))
+
+    def test_known_configuration_settings_are_reported_without_raw_diagnostics(self):
+        cases = (
+            (b"Unknown feature flag: code_mode_host\nsecret-token", "unknown_feature", "code_mode_host"),
+            (b"error: unexpected argument '--strict-config' found\nsecret-token",
+             "unexpected_argument", "--strict-config"),
+            (b"Error loading config: unknown field `default_permissions`, expected other fields\nsecret-token",
+             "unknown_field", "default_permissions"),
+            (b"Error loading config: unknown field `secret-token`", "unknown_field", None),
+            (b"Error loading config: invalid permission profile", "permission_profile", None),
+        )
+        for diagnostic, issue, setting in cases:
+            with self.subTest(issue=issue, setting=setting):
+                def fail(argv, **kwargs):
+                    kwargs["stderr_path"].write_bytes(diagnostic)
+                    raise cp.CoreError("arbitrary native exception")
+                with patch.object(cp, "bounded_stdout", side_effect=fail):
+                    with self.assertRaises(ProviderError) as cm:
+                        infer("codex", "Classify", {})
+                detail = cm.exception.detail()
+                self.assertEqual(detail["provider_detail"], "codex_cli_configuration")
+                self.assertEqual(detail["provider_cli_issue"], issue)
+                self.assertEqual(detail.get("provider_cli_setting"), setting)
+                self.assertNotIn("secret-token", str(detail))
+
+    def test_unknown_native_error_events_still_fail_closed(self):
+        raw = b'{"ok":true}'
+        extra = ({"type": "item.completed", "item": {"type": "error", "message": "fixture warning"}},)
+        with self.assertRaises(cp.CodexInvalidResponse):
+            cp._decode_events(self.events(raw, extra=extra), raw)
 
 
     def test_synthetic_provider_check(self):

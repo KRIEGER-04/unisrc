@@ -31,14 +31,24 @@ class ProviderError(CoreError):
         "codex_output_budget": "Codex reported output usage above the requested budget.",
     }
 
-    def __init__(self, message: str, *, detail_code: str | None = None):
+    def __init__(self, message: str, *, detail_code: str | None = None,
+                 cli_issue: str | None = None, cli_setting: str | None = None):
         super().__init__(message)
         self.detail_code = detail_code if detail_code in self._DETAILS else None
+        self.cli_issue = cli_issue
+        self.cli_setting = cli_setting
 
     def detail(self) -> dict:
         if self.detail_code is None:
             return {}
-        return {"provider_detail": self.detail_code, "provider_hint": self._DETAILS[self.detail_code]}
+        result = {"provider_detail": self.detail_code, "provider_hint": self._DETAILS[self.detail_code]}
+        # These values are fixed categories or adapter-owned, allowlisted
+        # names from _configuration_issue, never native diagnostic text.
+        if self.detail_code == "codex_cli_configuration" and self.cli_issue:
+            result["provider_cli_issue"] = self.cli_issue
+            if self.cli_setting:
+                result["provider_cli_setting"] = self.cli_setting
+        return result
 
 
 def parse_model(value: str) -> tuple[str, str]:
@@ -131,7 +141,8 @@ def infer(model: str, system: str, payload: dict, *, max_output_tokens: int = MA
         except ProviderError:
             raise
         except CodexExecutionError as exc:
-            raise ProviderError("restricted Codex inference failed; no automatic retry", detail_code=exc.code) from None
+            raise ProviderError("restricted Codex inference failed; no automatic retry", detail_code=exc.code,
+                                cli_issue=exc.cli_issue, cli_setting=exc.cli_setting) from None
         except CodexUnavailable:
             raise ProviderError("restricted Codex inference failed", detail_code="codex_configuration") from None
         except (CodexInvalidResponse, ValueError, TypeError, KeyError, UnicodeError):

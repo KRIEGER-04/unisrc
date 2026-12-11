@@ -30,8 +30,10 @@ class CodexInvalidResponse(CoreError):
 
 
 class CodexExecutionError(CoreError):
-    def __init__(self, code: str):
+    def __init__(self, code: str, *, cli_issue: str | None = None, cli_setting: str | None = None):
         self.code = code
+        self.cli_issue = cli_issue
+        self.cli_setting = cli_setting
         super().__init__(code)
 
 
@@ -56,12 +58,17 @@ def _failure_code(data: bytes) -> str:
     return "codex_execution_failed"
 
 
-def _stderr_code(path: Path) -> str:
+def _stderr_error(path: Path) -> CodexExecutionError:
     try:
         with path.open("rb") as stream:
-            return _failure_code(stream.read(256 * 1024))
+            data = stream.read(256 * 1024)
     except OSError:
-        return "codex_execution_failed"
+        return CodexExecutionError("codex_execution_failed")
+    code = _failure_code(data)
+    if code != "codex_cli_configuration":
+        return CodexExecutionError(code)
+    issue, setting = _configuration_issue(data)
+    return CodexExecutionError(code, cli_issue=issue, cli_setting=setting)
 
 
 _MODEL = re.compile(r"codex(?::[A-Za-z0-9_.:/-]{1,120})?\Z")
@@ -117,7 +124,40 @@ _POLICY = (
     'features.skip_host_skill_discovery=true',
     'features.omit_skill_descriptions=true',
     'history.persistence="none"',
+    # The required skip_host_skill_discovery flag is under development in
+    # Codex 0.177.1. Its startup advisory is emitted as a JSON error item.
+    # Suppress that specific advisory at the source, not arbitrary error events.
+    'suppress_unstable_features_warning=true',
 )
+
+
+def _configuration_issue(data: bytes) -> tuple[str, str | None]:
+    """Report only fixed categories and adapter-owned setting names, never stderr."""
+    message = data.lower()
+    # Match the rejected token immediately after the CLI diagnostic, not
+    # arbitrary substrings in paths, prompts, or lists of expected options.
+    allowed_fields = (set(_TOP_LEVEL) | _PROVIDER_FIELDS |
+                      {part for policy in _POLICY for part in policy.split("=", 1)[0].split(".")} |
+                      set(_DISABLED))
+    patterns = (
+        ("unknown_feature", rb"unknown feature flag:\s*['\"\x60 ]*([a-z0-9_.-]+)", set(_DISABLED) |
+         {"skip_host_skill_discovery", "omit_skill_descriptions"}),
+        ("unexpected_argument", rb"unexpected argument\s+['\"\x60]?([a-z0-9_-]+)",
+         {"--ask-for-approval", "--strict-config", "--disable", "--ignore-user-config", "--ignore-rules",
+          "--skip-git-repo-check", "--ephemeral", "--json", "--output-last-message", "--image", "-c"}),
+        ("unknown_field", rb"unknown field\s+['\"\x60]?([a-z0-9_.-]+)", allowed_fields),
+    )
+    for issue, pattern, allowed in patterns:
+        match = re.search(pattern, message)
+        if match:
+            token = match.group(1).decode("ascii")
+            return issue, token if token in allowed else None
+    if any(marker in message for marker in (b"permission profile", b"invalid permission", b"unknown permission",
+                                             b"unsupported sandbox")):
+        return "permission_profile", None
+    if any(marker in message for marker in (b"invalid type", b"unknown variant")):
+        return "invalid_config_value", None
+    return "config_parse", None
 
 
 @dataclass(frozen=True)
@@ -362,7 +402,7 @@ def run_codex(prompt: str, model: str, *, image: bytes | None = None,
             raise CodexExecutionError("codex_timeout") from None
         except (OSError, CoreError):
             # Never retry with weaker permissions or another provider.
-            raise CodexExecutionError(_stderr_code(stderr)) from None
+            raise _stderr_error(stderr) from None
 
 
 def request_codex(prompt: str, model: str, *, image: bytes | None = None,

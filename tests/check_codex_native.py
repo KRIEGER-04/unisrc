@@ -5,11 +5,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 from threading import Thread
 from unittest.mock import patch
 
+from docsrc.acquisition import codex_provider
 from docsrc.core.semantic_provider import ProviderError, infer
 
 requests = []
@@ -32,8 +32,8 @@ class Fixture(BaseHTTPRequestHandler):
         events = [
             {"type":"response.created","response":{"id":"resp_fixture"}},
             {"type":"response.output_item.done","item":{"type":"message","role":"assistant",
-                "id":"msg_fixture","content":[{"type":"output_text","text":reply}]}},
-            {"type":"response.completed","response":{"id":"resp_fixture",
+                "id":"msg_fixture","phase":"final_answer","content":[{"type":"output_text","text":reply}]}},
+            {"type":"response.completed","response":{"id":"resp_fixture","end_turn":True,
                 "usage":{"input_tokens":42,"input_tokens_details":None,
                          "output_tokens":7,"output_tokens_details":None,"total_tokens":49}}},
         ]
@@ -49,6 +49,21 @@ def main():
     server = ThreadingHTTPServer(("127.0.0.1",0), Fixture)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    # Capture the real native protocol for failure diagnosis in this synthetic
+    # CI fixture only. Production inference continues to discard raw diagnostics.
+    ci = os.environ.get("GITHUB_ACTIONS") == "true"
+    trace = {}
+    real_run = codex_provider.bounded_stdout
+
+    def traced_run(argv, **kwargs):
+        try:
+            trace["events"] = real_run(argv, **kwargs)
+            return trace["events"]
+        finally:
+            if ci and kwargs["stderr_path"].is_file():
+                with kwargs["stderr_path"].open("rb") as stream:
+                    trace["stderr"] = stream.read(16384)
+
     try:
         with tempfile.TemporaryDirectory(prefix="docsrc-native-codex-") as temp:
             home = Path(temp)
@@ -64,7 +79,7 @@ def main():
                 'env_key="DOCSRC_FIXTURE_KEY"\n', encoding="utf-8")
             env={"HOME":str(home),"CODEX_HOME":str(codex_home),"PATH":os.environ["PATH"],
                  "DOCSRC_FIXTURE_KEY":"synthetic-key","NO_PROXY":"127.0.0.1,localhost"}
-            with patch.dict(os.environ,env,clear=True):
+            with patch.dict(os.environ,env,clear=True), patch.object(codex_provider,"bounded_stdout",side_effect=traced_run):
                 result=infer("codex",'Return {"ok":true}.',{"fixture":"synthetic-only"})
             assert result.response == {"ok":True}, result.response
             assert (result.input_tokens,result.output_tokens)==(42,7)
@@ -82,8 +97,16 @@ def main():
                     "web_search","web_search_preview","write_stdin","spawn_agent","code_mode"}, name
                 assert not name.startswith("mcp__"), name
             print("Native Codex fixture passed (one synthetic request).")
-    except ProviderError as exc:
-        raise SystemExit("Native Codex fixture failed: "+json.dumps(exc.detail())) from None
+    except (ProviderError, AssertionError) as exc:
+        print("Synthetic Responses request count:", len(requests), flush=True)
+        if ci:
+            for key in ("events", "stderr"):
+                if key in trace:
+                    print("Synthetic fixture "+key+":", trace[key][:16384].decode("utf-8",errors="replace"),
+                          flush=True)
+        if isinstance(exc, ProviderError):
+            raise SystemExit("Native Codex fixture failed: "+json.dumps(exc.detail())) from None
+        raise
     finally:
         server.shutdown()
         server.server_close()
