@@ -77,7 +77,7 @@ class SemanticNotesTest(unittest.TestCase):
             self.assertEqual(row["visible_markdown_path"], receipt.markdown_path)
             self.assertNotEqual(row["markdown_path"], receipt.markdown_path)
             self.assertEqual((self.vault / row["markdown_path"]).read_bytes(), raw)
-            self.assertIn(b'tags: ["manual", "topic/liquidity"]', visible.read_bytes())
+            self.assertIn(b'tags: ["manual", "liquidity"]', visible.read_bytes())
             self.assertIn(b'docsrc_semantic_summary: "Funding summary."', visible.read_bytes())
             self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.source_id), raw)
             self.assertEqual(reg.status(LOCAL_OWNER, "reference")["current_projections"], 1)
@@ -126,7 +126,7 @@ class SemanticNotesTest(unittest.TestCase):
             self.assertEqual(changed.markdown_path, receipt.markdown_path)
             self.assertNotEqual(changed.version_id, receipt.version_id)
             self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.source_id, version_id=receipt.version_id), original)
-            self.assertNotIn(b"topic/liquidity", visible.read_bytes())
+            self.assertNotIn(b'"liquidity"', visible.read_bytes())
             self.assertEqual(reg.status(LOCAL_OWNER, "reference")["published"], 0)
             revised = visible.read_bytes()
             self.classify(lib, changed)
@@ -184,7 +184,7 @@ class SemanticNotesTest(unittest.TestCase):
             lib = Library(i, db)
             lib.recover()
             self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.source_id), raw)
-            self.assertIn(b"topic/liquidity", visible.read_bytes())
+            self.assertIn(b'"liquidity"', visible.read_bytes())
             self.classify(lib, receipt, refresh=True, summary="Second summary.")
             with patch("docsrc.core.semantic_notes._cleanup", side_effect=OSError("fixture cleanup failure")):
                 with self.assertRaises(OSError):

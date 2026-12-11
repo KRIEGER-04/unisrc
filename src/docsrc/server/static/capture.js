@@ -594,7 +594,7 @@ function renderIndexTopics() {
   for(const topic of topics.slice(0,100)) {
     const row=append(panel,"section","");
     append(row,"h3",topic.label);
-    append(row,"p","topic/"+topic.path+" · "+topic.direct_sources+" direct sources");
+    append(row,"p",topic.path+" · "+topic.direct_sources+" direct sources");
     append(row,"p",topic.description);
     if(topic.aliases.length)append(row,"p","Aliases: "+topic.aliases.join(", "));
     button(row,"Use topic",()=>{

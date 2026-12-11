@@ -76,9 +76,9 @@ class SemanticPipelineTest(unittest.TestCase):
             self.assertEqual(completed["new_topics"],2)
             self.assertEqual(pipeline.publish_pending(lib,LOCAL_OWNER,"reference")["published"],1)
             visible=self.vault/first.markdown_path
-            self.assertIn(b"topic/monetary/liquidity",visible.read_bytes())
+            self.assertIn(b'"monetary/liquidity"',visible.read_bytes())
             raw=lib.read_markdown(LOCAL_OWNER,first.source_id)
-            self.assertNotIn(b"topic/monetary/liquidity",raw)
+            self.assertNotIn(b'"monetary/liquidity"',raw)
             reg=SemanticRegistry(db)
             revision,taxonomy=reg.taxonomy(LOCAL_OWNER,"reference")
             stable=taxonomy.by_path["monetary/liquidity"].id
@@ -102,6 +102,26 @@ class SemanticPipelineTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],3)
             self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.source_id),raw)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_no_per_document_topic_count_limit(self):
+        from docsrc.core.semantic import Taxonomy, Topic
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            receipt=self.save(lib,"wide","A synthetic multi-domain source.")
+            topics=tuple(Topic(f"{n:032x}",f"theme-{n}",f"Theme {n}","Synthetic scope")
+                         for n in range(1,161))
+            reg=SemanticRegistry(db)
+            reg.replace_taxonomy(LOCAL_OWNER,"reference",0,Taxonomy(topics))
+            prepared=self.prepare(lib)
+            response={"new_topics":[],"documents":[{"version_id":receipt.version_id,
+                      "topics":[t.path for t in topics],"summary":"Many independent themes."}]}
+            self.assertEqual(self.finish(lib,prepared,response)["indexed"],1)
+            self.assertEqual(set(reg.classification(LOCAL_OWNER,"reference",receipt.source_id).topic_ids),
+                             {t.id for t in topics})
+            self.assertEqual(pipeline.publish_pending(lib,LOCAL_OWNER,"reference")["published"],1)
+            rendered=(self.vault/receipt.markdown_path).read_bytes()
+            for t in topics:
+                self.assertIn(('"' + t.path + '"').encode(),rendered)
 
     def test_bad_discovery_is_atomic_and_retry_is_explicit(self):
         with open_installation(self.state) as (i,db):
@@ -194,8 +214,8 @@ class SemanticPipelineTest(unittest.TestCase):
                 {taxonomy.by_path["monetary/liquidity"].id,taxonomy.by_path["trade"].id})
             self.assertEqual(reg.status(LOCAL_OWNER,"reference")["partial_sources"],0)
             self.assertEqual(pipeline.publish_pending(lib,LOCAL_OWNER,"reference")["published"],1)
-            self.assertIn(b"topic/monetary/liquidity",(self.vault/receipt.markdown_path).read_bytes())
-            self.assertIn(b"topic/trade",(self.vault/receipt.markdown_path).read_bytes())
+            self.assertIn(b'"monetary/liquidity"',(self.vault/receipt.markdown_path).read_bytes())
+            self.assertIn(b'"trade"',(self.vault/receipt.markdown_path).read_bytes())
             self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),raw)
             self.assertIsNone(self.prepare(lib,budget=4000)["batch"])
             self.assertEqual(len(progress(db,"reference",receipt.source_id,receipt.version_id)),len(parts))
@@ -249,7 +269,7 @@ class SemanticPipelineTest(unittest.TestCase):
         self.assertEqual(len(calls),1)
         self.assertEqual(answer["batches"][0]["indexed"],1)
         self.assertEqual(answer["batches"][0]["publication"]["published"],1)
-        self.assertIn(b"topic/monetary/liquidity",(self.vault/first.markdown_path).read_bytes())
+        self.assertIn(b'"monetary/liquidity"',(self.vault/first.markdown_path).read_bytes())
         with open_installation(self.state) as (i,db):
             self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["unindexed"],1)
 

@@ -29,9 +29,9 @@ class SemanticRetrievalTest(unittest.TestCase):
         self.vault=root/"vault"
         initialize(self.state,self.vault)
 
-    def save(self,lib,key,text,*,author="HF",collection="reference",request=None):
+    def save(self,lib,key,text,*,author="HF",collection="reference",request=None,tags=()):
         actor=local_collection_actor(lib.db,collection)
-        packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=(author,)),
+        packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=(author,),tags=tags),
             text.encode(),(Artifact("original",key+".txt","text/plain",text.encode()),),
             "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
         return lib.save(actor,IntakeRequest(request or key,collection,AdmissionPolicy.AUTO_SAVE,packet))
@@ -75,20 +75,58 @@ class SemanticRetrievalTest(unittest.TestCase):
             self.assertEqual(result["semantic_coverage"]["unindexed"],1)
             for sel in (Selection(author=("HF",),topics=("monetary",)),
                         Selection(topics=("USD funding stress",)),
-                        Selection(tags=("topic/monetary",))):
+                        Selection(tags=("monetary",))):
                 matched=cat.search(LOCAL_OWNER,sel)
                 self.assertEqual([r["source_id"] for r in matched["items"]],[semantic.source_id])
-                self.assertIn("topic/monetary/liquidity",matched["items"][0]["semantic_tags"])
+                self.assertIn("monetary/liquidity",matched["items"][0]["semantic_tags"])
             with self.assertRaises(CoreError):
                 cat.search(LOCAL_OWNER,Selection(topics=("missing topic",)))
             tags={r["tag"]:r["sources"] for r in cat.tags(LOCAL_OWNER)["items"]}
-            self.assertEqual(tags["topic/monetary/liquidity"],1)
-            self.assertEqual(tags["topic/trade"],2)
+            self.assertEqual(tags["monetary/liquidity"],1)
+            self.assertEqual(tags["trade"],2)
             first=cat.search(LOCAL_OWNER,scoped,query="dollar liquidity",limit=1)
             rest=cat.search(LOCAL_OWNER,scoped,query="dollar liquidity",limit=2,offset=1)
             self.assertEqual(first["next_offset"],1)
             self.assertEqual(len(rest["items"]),2)
             self.assertNotIn(first["items"][0]["source_id"],{r["source_id"] for r in rest["items"]})
+
+    def test_manual_and_semantic_tags_share_paths_without_double_counting(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            root=Topic("a"*32,"monetary","Monetary","Funding conditions")
+            child=Topic("b"*32,"monetary/liquidity","Liquidity","Funding availability")
+            reg=SemanticRegistry(db)
+            rev=reg.replace_taxonomy(LOCAL_OWNER,"reference",0,Taxonomy((root,child)))
+            both=self.save(lib,"both","Funding analysis.",tags=(child.path,"manual/scope"))
+            generated=self.save(lib,"generated","Funding research.")
+            manual=self.save(lib,"manual","A manually tagged source.",tags=(child.path,"manual/scope"))
+            self.save(lib,"outside","Unrelated source.")
+            job=reg.claim(LOCAL_OWNER,"reference",rev,(both.version_id,generated.version_id),"mock")
+            reg.complete(LOCAL_OWNER,"reference",job.id,{"documents":[
+                {"version_id":r.version_id,"topic_ids":[child.id],"summary":"Funding."}
+                for r in (both,generated)]})
+            self.assertEqual(pipeline.publish_pending(lib,LOCAL_OWNER,"reference")["published"],2)
+            cat=Catalog(lib)
+            selected=cat.search(LOCAL_OWNER,Selection(tags=("monetary",)))
+            self.assertEqual({r["source_id"] for r in selected["items"]},
+                             {both.source_id,generated.source_id,manual.source_id})
+            self.assertEqual(selected["semantic_coverage"]["sources"],4)
+            self.assertEqual(selected["semantic_coverage"]["indexed"],2)
+            exact=cat.search(LOCAL_OWNER,Selection(topics=(child.path,)))
+            self.assertEqual({r["source_id"] for r in exact["items"]},
+                             {both.source_id,generated.source_id})
+            scoped=cat.search(LOCAL_OWNER,Selection(tags=("manual","monetary")))
+            self.assertEqual({r["source_id"] for r in scoped["items"]},{both.source_id,manual.source_id})
+            self.assertEqual(scoped["semantic_coverage"]["sources"],2)
+            self.assertEqual(scoped["semantic_coverage"]["indexed"],1)
+            counts={r["tag"]:r["sources"] for r in cat.tags(LOCAL_OWNER)["items"]}
+            self.assertEqual(counts[child.path],3)
+            note=(self.vault/both.markdown_path).read_bytes()
+            self.assertEqual(note.count(b'"monetary/liquidity"'),1)
+            self.assertIn(b'"manual/scope"',note)
+            export,_=prepare_export(lib,LOCAL_OWNER,ExportOptions(Selection(tags=("monetary",))))
+            self.assertEqual(export.sources,3)
+            self.assertIn("2/4 scoped sources indexed",export.markdown)
 
     def test_export_reads_only_candidates_and_keeps_original_evidence(self):
         with open_installation(self.state) as (i,db):

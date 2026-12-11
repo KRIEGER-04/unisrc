@@ -111,8 +111,8 @@ def prepare_export(library: Library, actor: Actor, options: ExportOptions,
     # in SQLite before opening any candidate Markdown files.
     coverage=catalog.semantic_coverage(actor,options.selection,collection)
     hybrid=bool(options.query is not None and coverage["indexed"])
-    semantic=hybrid or bool(options.selection.topics) or any(
-        t=="topic" or t.startswith("topic/") for t in options.selection.tags)
+    semantic=hybrid or bool(options.selection.topics) or bool(
+        catalog.semantic_tag_filters(actor,options.selection,collection))
     records=catalog.rows(actor,options.selection,collection,
                          query=options.query if hybrid else None,limit=MAX_EXPORT_SOURCES+1)
     matched_ids=set()

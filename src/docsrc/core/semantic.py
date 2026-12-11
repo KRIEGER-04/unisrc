@@ -9,7 +9,6 @@ import unicodedata
 _ID = re.compile(r"[0-9a-f]{32}\Z")
 _PATH = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*(?:/[a-z0-9]+(?:-[a-z0-9]+)*)*\Z")
 SUMMARY_FIELD = "docsrc_semantic_summary"
-MAX_DOCUMENT_TOPICS = 128
 
 
 def _text(value: str, limit: int) -> str:
@@ -36,7 +35,7 @@ class Topic:
         if not isinstance(self.id, str) or not _ID.fullmatch(self.id):
             raise ValueError("invalid topic ID")
         if (not isinstance(self.path, str) or len(self.path) > 240
-                or not _PATH.fullmatch(self.path) or self.path.split("/")[0] == "topic"):
+                or not _PATH.fullmatch(self.path)):
             raise ValueError("invalid topic path")
         object.__setattr__(self, "label", _text(self.label, 160))
         object.__setattr__(self, "description", _text(self.description, 1024))
@@ -46,7 +45,7 @@ class Topic:
 
     @property
     def tag(self) -> str:
-        return "topic/" + self.path
+        return self.path
 
 
 class Taxonomy:
@@ -64,7 +63,7 @@ class Taxonomy:
     def resolve(self, query: str) -> tuple[str, ...]:
         """Exact path/alias or contiguous phrase matches; ambiguity stays visible."""
         query = _text(query, 4096)
-        path = query.casefold().removeprefix("#").removeprefix("topic/")
+        path = query.casefold().removeprefix("#")
         if path in self.by_path:
             return (self.by_path[path].id,)
         words = _terms(query)
@@ -83,7 +82,7 @@ class Taxonomy:
         value = _text(value, 512)
         if value in self.by_id:
             return (value,)
-        path = value.casefold().removeprefix("#").removeprefix("topic/")
+        path = value.casefold().removeprefix("#")
         if path in self.by_path:
             return (self.by_path[path].id,)
         words = _terms(path)
@@ -123,7 +122,7 @@ class Classification:
     def __post_init__(self) -> None:
         if not isinstance(self.version_id, str) or not _ID.fullmatch(self.version_id):
             raise ValueError("invalid source version ID")
-        if (not isinstance(self.topic_ids, tuple) or len(self.topic_ids) > MAX_DOCUMENT_TOPICS
+        if (not isinstance(self.topic_ids, tuple)
                 or any(not isinstance(t, str) or not _ID.fullmatch(t) for t in self.topic_ids)
                 or len(set(self.topic_ids)) != len(self.topic_ids)):
             raise ValueError("invalid or duplicate topic assignments")

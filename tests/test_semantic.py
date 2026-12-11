@@ -18,7 +18,9 @@ class SemanticTest(unittest.TestCase):
     def test_topic_resolution_and_hierarchy(self):
         self.assertEqual(self.taxonomy.resolve("What about dollar funding in China?"),
                          (self.liquidity.id, self.china.id))
-        self.assertEqual(self.taxonomy.resolve("#topic/monetary/dollar-liquidity"), (self.liquidity.id,))
+        self.assertEqual(self.liquidity.tag, "monetary/dollar-liquidity")
+        self.assertEqual(self.taxonomy.resolve("#monetary/dollar-liquidity"), (self.liquidity.id,))
+        self.assertEqual(self.taxonomy.exact("#monetary/dollar-liquidity"), (self.liquidity.id,))
         self.assertEqual(self.taxonomy.resolve("unrelated"), ())
         self.assertEqual(self.taxonomy.descendants(self.root.id), (self.root.id, self.liquidity.id))
         with self.assertRaises(ValueError):
@@ -38,17 +40,17 @@ class SemanticTest(unittest.TestCase):
             validate_batch({"documents": []}, (self.version,), self.taxonomy)
 
     def test_native_render_preserves_body_and_manual_metadata(self):
-        raw = b'---\ntitle: "Original"\ntags: ["manual", "topic/china"]\nsummary: "Manual summary"\n---\n\nBody\n![[asset.png]]\n'
+        raw = b'---\ntitle: "Original"\ntags: ["manual", "china"]\nsummary: "Manual summary"\n---\n\nBody\n![[asset.png]]\n'
         enriched = render_enrichment(raw, self.result, self.taxonomy)
-        self.assertEqual(enriched, b'---\ntitle: "Original"\ntags: ["manual", "topic/china", "topic/monetary/dollar-liquidity"]\nsummary: "Manual summary"\ndocsrc_semantic_summary: "Funding and trade."\n---\n\nBody\n![[asset.png]]\n')
+        self.assertEqual(enriched, b'---\ntitle: "Original"\ntags: ["manual", "china", "monetary/dollar-liquidity"]\nsummary: "Manual summary"\ndocsrc_semantic_summary: "Funding and trade."\n---\n\nBody\n![[asset.png]]\n')
         self.assertEqual(render_enrichment(raw, self.result, self.taxonomy), enriched)
         with self.assertRaises(ValueError):
             render_enrichment(enriched, self.result, self.taxonomy)
 
     def test_legacy_tags_crlf_and_no_header(self):
-        raw = b'---\r\ntags:\r\n  - manual\r\n  - "topic/china"\r\ntitle: A title\r\n---\r\nBody\r\n'
+        raw = b'---\r\ntags:\r\n  - manual\r\n  - "china"\r\ntitle: A title\r\n---\r\nBody\r\n'
         enriched = render_enrichment(raw, self.result, self.taxonomy)
-        self.assertIn(b'tags: ["manual", "topic/china", "topic/monetary/dollar-liquidity"]\r\n', enriched)
+        self.assertIn(b'tags: ["manual", "china", "monetary/dollar-liquidity"]\r\n', enriched)
         self.assertTrue(enriched.endswith(b'---\r\nBody\r\n'))
         self.assertTrue(render_enrichment(b'Body\n', self.result, self.taxonomy).endswith(b'---\nBody\n'))
 

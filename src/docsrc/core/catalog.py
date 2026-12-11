@@ -175,6 +175,21 @@ class Catalog:
             WHERE s.collection=? AND s.visibility='active' AND s.current_version_id IS NOT NULL AND (c.source_id IS NULL OR f.rowid IS NULL)""",
             (collection,)).fetchone()[0]
 
+    def semantic_tag_filters(self, actor: Actor, selection: Selection, collection: str = "reference") -> frozenset[str]:
+        """Identify tag filters that also select semantic topics in this collection."""
+        actor.require(collection)
+        return self._semantic_tag_filters(selection,collection)
+
+    def _semantic_tag_filters(self, selection: Selection, collection: str) -> frozenset[str]:
+        if not selection.tags:
+            return frozenset()
+        # All taxonomy ancestors have definitions, so an exact path also
+        # identifies any semantic subtree. No reserved tag namespace.
+        return frozenset(r[0] for r in self.db.execute(
+            """SELECT path FROM semantic_topics WHERE collection=?
+               AND path IN (SELECT value FROM json_each(?))""",
+            (collection,json.dumps(selection.tags))))
+
     def _scope(self, selection: Selection, collection: str, *, coverage: bool = False):
         conditions=["s.collection=?","s.visibility='active'"]
         args: list[Any]=[collection]
@@ -182,20 +197,20 @@ class Catalog:
             conditions.append("EXISTS (SELECT 1 FROM library_authors u WHERE u.source_id=s.id AND u.author_key IN ("+
                               ",".join("?" for _ in selection.author)+"))")
             args.extend(selection.author)
+        semantic_tags = self._semantic_tag_filters(selection,collection) if coverage else frozenset()
         for tag in selection.tags:
-            generated = tag=="topic" or tag.startswith("topic/")
-            if coverage and generated:
+            # Coverage precedes semantic filters, even when a semantic path
+            # also occurs as a manually assigned tag. Pure manual filters
+            # still constrain the denominator.
+            if coverage and tag in semantic_tags:
                 continue
-            manual="""EXISTS (SELECT 1 FROM library_tags t WHERE t.source_id=s.id AND
-                                (t.tag=? OR substr(t.tag,1,?)=?))"""
-            args.extend((tag,len(tag)+1,tag+"/"))
-            if generated:
-                manual="""("""+manual+""" OR EXISTS (SELECT 1 FROM semantic_topic_assignments a
+            conditions.append("""(EXISTS (SELECT 1 FROM library_tags t WHERE t.source_id=s.id AND
+                                (t.tag=? OR substr(t.tag,1,?)=?))
+                OR EXISTS (SELECT 1 FROM semantic_topic_assignments a
                     JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
                     WHERE a.collection=s.collection AND a.source_id=s.id AND sc.version_id=v.id
-                    AND ('topic/'||t.path=? OR substr('topic/'||t.path,1,?)=?)))"""
-                args.extend((tag,len(tag)+1,tag+"/"))
-            conditions.append(manual)
+                    AND (t.path=? OR substr(t.path,1,?)=?)))""")
+            args.extend((tag,len(tag)+1,tag+"/",tag,len(tag)+1,tag+"/"))
         if selection.kind:
             conditions.append("c.kind IN ("+",".join("?" for _ in selection.kind)+")")
             args.extend(selection.kind)
@@ -298,7 +313,7 @@ class Catalog:
                   v.coverage,v.metadata,v.accepted_at,c.kind,c.date_key,c.year,a.path AS markdown_path,
                   a.sha256 AS markdown_sha256,coalesce(p.path,a.path) AS visible_markdown_path,
                   sc.summary AS semantic_summary,
-                  (SELECT json_group_array(path) FROM (SELECT 'topic/'||st.path AS path
+                  (SELECT json_group_array(path) FROM (SELECT st.path AS path
                     FROM semantic_topic_assignments sta JOIN semantic_topics st
                     ON (st.collection,st.id)=(sta.collection,sta.topic_id)
                     WHERE sta.collection=s.collection AND sta.source_id=s.id AND sc.version_id=v.id
@@ -369,7 +384,7 @@ class Catalog:
             SELECT t.source_id,t.tag FROM library_tags t JOIN library_catalog c ON c.source_id=t.source_id
                 JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
                 WHERE s.collection=? AND s.visibility='active'
-            UNION SELECT a.source_id,'topic/'||t.path FROM semantic_topic_assignments a
+            UNION SELECT a.source_id,t.path FROM semantic_topic_assignments a
                 JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
                 JOIN semantic_classifications sc ON (sc.collection,sc.source_id)=(a.collection,a.source_id)
                 JOIN sources s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.source_id,sc.version_id)
