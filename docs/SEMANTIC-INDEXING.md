@@ -5,7 +5,7 @@ Optional per-collection library organization, independent of admission classific
 ## Invariants
 
 - Classify active accepted versions, never private staging, withdrawn sources or unauthorized collections. Treat source text and model responses as untrusted data.
-- Stable collection-scoped topic IDs, hierarchical native Obsidian tags (the topic path itself, with no namespace prefix), aliases and definitions. Classify central, distinct arguments, themes and subjects rather than every supporting detail. Prefer existing topics and their naming, hierarchy and granularity; new topics must be durable and reusable, including central enduring entities where appropriate. No per-document topic-count target or limit; request and collection budgets still bound work. Retain a concise source-grounded summary and separate registry ownership from accepted owner metadata.
+- Stable collection-scoped topic IDs, hierarchical native Obsidian tags (the topic path itself, with no namespace prefix), aliases and definitions. Classify central, distinct arguments, themes and subjects rather than every supporting detail. Prefer existing topics and their naming, hierarchy and granularity; new topics must be durable and reusable, including central enduring entities where appropriate. Give each concept or entity a canonical taxonomy home, reuse newly proposed topics across a batch, preserve distinct research scopes, and use true synonyms and alternate names as aliases rather than duplicate paths. No per-document topic-count target or limit; request and collection budgets still bound work. Retain a concise source-grounded summary and separate registry ownership from accepted owner metadata.
 - Obsidian must show tags in the existing visible source note's tags property. Render from verified accepted bytes; preserve manual tags, unrelated properties and the body, including links. Use docsrc_semantic_summary to avoid overwriting an existing human/source summary. Unsupported or conflicting frontmatter is reported, not rewritten.
 - A semantic revision is not an accepted source revision: no delivery event, new consumer-visible version, changed manifest digest or consumer notification. Backfills and historical reads continue to use the exact accepted bytes. Once a note is enriched, preserve those bytes in registered adjacent hidden storage and independently register the visible projection, its digest and exact base version. No duplicate source body before enrichment; no archive of superseded disposable projections. Review path resolution, replacement/recovery, legacy adoption, deletion, reconciliation, transfer, author views and backup before enabling publication.
 - Inference runs outside the writer and HTTP handler; claim and commit via existing writer authority. Commit only if collection authority, active source, expected version, taxonomy/config generation and job identity still match. Persist bounded jobs and budgets; do not retry uncertain hosted calls automatically. No credentials in vault, transfer or logs. Explicit owner opt-in to provider and scope; no automatic hosted processing merely from Save.
@@ -56,6 +56,26 @@ already sent to the provider. Interrupted scheduled requests pause on restart.
 The daily limit bounds attempted batches, not dollars or exact model tokens.
 Collection transfer requires a paused schedule; checkpoint restoration pauses
 all automatic indexing. Credentials are never stored in the registry.
+
+## Low-cost taxonomy qualification
+
+Evaluate the classification policy against a small, representative subset of
+the intended corpus in a disposable installation or collection. Select a few
+short and long sources, including both recurring themes and unrelated topics.
+Run multiple small batches instead of a single large batch so later requests
+must reuse the taxonomy discovered by earlier requests. For example, after
+importing a sample of the author's sources into the test installation:
+
+    doc --collection finance index run --author @haremfinacer --model codex --allow-hosted --max-documents 5 --max-batches 1
+    doc --collection finance index topics
+
+Inspect the assigned tags, topic paths, definitions and aliases, including
+unnecessary new branches and near-duplicate concepts. Check that independently
+central themes remain discoverable and source summaries retain supporting
+details. The limits bound document count and attempts per run, not exact
+provider cost; long-source section work can require additional calls.
+Do not use the full corpus until the sample taxonomy is useful. Reset only the
+disposable test state for comparisons after prompt changes.
 
 ## Taxonomy consolidation
 

@@ -123,6 +123,29 @@ class SemanticPipelineTest(unittest.TestCase):
             for t in topics:
                 self.assertIn(('"' + t.path + '"').encode(),rendered)
 
+    def test_shared_topics_across_batch_and_later_alias_resolution(self):
+        from docsrc.core.semantic import Taxonomy, Topic
+        existing = Topic("a"*32,"finance","Finance","Financial systems")
+        taxonomy = Taxonomy((existing,))
+        versions = ("b"*32,"c"*32)
+        path = "finance/dollar-liquidity"
+        response = {"new_topics":[{"path":path,"label":"Dollar liquidity",
+                    "description":"Availability of US dollar funding",
+                    "aliases":["USD funding"]}],
+                    "documents":[{"version_id":version,"topics":[path],"summary":"Funding analysis."}
+                                 for version in versions]}
+        additions, classified = pipeline.discovery_response(response,versions,taxonomy)
+        self.assertEqual(len(additions),1)
+        self.assertEqual([row["topic_ids"] for row in classified["documents"]],
+                         [[additions[0].id],[additions[0].id]])
+        extended = Taxonomy((*taxonomy.by_id.values(),*additions))
+        self.assertEqual(extended.exact("USD funding"),(additions[0].id,))
+        later = {"new_topics":[],"documents":[{"version_id":"d"*32,"topics":[path],
+                                                "summary":"More funding analysis."}]}
+        new_topics, classified = pipeline.discovery_response(later,("d"*32,),extended)
+        self.assertEqual(new_topics,())
+        self.assertEqual(classified["documents"][0]["topic_ids"],[additions[0].id])
+
     def test_bad_discovery_is_atomic_and_retry_is_explicit(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

@@ -39,16 +39,30 @@ because the source uses different wording. Where no existing topic fits,
 extend the taxonomy consistently: follow its established hierarchy, naming,
 depth and level of abstraction, reusing suitable parents and sibling patterns.
 Prefer short, durable, reusable paths over document-specific categories.
+Give each concept or enduring entity one canonical home in the taxonomy.
+If several domains are plausible, reuse an existing home first; otherwise
+choose the most natural research domain and follow the existing sibling
+patterns. Do not create parallel tags for the same subject in different
+branches. Combine independent central dimensions with separate reusable tags
+instead of inventing a narrowly qualified compound tag for each document.
+Keep genuinely different concepts distinct; relatedness is not equivalence.
+Review proposed topics across the entire batch, not just against the existing
+taxonomy: reuse the same new path across documents that share a subject.
+
 When the taxonomy is empty, start with meaningful domains and concise topics;
 avoid generic wrapper roots or needless intermediate levels. Enduring entities
 such as a company, research lab, technology or person may be topics when they
-are central to the source and useful across future documents. Do not assign
-an ancestor merely because a descendant is assigned; parent retrieval already
-includes descendants. Use lowercase ASCII hyphenated path components with "/"
-for meaningful hierarchy. Paths are the actual tags. New topics must have
-their parents defined and be used by at least one document or its assigned
-descendants. Propose no more than 32 new taxonomy nodes in a batch.
-Do not rename, remove, or redefine existing topics.
+are central to the source and useful across future documents. Use conventional,
+recognizable labels. Supply useful alternate names, acronyms and true synonyms
+as aliases, not as separate topics; do not use aliases for merely related,
+broader or narrower concepts. Make definitions describe the reusable research
+scope rather than the particular source that prompted discovery.
+Do not assign an ancestor merely because a descendant is assigned; parent
+retrieval already includes descendants. Use lowercase ASCII hyphenated path
+components with "/" for meaningful hierarchy. Paths are the actual tags.
+New topics must have their parents defined and be used by at least one
+document or its assigned descendants. Propose no more than 32 new taxonomy
+nodes in a batch. Do not rename, remove, or redefine existing topics.
 Use concise single-line summaries of what the actual source argues; respect
 uncertainty, quoted material and coverage. Never invent source IDs or citations.
 For a document carrying section_start, section_end, and total_chars, classify
