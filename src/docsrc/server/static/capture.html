@@ -74,6 +74,7 @@
 <section id="index-page" class="dashboard-page" hidden>
 <div class="page-heading"><div><p class="eyebrow">Research</p><h2>Indexing &amp; research</h2><p class="muted">Manage semantic classification, topic review and research exports.</p></div><button id="index-refresh" type="button" class="quiet">Refresh indexing</button></div>
 <div id="index-run-status" class="card manual-run-status" hidden></div>
+<section id="index-confirmation" class="inline-confirmation" aria-live="polite" hidden></section>
 <div class="index-nav" aria-label="Indexing sections">
 <button type="button" data-index-tab="index-build-view" aria-pressed="true">Indexing</button>
 <button type="button" data-index-tab="index-review-view" aria-pressed="false">Semantic review<span id="review-nav-count" class="nav-count" aria-hidden="true" hidden></span></button>
@@ -102,6 +103,7 @@
 <label>Documents per batch <input id="index-documents" type="number" min="1" max="128" value="64" required></label>
 <label>Total documents (limited run) <input id="index-total-documents" type="number" min="1" max="2147483647" value="20" placeholder="No document limit"></label>
 <label>Maximum model calls (optional) <input id="index-batches" type="number" min="1" max="100" placeholder="No call limit"></label>
+<p class="muted hosted-action-note">Starting a run authorizes sending the selected sources and taxonomy to the configured model; provider charges may apply.</p>
 <div class="toolbar"><button id="index-build" type="button" class="primary">Run limited</button><button id="index-build-all" type="button">Run all matching sources</button></div>
 <p class="muted index-run-help">Documents per batch controls each request. Run limited uses your total document limit. Run all ignores that limit and selects every currently unindexed matching version. Both respect the optional call limit; long documents can require several requests.</p>
 </form>
@@ -146,6 +148,7 @@
 <div class="section-heading"><div><h3>Taxonomy</h3><p id="taxonomy-count" class="muted"></p></div><div class="toolbar"><button id="taxonomy-add" type="button" class="primary">Add topics</button><button id="index-consolidate" type="button" class="quiet">Suggest merges</button></div></div>
 <div class="toolbar taxonomy-filters"><input id="index-topic-filter" aria-label="Filter topics" placeholder="Search paths, labels or aliases…" maxlength="200"><select id="taxonomy-filter" aria-label="Topic status"><option value="all">All topics</option><option value="provisional">Proposed</option><option value="approved">Approved</option></select></div>
 <div id="taxonomy-editor" class="topic-inline-editor" hidden></div>
+<p class="muted hosted-action-note">Suggest merges sends the taxonomy, not the source text, to the configured model.</p>
 <div id="index-topics" class="table-scroll topic-list"></div></div><div id="index-proposals" class="rows"></div>
 </section>
 <section id="index-dossiers-view" data-index-view hidden><h3>Thematic dossiers</h3>
@@ -155,6 +158,7 @@
 <label>Synthesis model <input id="dossier-model" maxlength="256" required placeholder="codex or openai:MODEL"></label>
 <label>Synthesis input tokens <input id="dossier-input" type="number" min="4000" max="100000" value="100000" required></label>
 <label>Synthesis output tokens <input id="dossier-output" type="number" min="1024" max="16384" value="8192" required></label>
+<p class="muted hosted-action-note">If no matching dossier is cached, generation sends the selected source texts to the configured model and may incur charges.</p>
 <button type="submit" class="primary">Generate / reuse dossier</button>
 </form>
 <p class="muted">Matching cached syntheses cost no inference. New or changed evidence requires explicit regeneration. Originals, not earlier summaries, are used.</p>

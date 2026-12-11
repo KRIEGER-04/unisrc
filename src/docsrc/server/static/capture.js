@@ -388,7 +388,7 @@ function rememberNavigation() {
 }
 async function showPage(page) {
   if(!selectedCollection)return;
-  activePage=page;rememberNavigation();
+  cancelIndexConfirmation();activePage=page;rememberNavigation();
   for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=p.id!==page;
   for(const b of document.querySelectorAll("[data-panel]")){
     const current=b.dataset.panel===page;b.setAttribute("aria-pressed",String(current));
@@ -726,7 +726,7 @@ function updateBulk() {
   if(!selectedStage.size)return;
   append(box,"strong",selectedStage.size+" selected");
   for(const [label,action] of [["Promote selected","promote"],["Filter selected","filter"],["Discard selected","discard"]])button(box,label,async()=>{
-    if(!confirm(label+" ("+selectedStage.size+")?"))return;
+    if(action==="discard"&&!confirm(label+" ("+selectedStage.size+")?"))return;
     let errors=0,completed=0;
     for(const item of selectedStage.values()) {
       try {await reviewAction(item,action);completed++;}catch{errors++;}
@@ -955,16 +955,35 @@ function renderManualRun(s){
   if(s.running_job){
     quietText(panel,humanLabel(s.running_job.kind)+" · "+s.running_job.model+" · "+shortDate(s.running_job.created_at));
     button(panel,"Cancel current job",async()=>{
-      if(!confirm("Fence this job's result? A request already sent may still incur charges."))return;
+      if(!await confirmInline("Cancel this job's result? A request already sent may still incur charges.","Cancel job"))return;
       await call(indexEndpoint("cancel"),{job_id:s.running_job.id});await indexDashboard(false);
     },"danger");
   }
   if(s.publication_intents)badge(panel,"Unfinished publication requires recovery","warn");
   if(s.schedule?.enabled)quietText(panel,"Pause recurring indexing to start a manual run.");
 }
-function confirmHosted(model,description) {
-  return confirm(description+" in "+selectedCollection+" using "+model+
-    "? Selected source text or taxonomy may be sent to the configured hosted provider and incur charges.");
+// Only destructive/discard decisions need a second explicit action. Keep it
+// inside the dashboard and cancel it if the operator navigates away.
+let pendingIndexConfirmation=null;
+function cancelIndexConfirmation(){
+  if(pendingIndexConfirmation)pendingIndexConfirmation(false);
+}
+function confirmInline(message,label="Confirm"){
+  cancelIndexConfirmation();
+  const panel=field("index-confirmation"),collection=selectedCollection,page=activePage,tab=activeIndexTab;
+  panel.replaceChildren();panel.hidden=false;
+  append(panel,"p",message);
+  const actions=append(panel,"div","");actions.className="toolbar";
+  return new Promise(resolve=>{
+    const finish=accepted=>{
+      pendingIndexConfirmation=null;panel.hidden=true;panel.replaceChildren();
+      resolve(accepted&&collection===selectedCollection&&page===activePage&&tab===activeIndexTab);
+    };
+    pendingIndexConfirmation=finish;
+    button(actions,label,()=>finish(true),"primary");
+    button(actions,"Cancel",()=>finish(false),"quiet");
+    panel.scrollIntoView({block:"nearest"});
+  });
 }
 async function indexStatus() {
   const s=await call(indexEndpoint("status"));
@@ -997,8 +1016,8 @@ async function indexStatus() {
       (q.selector.since?" · since "+q.selector.since:"")+(q.selector.until?" · until "+q.selector.until:""));
     append(config,"p",q.model+" · "+q.attempts_today+"/"+q.max_batches_per_day+" attempted batches on "+(q.usage_day||"no usage day"));
     if(q.due_at)append(config,"p","Next check: "+q.due_at);
+    if(!q.enabled)quietText(config,"Resuming authorizes recurring requests to "+q.model+"; provider charges may apply.");
     button(config,q.enabled?"Pause indexing":"Resume indexing",async()=>{
-      if(!q.enabled&&!confirmHosted(q.model,"Resume automatic indexing of the saved source scope"))return;
       await call(indexEndpoint("control"),{revision:q.revision,action:q.enabled?"pause":"resume",allow_hosted:!q.enabled});
       await indexDashboard(false);
       // This control changed the revision but not the selection. If the
@@ -1054,7 +1073,6 @@ function renderIndexTopics() {
     append(row,"td",String(topic.pending_sources));
     const actions=append(row,"td","");actions.className="taxonomy-actions";
     if(topic.provisional)button(actions,"Approve",async()=>{
-      if(!confirm("Approve "+topic.path+" across the collection?"))return;
       await topicMutation(indexTopicRevision,{topic_id:topic.id,action:"approve"});
     },"quiet");
     else button(actions,"Research",async()=>{
@@ -1076,7 +1094,7 @@ async function taxonomyPanel() {
     for(const merge of item.merges)append(row,"p",(names.get(merge.source_id)||merge.source_id)+" → "+
       (names.get(merge.target_id)||merge.target_id)+": "+merge.reason);
     const act=async action=>{
-      if(!confirm((action==="apply"?"Apply the exact reviewed topic merges":"Discard this proposal")+"?"))return;
+      if(action==="discard"&&!await confirmInline("Discard this merge proposal?","Discard proposal"))return;
       await call(indexEndpoint("proposal"),{proposal_id:item.proposal_id,digest:item.digest,action});
       await indexDashboard(false);
     };
@@ -1133,46 +1151,102 @@ function updateReviewStatus(s) {
     mode.value=s.review_mode;reviewSavedMode=s.review_mode;reviewModeRevision=s.taxonomy_revision;
   }
 }
-function topicMatches(t,q) {
-  return !q||[t.path,t.label,...t.aliases].some(v=>v.toLowerCase().includes(q));
+let topicPickerSequence=0;
+const validTopicPath=/^[a-z0-9]+(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)*$/;
+function topicSearchRank(t,query){
+  const q=query.toLowerCase(),words=q.replace(/[-/]+/g," ").split(/\s+/).filter(Boolean);
+  const names=[t.path,t.label,...t.aliases].map(x=>x.toLowerCase());
+  const leaf=t.path.split("/").pop();
+  if(t.path===q)return 0;
+  if(names.some(n=>n===q))return 1;
+  if(leaf===q||t.path.startsWith(q)||leaf.startsWith(q))return 2;
+  if(names.some(n=>n.includes(q)))return 3;
+  if(words.every(word=>names.some(n=>n.includes(word))))return 4;
+  return Infinity;
 }
 function topicPicker(parent,{allowNew=false,filter=()=>true,placeholder="Find a tag…",label="Select tag"}={},onPick) {
-  const bar=append(parent,"div","");bar.className="toolbar";
-  const input=append(bar,"input","");input.type="search";input.placeholder=placeholder;input.maxLength=240;
-  input.setAttribute("aria-label",placeholder);
-  const select=append(bar,"select","");select.setAttribute("aria-label",label);
-  let matches=[];
-  function options(){
-    const q=input.value.trim().replace(/^#/,"").toLowerCase();
-    matches=indexTopics.filter(t=>filter(t)&&topicMatches(t,q));
-    const prior=select.value;select.replaceChildren();
-    const first=append(select,"option",matches.length?matches.length+" matching tags"+(matches.length>100?" · first 100; type to narrow":""):"No matching tags");first.value="";
-    for(const t of matches.slice(0,100)){
-      const opt=append(select,"option",t.path+(t.provisional?" (provisional)":""));opt.value=t.path;
-    }
-    if(matches.some(t=>t.path===prior))select.value=prior;
+  const bar=append(parent,"div","");bar.className="topic-combobox";
+  const wrap=append(bar,"div","");wrap.className="topic-combobox-input";
+  const input=append(wrap,"input","");input.type="text";input.placeholder=placeholder;input.maxLength=240;
+  input.autocomplete="off";input.spellcheck=false;
+  input.setAttribute("aria-label",placeholder);input.setAttribute("role","combobox");
+  input.setAttribute("aria-autocomplete","list");input.setAttribute("aria-expanded","false");
+  const list=append(wrap,"div","");list.className="topic-suggestions";list.hidden=true;
+  const listId="topic-suggestions-"+(++topicPickerSequence);
+  list.id=listId;list.setAttribute("role","listbox");list.setAttribute("aria-label","Matching tags");
+  input.setAttribute("aria-controls",listId);
+  let options=[],active=-1,busy=false;
+  const value=()=>input.value.trim().replace(/^#/,"").toLowerCase();
+  function close(){
+    list.hidden=true;input.setAttribute("aria-expanded","false");input.removeAttribute("aria-activedescendant");active=-1;
+  }
+  function highlight(n){
+    active=n;
+    list.querySelectorAll('[role="option"]').forEach((el,i)=>el.setAttribute("aria-selected",String(i===active)));
+    const el=list.querySelectorAll('[role="option"]')[active];
+    if(el){input.setAttribute("aria-activedescendant",el.id);el.scrollIntoView({block:"nearest"});}
+    else input.removeAttribute("aria-activedescendant");
+  }
+  function choose(tag){
+    return async()=>{
+      if(busy)return;
+      busy=true;add.disabled=true;input.disabled=true;
+      try{await onPick(tag);input.value="";close();}
+      finally{busy=false;input.disabled=false;add.disabled=false;}
+      input.focus();close();
+    };
+  }
+  function suggestions(){
+    const q=value();list.replaceChildren();options=[];active=-1;
+    if(!q){close();return;}
+    const matches=indexTopics.filter(filter).map(t=>({t,rank:topicSearchRank(t,q)}))
+      .filter(x=>Number.isFinite(x.rank)).sort((a,b)=>a.rank-b.rank||a.t.path.localeCompare(b.t.path));
+    options=matches.slice(0,16).map(({t})=>({path:t.path,topic:t}));
+    const exact=matches.filter(({t})=>[t.path,t.label,...t.aliases].some(n=>n.toLowerCase()===q));
+    if(allowNew&&validTopicPath.test(q)&&!indexTopics.some(t=>t.path===q)&&!exact.length)
+      options.push({path:q,create:true});
+    options.forEach((o,i)=>{
+      const el=append(list,"div","");el.className="topic-suggestion";el.id=listId+"-"+i;
+      el.setAttribute("role","option");el.setAttribute("aria-selected","false");
+      append(el,"span",o.create?'Create "'+o.path+'"':o.path).className="topic-suggestion-path";
+      if(o.create)append(el,"small","New topic");
+      else if(o.topic.provisional)append(el,"small","Proposed");
+      // Pointer selection retains focus; the actual choice is explicit.
+      el.addEventListener("mousedown",event=>event.preventDefault());
+      el.addEventListener("click",report(choose(o.path)));
+    });
+    if(!options.length)quietText(list,"No matching tags.");
+    else if(matches.length>16)quietText(list,formatNumber(matches.length)+" matches · type to narrow");
+    list.hidden=false;input.setAttribute("aria-expanded","true");
+    input.removeAttribute("aria-activedescendant");
   }
   const pick=async()=>{
-    const value=input.value.trim().replace(/^#/,"").toLowerCase();
-    let tag=select.value;
-    if(!tag&&value){
-      const byPath=matches.find(t=>t.path===value);
-      const exact=matches.filter(t=>[t.label,...t.aliases].some(s=>s.toLowerCase()===value));
-      if(byPath)tag=byPath.path;
-      else if(exact.length===1)tag=exact[0].path;
-      else if(exact.length>1)throw Error("Choose the exact tag from the dropdown.");
-      else if(allowNew&&/^[a-z0-9]+(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)*$/.test(value))tag=value;
-    }
-    if(!tag)throw Error(allowNew?"Select a tag or enter a lowercase hierarchical path.":"Select an existing tag.");
-    await onPick(tag);input.value="";options();
+    const q=value();
+    if(active>=0&&options[active])return choose(options[active].path)();
+    const exact=indexTopics.filter(filter).filter(t=>t.path===q);
+    if(exact.length===1)return choose(exact[0].path)();
+    const aliases=indexTopics.filter(filter).filter(t=>[t.label,...t.aliases].some(n=>n.toLowerCase()===q));
+    if(aliases.length===1)return choose(aliases[0].path)();
+    if(aliases.length>1)throw Error("Choose the exact topic from the suggestions.");
+    if(options.length===1)return choose(options[0].path)();
+    if(allowNew&&validTopicPath.test(q)&&!options.some(o=>!o.create))return choose(q)();
+    suggestions();throw Error("Choose a matching tag or the explicit Create option.");
   };
-  input.oninput=()=>{select.value="";options();};
-  select.onchange=()=>{if(select.value)input.value=select.value;};
-  input.onkeydown=e=>{if(e.key==="ArrowDown"){e.preventDefault();select.focus();}
-    if(e.key==="Enter"){e.preventDefault();report(pick)(e);}};
-  button(bar,allowNew?"Add / create tag":label,pick);
-  options();
-  return {input,select};
+  const add=button(bar,allowNew?"Add tag":label,pick);
+  add.addEventListener("mousedown",event=>event.preventDefault());
+  input.addEventListener("focus",suggestions);
+  input.addEventListener("input",suggestions);
+  input.addEventListener("blur",()=>close());
+  input.addEventListener("keydown",event=>{
+    if(event.key==="Escape"){event.preventDefault();close();return;}
+    if(event.key==="ArrowDown"||event.key==="ArrowUp"){
+      event.preventDefault();
+      if(list.hidden)suggestions();
+      if(options.length)highlight(active<0?(event.key==="ArrowDown"?0:options.length-1):
+        (active+(event.key==="ArrowDown"?1:-1)+options.length)%options.length);
+    }else if(event.key==="Enter"){event.preventDefault();report(pick)(event);}
+  });
+  return {input};
 }
 function reviewInput(parent,label,value,limit) {
   const wrap=append(parent,"label",label+" "),input=append(wrap,"input","");
@@ -1191,7 +1265,7 @@ function clearTopicEditor(panel){
   panel.replaceChildren();panel.hidden=true;
 }
 async function topicMutation(revision,body,action="review-topic"){
-  if(!canReloadReview())return false;
+  if(!await canReloadReview())return false;
   const result=await call(indexEndpoint(action),{revision,...body});
   const editor=field("taxonomy-editor");clearTopicEditor(editor);
   await indexDashboard(false);
@@ -1243,7 +1317,6 @@ function showTopicEditor(panel,topic,revision,{localSave=null}={}){
     const target=replacement();
     if(target){
       if(!topic.provisional||hasChildren)throw Error("That path already exists. Choose another path or resolve the child topics first.");
-      if(!confirm("Merge "+topic.path+" into "+target.path+" across the collection?"+(!target.provisional?" Matching review-new assignments will be committed.":"")))return;
       await topicMutation(revision,{topic_id:topic.id,action:"merge",target_id:target.id});
       return;
     }
@@ -1256,7 +1329,7 @@ function showTopicEditor(panel,topic,revision,{localSave=null}={}){
   if(!localSave&&topic.provisional){
     button(actions,"Save and approve",()=>saveTopic(true));
     if(!hasChildren)button(actions,"Reject globally",async()=>{
-      if(!confirm("Remove "+topic.path+" from every document and section?"))return;
+      if(!await confirmInline("Remove "+topic.path+" from every document and section?","Reject topic"))return;
       await topicMutation(revision,{topic_id:topic.id,action:"reject"});
     },"quiet danger");
   }
@@ -1302,7 +1375,6 @@ function updateReviewBulk(){
   panel.hidden=!reviewSelected.size;
   if(reviewSelected.size)append(panel,"span",reviewSelected.size+" selected");
   if(reviewSelected.size)button(panel,"Save / approve selected documents",async()=>{
-    if(!confirm("Commit the selected documents' edited tag sets and globally approve their selected provisional topics?"))return;
     await reviewMutation("review-documents",{edits:[...reviewSelected.values()].map(x=>documentEdit(x.item,x.tags))});
   });
 }
@@ -1410,7 +1482,7 @@ async function reviewPanel(offset=0) {
     const heading=append(row,"div","");heading.className="row-heading";
     append(heading,"h4",item.title);
     const selectLabel=append(heading,"label","Select document "),check=append(selectLabel,"input","");check.type="checkbox";
-    check.onchange=()=>{reviewDirty=true;if(check.checked)reviewSelected.set(item.source_id,{item,tags});
+    check.onchange=()=>{if(check.checked)reviewSelected.set(item.source_id,{item,tags});
       else reviewSelected.delete(item.source_id);updateReviewBulk();};
     if(item.mode==="review-all")badge(row,"Review all assignments","warn");
     quietText(row,[item.date_key,...item.authors].filter(Boolean).join(" · "));
@@ -1480,7 +1552,6 @@ async function reviewPanel(offset=0) {
     render();
     topicPicker(row,{allowNew:true,placeholder:"Search existing tags or type a new path…"},tag=>{reviewDirty=true;tags.add(tag);render();});
     button(row,"Save / approve document tags",async()=>{
-      if(!confirm("Save this exact semantic tag set? Selected provisional definitions will be approved globally."))return;
       await reviewMutation("review-documents",{edits:[documentEdit(item,tags)]});
     },"primary");
   }
@@ -1489,8 +1560,8 @@ async function reviewPanel(offset=0) {
   field("semantic-review-next").hidden=reviewNext===null;
   updateReviewExpandControl();void pumpReviewPreviews();
 }
-function canReloadReview() {
-  return !reviewDirty||confirm("Reload the review queue? Unsaved tag edits and selections will be discarded.");
+async function canReloadReview() {
+  return !reviewDirty||await confirmInline("This action reloads the review queue. Unsaved document tag edits will be discarded.","Discard edits and continue");
 }
 field("semantic-review-mode-form").onsubmit=report(async()=>{
   const mode=field("semantic-review-mode").value;
@@ -1499,12 +1570,12 @@ field("semantic-review-mode-form").onsubmit=report(async()=>{
   if(!reviewDirty)reviewLoaded=false;
   field("status").textContent="Review mode saved. Existing proposals are unchanged.";
 });
-field("semantic-review-filter").onsubmit=report(()=>canReloadReview()?reviewPanel(0):undefined);
-field("semantic-review-prev").onclick=report(()=>canReloadReview()?reviewPanel(Math.max(0,reviewOffset-20)):undefined);
-field("semantic-review-next").onclick=report(()=>canReloadReview()?reviewPanel(reviewNext):undefined);
+field("semantic-review-filter").onsubmit=report(async()=>{if(await canReloadReview())await reviewPanel(0);});
+field("semantic-review-prev").onclick=report(async()=>{if(await canReloadReview())await reviewPanel(Math.max(0,reviewOffset-20));});
+field("semantic-review-next").onclick=report(async()=>{if(await canReloadReview())await reviewPanel(reviewNext);});
 
 async function showIndexTab(id) {
-  activeIndexTab=id;rememberNavigation();
+  cancelIndexConfirmation();activeIndexTab=id;rememberNavigation();
   if(indexState)renderManualRun(indexState);
   for(const p of document.querySelectorAll("[data-index-view]"))p.hidden=p.id!==id;
   for(const b of document.querySelectorAll("[data-index-tab]"))b.setAttribute("aria-pressed",String(b.dataset.indexTab===id));
@@ -1526,7 +1597,7 @@ async function indexDashboard(load=false) {
   if(load)loadIndexConfig();
   await Promise.all([authorCoverage(),taxonomyPanel(),dossierPanel()]);
 }
-field("index-refresh").onclick=report(async()=>{if(!canReloadReview())return;await indexDashboard(false);if(activeIndexTab==="index-review-view")await reviewPanel();});
+field("index-refresh").onclick=report(async()=>{if(!await canReloadReview())return;await indexDashboard(false);if(activeIndexTab==="index-review-view")await reviewPanel();});
 field("index-load-config").onclick=report(async()=>{await indexStatus();loadIndexConfig();});
 field("index-authors-next").onclick=report(()=>authorCoverage(authorNext));
 field("index-dossiers-next").onclick=report(()=>dossierPanel(dossierNext));
@@ -1554,11 +1625,6 @@ async function runIndex(all){
         !scope.matched?"No sources match the selected authors and tags.":"All matching sources are already indexed.";
       return;
     }
-    const target=max_sources===null?scope.unindexed:Math.min(max_sources,scope.unindexed);
-    const desc="Index "+(max_sources===null?"all ":"up to ")+formatNumber(target)+" currently matching unindexed documents"+
-      " in batches of up to "+body.max_documents+(max_batches===null?"":" (at most "+max_batches+" model calls)")+
-      ". Long documents may require multiple calls.";
-    if(!confirmHosted(body.model,desc))return;
     const result=await call(indexEndpoint("build"),{...body,max_sources,max_batches,allow_hosted:true});
     await indexDashboard(false);
     field("status").textContent=result.state==="idle"?
@@ -1580,14 +1646,12 @@ field("index-views").onclick=report(async()=>{await call(indexEndpoint("views"),
   field("status").textContent="Generated author and topic views refreshed.";});
 field("index-consolidate").onclick=report(async()=>{
   const body=modelOptions();if(!body.model)throw Error("Specify an indexing model first.");
-  if(!confirmHosted(body.model,"Propose equivalent-topic merges using taxonomy only"))return;
   const result=await call(indexEndpoint("consolidate"),{...body,allow_hosted:true});await indexDashboard(false);
   field("status").textContent=result.state==="idle"?"Fewer than two topics.":"Taxonomy review job started.";
 });
 field("dossier-form").onsubmit=report(async()=>{
   const body={topic:field("dossier-topic").value.trim(),author:field("dossier-author").value.trim()||null,
     model:field("dossier-model").value.trim(),max_input_tokens:numberOf("dossier-input"),max_output_tokens:numberOf("dossier-output")};
-  if(!confirmHosted(body.model,"Reuse a matching dossier or synthesize its original sources"))return;
   const result=await call(indexEndpoint("dossier"),{...body,allow_hosted:true});
   await indexDashboard(false);
   if(result.state==="cached"){await dossierDetail(result.cache.job_id);field("status").textContent="Dossier reused without inference.";}
