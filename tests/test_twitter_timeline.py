@@ -11,6 +11,8 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 from urllib.parse import parse_qs,urlsplit
+from urllib.error import HTTPError
+from docsrc.acquisition.network import ProviderResponseError
 
 from docsrc.acquisition.dispatch import produce, url_profile
 from docsrc.acquisition.tweet_timeline import author_handle,fetch_page
@@ -81,6 +83,41 @@ class TimelineTest(unittest.TestCase):
                         b'{"code":200,"results":{}}'):
             with self.assertRaises(ValueError):
                 fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,cursor="same",get=lambda *_:payload)
+
+    def test_provider_page_count_is_hint_not_hard_limit(self):
+        payload=page(node(42),node(43),node(44),bottom="older")
+        found=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,count=1,get=lambda *_:payload)
+        self.assertEqual(found.scanned,3)
+        self.assertEqual([item.identity.external_id for item in found.items],["42","43","44"])
+        self.assertEqual(found.next_cursor,"older")
+        with self.assertRaisesRegex(ProviderResponseError,"returned 3 statuses; page item budget is 2"):
+            fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,count=1,max_page_items=2,get=lambda *_:payload)
+
+    def test_manual_timeline_failure_reports_provider_reason_and_keeps_cursor(self):
+        cases=[
+            (HTTPError("https://api.fxtwitter.com",404,"private provider body",None,None),"HTTP 404"),
+            (HTTPError("https://api.fxtwitter.com",429,"private provider body",None,None),"rate limited"),
+            (HTTPError("https://api.fxtwitter.com",503,"private provider body",None,None),"HTTP 503"),
+            (b"not-json","not valid JSON"),
+            (b'{"code":200,"results":[]}',"lacks a bottom cursor"),
+            (page({**node(42),"created_at":"not-a-date"}),"row 1: timeline status has no verified creation time"),
+        ]
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            for outcome,expected in cases:
+                with self.subTest(expected=expected):
+                    def get(*args,**kwargs):
+                        if isinstance(outcome,Exception):
+                            raise outcome
+                        return outcome
+                    with patch("docsrc.acquisition.tweet_timeline.live_http",side_effect=get):
+                        report=save_authors(lib,LOCAL_OWNER,"reference",("https://x.com/fixture",),
+                            since=BEGIN.isoformat(),until=NOW.isoformat(),cursor="current")["authors"][0]
+                    self.assertIn(expected,report["error"])
+                    self.assertNotIn("private provider body",report["error"])
+                    self.assertEqual(report["pages"],0)
+                    self.assertEqual(report["next_cursor"],"current")
+                    self.assertEqual(lib.list(LOCAL_OWNER),[])
 
     def test_focal_only_no_refetch_media_types_and_per_file_limits(self):
         post=node(42,media={"photos":[{"url":PHOTO}],"videos":[{"url":VIDEO}]})
