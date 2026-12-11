@@ -99,7 +99,7 @@ const assert = require("node:assert/strict");
     await page.locator("#ops").filter({hasText:"Recovery status"}).waitFor();
     assert.equal(await page.locator("#ops pre").count(),0);
     await page.getByRole("button",{name:"Capture",exact:true}).click();
-    await page.locator("#content").fill("A staged browser input\n\n**Bold evidence** and *emphasis*.\n\n- First item\n- Second item\n\n> Quoted source\n\n<script>preview_marker()</script>\n\n![Remote image](https://example.invalid/preview.png)");
+    await page.locator("#content").fill("A staged browser input");
     await page.locator("#handling").selectOption("stage");
     await page.locator("#confidence").selectOption("low");
     const reason="<script>private_marker()</script>\nA second line";
@@ -188,12 +188,7 @@ const assert = require("node:assert/strict");
     assert.ok(!(await sourcePreview.textContent()).includes("docsrc_source_id"));
     assert.ok(!(await sourcePreview.textContent()).startsWith("---"));
     assert.equal(await sourcePreview.getAttribute("contenteditable"),null);
-    await sourcePreview.locator("strong").filter({hasText:"Bold evidence"}).waitFor();
-    await sourcePreview.locator("em").filter({hasText:"emphasis"}).waitFor();
-    assert.equal(await sourcePreview.locator("li").count(),2);
-    assert.equal(await sourcePreview.locator("blockquote").count(),1);
     assert.equal(await sourcePreview.locator("script,img").count(),0);
-    assert.ok((await sourcePreview.textContent()).includes("<script>preview_marker()</script>"));
     assert.equal(await sourcePreview.evaluate(el=>getComputedStyle(el).overflowY),"visible");
     assert.equal(await page.locator("#index-run-status").isVisible(),false);
     await page.getByRole("button",{name:"Collapse all sources",exact:true}).click();
@@ -295,6 +290,30 @@ const assert = require("node:assert/strict");
     await page.locator("#status").filter({hasText:/Receipt .*saved/}).waitFor();
     assert.equal(cli("--collection","biology","library","list").length,1);
     assert.equal(cli("--collection","reference","library","list").length,0);
+    // The capture producer intentionally escapes supplied plain text.
+    // Use a real Markdown document to qualify formatting in the preview.
+    const markdownFixture=path.join(root,"preview.md");
+    fs.writeFileSync(markdownFixture,"---\ntitle: Markdown preview fixture\n---\n\n**Bold evidence** and *emphasis*.\n\n- First item\n- Second item\n\n> Quoted source\n\n<script>preview_marker()</script>\n\n![Remote image](https://example.invalid/preview.png)\n");
+    cli("--collection","biology","add",markdownFixture,"--profile","document","--tag","markdown-preview-test");
+    const markdownBatch=cli("--collection","biology","index","prepare","--model","codex","--tag","markdown-preview-test","--max-documents","1");
+    assert.equal(markdownBatch.payload.documents.length,1);
+    fs.writeFileSync(responseFile,JSON.stringify({response:{new_topics:[
+      {path:"markdown-evidence",label:"Markdown evidence",description:"Fixture scope",aliases:[]}],
+      documents:markdownBatch.payload.documents.map(d=>({version_id:d.version_id,topics:["markdown-evidence"],summary:"Synthetic Markdown summary."}))},
+      input_tokens:10,output_tokens:10,cost:null}));
+    assert.equal(cli("--collection","biology","index","complete",markdownBatch.batch.id,"--expect-installation",markdownBatch.installation_id,
+      "--response",responseFile).state,"succeeded");
+    cli("--collection","biology","index","publish");
+    await page.getByRole("button",{name:"Indexing & research",exact:true}).click();
+    await page.locator('[data-index-tab="index-review-view"]').click();
+    const rendered=page.locator("#semantic-review-documents .rendered-markdown");
+    await rendered.locator("strong").filter({hasText:"Bold evidence"}).waitFor();
+    await rendered.locator("em").filter({hasText:"emphasis"}).waitFor();
+    assert.equal(await rendered.locator("li").count(),2);
+    assert.equal(await rendered.locator("blockquote").count(),1);
+    assert.equal(await rendered.locator("script,img").count(),0);
+    assert.ok((await rendered.textContent()).includes("<script>preview_marker()</script>"));
+    assert.ok(!(await rendered.textContent()).includes("docsrc_source_id"));
     await page.locator("#collection-select").selectOption("reference");
     await page.locator('#collection-select option[value="reference"]:checked').waitFor({state:"attached"});
     await page.getByRole("button",{name:"Library",exact:true}).click();
