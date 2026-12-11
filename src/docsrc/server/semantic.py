@@ -46,7 +46,9 @@ class BatchInput(ModelInput,ScopeInput):
 
 
 class BuildInput(BatchInput):
-    # Null explicitly selects every currently matching unindexed version.
+    # Null document limit captures all currently matching unindexed versions.
+    # The independent optional call budget includes section-only batches.
+    max_sources: int|None=Field(default=None,ge=1,le=2147483647)
     max_batches: int|None=Field(default=1,ge=1,le=100)
 
 
@@ -178,7 +180,8 @@ def start(worker,actor,collection: str,kind: str,m: ModelInput) -> dict:
     parse_model(m.model)
     options={"max_input_tokens":m.max_input_tokens,"max_output_tokens":m.max_output_tokens}
     if kind=="classify":
-        options.update(selection=m.selection(),max_documents=m.max_documents,max_batches=m.max_batches)
+        options.update(selection=m.selection(),max_documents=m.max_documents,max_batches=m.max_batches,
+                       max_sources=m.max_sources)
     elif kind=="dossier":
         options.update(topic=m.topic,author=m.author)
     return worker.start_manual(actor,collection,kind,m.model,**options)

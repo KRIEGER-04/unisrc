@@ -847,7 +847,7 @@ field("index-author-pick").onchange=()=>{
 };
 field("index-check-scope").onclick=report(()=>checkIndexScope());
 function runReason(reason){
-  return ({scope_exhausted:"No more eligible source versions from this run.",batch_limit:"Batch limit reached.",
+  return ({scope_exhausted:"All selected document versions classified.",snapshot_changed:"Some selected versions changed, were withdrawn or were indexed elsewhere.",batch_limit:"Model-call limit reached.",
     operator_stop:"Stopped at your request.",operator_cancelled:"Current batch cancelled; no further batches will start.",
     source_changed:"A source changed during indexing.",blocked_sources:"Remaining sources need attention (section or input limits).",
     provider_error:"Model request failed.",invalid_response:"Model response failed validation.",publication_failed:"Classification committed, but note publication needs attention.",
@@ -861,7 +861,7 @@ function renderManualRun(s){
   const run=s.manual_run,active=run&&["running","stopping"].includes(run.state);
   badge(head,active?run.state:s.running_job?"running":run?.state||"idle",active?"accent":run?.state==="failed"?"danger":run?.state==="blocked"?"warn":run?.state==="completed"?"good":"neutral");
   if(run){
-    quietText(left,run.model+" · "+(run.max_batches===null?"All matching source versions":run.max_batches+" batch limit"));
+    quietText(left,run.model+" · "+formatNumber(run.selected)+" selected documents"+(run.max_batches===null?"":" · "+run.max_batches+" model-call limit"));
     meter(panel,"Sources indexed by this run",run.indexed,run.selected);
     quietText(panel,formatNumber(run.completed_batches)+" completed · "+formatNumber(run.attempted_batches)+" attempted batches"+
       (run.max_batches===null?"":" / "+run.max_batches)+
@@ -880,7 +880,7 @@ function renderManualRun(s){
   }
   if(s.publication_intents)badge(panel,"Unfinished publication requires recovery","warn");
   quietText(panel,s.views.enabled?(s.views.complete?"Generated views enabled.":"Generated views require refresh."):"Generated views disabled.");
-  field("index-build").disabled=!!(active||s.running_job||s.schedule?.enabled);
+  field("index-build").disabled=!!(runSubmitting||active||s.running_job||s.schedule?.enabled);
   field("index-build-all").disabled=field("index-build").disabled;
   if(s.schedule?.enabled)quietText(panel,"Pause recurring indexing to start a manual run.");
 }
@@ -1245,22 +1245,36 @@ field("index-schedule-config").onsubmit=report(async()=>{
     max_batches_per_day:numberOf("index-daily"),allow_hosted:false});
   await indexDashboard(true);field("status").textContent="Paused indexing schedule saved.";
 });
+let runSubmitting=false;
 async function runIndex(all){
-  if(!field("index-config").reportValidity())return;
-  const body=batchOptions(),scope=await checkIndexScope();
-  if(scope.catalog_missing||!scope.unindexed){
-    field("status").textContent=scope.catalog_missing?"Reconcile missing catalog projections first.":
-      !scope.matched?"No sources match the selected authors and tags.":"All matching sources are already indexed.";
-    return;
+  if(runSubmitting||!field("index-config").reportValidity())return;
+  const max_sources=all||!field("index-total-documents").value?null:numberOf("index-total-documents");
+  const max_batches=field("index-batches").value?numberOf("index-batches"):null;
+  if(!all&&max_sources===null&&max_batches===null)
+    throw Error("Enter a total document limit or maximum model calls, or choose Run all.");
+  runSubmitting=true;
+  field("index-build").disabled=true;field("index-build-all").disabled=true;
+  try{
+    const body=batchOptions(),scope=await checkIndexScope();
+    if(scope.catalog_missing||!scope.unindexed){
+      field("status").textContent=scope.catalog_missing?"Reconcile missing catalog projections first.":
+        !scope.matched?"No sources match the selected authors and tags.":"All matching sources are already indexed.";
+      return;
+    }
+    const target=max_sources===null?scope.unindexed:Math.min(max_sources,scope.unindexed);
+    const desc="Index "+(max_sources===null?"all ":"up to ")+formatNumber(target)+" currently matching unindexed documents"+
+      " in batches of up to "+body.max_documents+(max_batches===null?"":" (at most "+max_batches+" model calls)")+
+      ". Long documents may require multiple calls.";
+    if(!confirmHosted(body.model,desc))return;
+    const result=await call(indexEndpoint("build"),{...body,max_sources,max_batches,allow_hosted:true});
+    await indexDashboard(false);
+    field("status").textContent=result.state==="idle"?
+      (result.reason==="no_matching_sources"?"No matching sources.":"All matching sources already indexed."):
+      result.state==="running"?"Indexing run started. You may reload or close this page.":runReason(result.reason);
+  }finally{
+    runSubmitting=false;
+    if(indexState)renderManualRun(indexState);
   }
-  const max_batches=all?null:numberOf("index-batches");
-  const desc=all?"Index all "+scope.unindexed+" currently matching unindexed sources":
-    "Index up to "+max_batches+" batches of "+body.max_documents+" documents ("+scope.unindexed+" unindexed sources match)";
-  if(!confirmHosted(body.model,desc))return;
-  const result=await call(indexEndpoint("build"),{...body,max_batches,allow_hosted:true});await indexDashboard(false);
-  field("status").textContent=result.state==="idle"?
-    (result.reason==="no_matching_sources"?"No matching sources.":"All matching sources already indexed."):
-    result.state==="running"?"Indexing run started. You may reload or close this page.":runReason(result.reason);
 }
 field("index-build").onclick=report(()=>runIndex(false));
 field("index-build-all").onclick=report(()=>runIndex(true));

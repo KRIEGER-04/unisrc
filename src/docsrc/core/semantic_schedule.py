@@ -230,7 +230,7 @@ class Scheduler:
         if prepared["batch"] is None:
             blocked=bool(prepared["oversized"] or prepared["scan_limited"])
             state="blocked" if blocked else "completed"
-            reason="blocked_sources" if blocked else "scope_exhausted"
+            reason="blocked_sources" if blocked else "snapshot_changed"
             report=self._report_manual(run,state,reason)
             return {**report,"oversized":prepared["oversized"],"scan_limited":prepared["scan_limited"]}
         run.attempted+=1
@@ -256,7 +256,7 @@ class Scheduler:
     def start_manual(self, actor: Actor, collection: str, kind: str, model: str, *,
                      max_input_tokens: int, max_output_tokens: int, max_documents: int=64,
                      selection: Selection=Selection(),topic: str|None=None,author: str|None=None,
-                     max_batches: int|None=1) -> dict:
+                     max_batches: int|None=1,max_sources: int|None=None) -> dict:
         """Explicit owner-triggered job; shares the one service inference worker."""
         from . import semantic_consolidation as consolidation,semantic_dossiers as dossiers
         actor.require(collection,save=True)
@@ -280,7 +280,7 @@ class Scheduler:
             configured=status(self.db,actor,collection)
             if configured and configured["enabled"]:
                 raise Conflict("pause recurring indexing before starting a manual run")
-            scope=Catalog(self.library).indexing_scope(actor,selection,collection,snapshot=True)
+            scope=Catalog(self.library).indexing_scope(actor,selection,collection,snapshot=True,max_sources=max_sources)
             if scope["catalog_missing"]:
                 raise CoreError("reconcile missing catalog projections before indexing")
             versions=set(scope.pop("versions"))

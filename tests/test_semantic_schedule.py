@@ -132,6 +132,28 @@ class SchedulerTest(unittest.TestCase):
             self.assertNotIn("Funding analysis later",str(self.calls))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_manual_exact_document_limit_is_independent_of_batch_size(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            for key in ("one","two","three","four","five"):
+                self.save(lib,key)
+            worker=self.worker(lib)
+            started=worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",
+                max_input_tokens=40000,max_output_tokens=1024,max_documents=2,
+                selection=Selection(author=("HF",)),max_sources=3,max_batches=None)
+            self.assertEqual(started["selected"],3)
+            self.assertEqual(started["scope"]["unindexed"],5)
+            self.finish(worker)
+            self.assertTrue(worker.tick())
+            self.finish(worker)
+            report=worker.manual_status(LOCAL_OWNER,"reference")
+            self.assertEqual(report["state"],"completed")
+            self.assertEqual(report["indexed"],3)
+            self.assertEqual(report["attempted_batches"],2)
+            self.assertEqual([len(p["documents"]) for p in self.calls],[2,1])
+            self.assertFalse(worker.tick())
+            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["unindexed"],2)
+
     def test_manual_batch_limit_and_stop(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

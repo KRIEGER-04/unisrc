@@ -86,7 +86,7 @@
 <div id="index-progress" class="index-metrics"></div>
 <div class="toolbar"><button id="index-publish" type="button">Retry note publication</button><button id="index-views" type="button">Enable / refresh topic views</button></div>
 <div class="research-grid build-grid">
-<section class="card"><h3>Run indexing</h3><p class="muted">Choose the sources, then run a fixed number of batches or finish the current selection.</p>
+<section class="card"><h3>Run indexing</h3><p class="muted">Choose the sources, then index a limited number of documents or finish the current selection.</p>
 <form id="index-config">
 <fieldset class="index-scope-fields"><legend>Source selection</legend>
 <label>Authors <textarea id="index-authors" rows="2" maxlength="4096" placeholder="Exact author keys, one per line"></textarea></label>
@@ -100,9 +100,10 @@
 <label>Input token limit <input id="index-input" type="number" min="4000" max="100000" value="40000" required></label>
 <label>Output token limit <input id="index-output" type="number" min="1024" max="16384" value="16384" required></label>
 <label>Documents per batch <input id="index-documents" type="number" min="1" max="128" value="64" required></label>
-<label>Batch limit for this run <input id="index-batches" type="number" min="1" max="100" value="1" required></label>
-<div class="toolbar"><button id="index-build" type="button" class="primary">Run indexing</button><button id="index-build-all" type="button">Run all matching sources</button></div>
-<p class="muted index-run-help">Documents per batch controls each model request. Batch limit controls the number of requests in this run. Long documents may use several requests. Run all uses the current unindexed selection, not future captures.</p>
+<label>Total documents (limited run) <input id="index-total-documents" type="number" min="1" max="2147483647" value="20" placeholder="No document limit"></label>
+<label>Maximum model calls (optional) <input id="index-batches" type="number" min="1" max="100" placeholder="No call limit"></label>
+<div class="toolbar"><button id="index-build" type="button" class="primary">Run limited</button><button id="index-build-all" type="button">Run all matching sources</button></div>
+<p class="muted index-run-help">Documents per batch controls each request. Run limited uses your total document limit. Run all ignores that limit and selects every currently unindexed matching version. Both respect the optional call limit; long documents can require several requests.</p>
 </form>
 <p class="muted">Use provider credentials in the server process environment. Manual runs stop at the chosen limit or when the selection is exhausted, and are independent of the daily recurring limit.</p>
 </section>

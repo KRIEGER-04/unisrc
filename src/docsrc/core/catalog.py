@@ -244,7 +244,7 @@ class Catalog:
         return {**dict(row),"unindexed":row["sources"]-row["indexed"]}
 
     def indexing_scope(self, actor: Actor, selection: Selection, collection: str = "reference",
-                       *, snapshot: bool = False) -> dict:
+                       *, snapshot: bool = False, max_sources: int | None = None) -> dict:
         """Exact indexing selection (not research coverage's pre-topic denominator).
 
         Optionally capture only the currently eligible version IDs for a finite
@@ -253,6 +253,8 @@ class Catalog:
         actor.require(collection)
         if selection.topics:
             raise ValueError("indexing selection does not support topic filters")
+        if max_sources is not None and (not snapshot or type(max_sources) is not int or not 1<=max_sources<=2147483647):
+            raise ValueError("invalid run document limit")
         conditions,args=self._scope(selection,collection)
         source_sql=""" FROM sources s JOIN versions v ON v.id=s.current_version_id
             JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
@@ -265,7 +267,8 @@ class Catalog:
                 "catalog_missing":self.missing_count(actor,collection)}
         if snapshot:
             result["versions"]=tuple(r[0] for r in self.db.execute(
-                "SELECT v.id"+source_sql+" AND sc.source_id IS NULL ORDER BY v.accepted_at DESC,s.id",args))
+                "SELECT v.id"+source_sql+" AND sc.source_id IS NULL ORDER BY v.accepted_at DESC,s.id LIMIT ?",
+                (*args,max_sources if max_sources is not None else -1)))
         return result
 
     def rows(self, actor: Actor, selection: Selection, collection: str = "reference",
