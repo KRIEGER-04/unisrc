@@ -19,6 +19,22 @@ def configure(parser, filters) -> None:
     actions = parser.add_subparsers(dest="index_action", required=True)
     actions.add_parser("status")
     actions.add_parser("topics")
+    listing=actions.add_parser("dossiers",help="list cached synthesis provenance and freshness")
+    listing.add_argument("--limit",type=int,default=100)
+    listing.add_argument("--offset",type=int,default=0)
+    dossier=actions.add_parser("dossier",help="generate or reuse an exact-source-set thematic synthesis")
+    prep_dossier=actions.add_parser("prepare-dossier",help="claim a bounded dossier model job")
+    for p in (dossier,prep_dossier):
+        p.add_argument("topic")
+        p.add_argument("--author",help="exact author key or handle; otherwise collection-wide")
+        p.add_argument("--model",required=True)
+        p.add_argument("--max-input-tokens",type=int,default=100000)
+        p.add_argument("--max-output-tokens",type=int,default=8192)
+    dossier.add_argument("--allow-hosted",required=True,action="store_true")
+    finish_dossier=actions.add_parser("complete-dossier",help="validate and cache a dossier synthesis")
+    finish_dossier.add_argument("job_id")
+    finish_dossier.add_argument("--expect-installation",required=True)
+    finish_dossier.add_argument("--response",type=Path,required=True)
     scheduled=actions.add_parser("schedule",help="configure a paused automatic indexing schedule")
     filters(scheduled)
     scheduled.add_argument("--all",action="store_true",help="explicitly include all accepted sources")
@@ -84,6 +100,12 @@ def execute(library, actor, args, selection):
     if action == "topics":
         revision, taxonomy = reg.taxonomy(actor, collection)
         return {"revision": revision, "items": [asdict(t) for t in sorted(taxonomy.by_id.values(), key=lambda t: t.path)]}
+    from .core import semantic_dossiers as dossiers
+    if action=="dossiers":
+        return dossiers.status(library,actor,collection,limit=args.limit,offset=args.offset)
+    if action=="prepare-dossier":
+        return dossiers.prepare(library,actor,collection,args.topic,args.author,args.model,
+            max_input_tokens=args.max_input_tokens,max_output_tokens=args.max_output_tokens)
     from .core import semantic_schedule as schedule
     if action=="schedule":
         return schedule.configure(library.db,actor,collection,args.revision,selection(args),args.model,
@@ -106,8 +128,10 @@ def execute(library, actor, args, selection):
     if action == "prepare":
         return pipeline.prepare(library, actor, collection, selection(args), args.model,
                                 max_input_tokens=args.max_input_tokens, max_documents=args.max_documents)
-    if action in {"complete","complete-consolidation"}:
+    if action in {"complete","complete-consolidation","complete-dossier"}:
         envelope = decode_json(read_regular(args.response.expanduser().absolute(), MAX_RESPONSE + 65536))
+        if action=="complete-dossier":
+            return dossiers.complete(library,actor,collection,args.job_id,envelope)
         if action=="complete-consolidation":
             return consolidation.complete(library,actor,collection,args.job_id,envelope)
         return pipeline.complete(library, actor, collection, args.job_id, envelope)
@@ -231,3 +255,32 @@ def run_consolidation(args, *, invoke=_invoke, provider=infer) -> dict:
         path.write_text(json.dumps(asdict(result),ensure_ascii=False,allow_nan=False),encoding="utf-8")
         path.chmod(0o600)
         return invoke(state,collection,["complete-consolidation",job_id,*fence,"--response",str(path)])
+
+
+def run_dossier(args, *, invoke=_invoke, provider=infer) -> dict:
+    """A cache hit is entirely local; a miss authorizes one bounded hosted call."""
+    from .core.semantic_dossiers import SYSTEM as DOSSIER_SYSTEM
+    if not args.allow_hosted or args.destination is not None:
+        raise CoreError("dossier generation requires explicit local owner consent")
+    state=args.installation.expanduser().absolute()
+    command=["prepare-dossier",args.topic,"--model",args.model,
+             "--max-input-tokens",str(args.max_input_tokens),"--max-output-tokens",str(args.max_output_tokens)]
+    if args.author is not None:
+        command.extend(["--author",args.author])
+    prepared=invoke(state,args.collection,command)
+    if prepared["state"]=="cached":
+        return prepared
+    collection=prepared["collection"]
+    job_id=prepared["job_id"]
+    fence=["--expect-installation",prepared["installation_id"]]
+    try:
+        key_for(args.model)
+        result=provider(args.model,DOSSIER_SYSTEM,prepared["payload"],max_output_tokens=args.max_output_tokens)
+    except CoreError:
+        invoke(state,collection,["fail",job_id,*fence,"--code","provider_error"])
+        return {"state":"failed","job_id":job_id,"error_code":"provider_error"}
+    with tempfile.TemporaryDirectory(prefix="docsrc-dossier-") as folder:
+        path=Path(folder)/"result.json"
+        path.write_text(json.dumps(asdict(result),ensure_ascii=False,allow_nan=False),encoding="utf-8")
+        path.chmod(0o600)
+        return invoke(state,collection,["complete-dossier",job_id,*fence,"--response",str(path)])

@@ -18,7 +18,7 @@ Optional per-collection library organization, independent of admission classific
 3a. Indexing (implemented CLI foundation): explicitly authorized text-only OpenAI or OpenRouter API calls, bounded batches that discover topics and summarize together, exact current-version selection, validation and atomic addition of new topics and assignments. No model tools or direct vault access. Incremental runs select only unindexed current versions, record reported usage/cost, never retry an uncertain call, and publish native tags separately. The invoking CLI performs inference without the writer lock, using the existing local CLI/socket for prepare/complete/publish. Oversized sources are processed in resumable contiguous sections; only fully covered sources receive document-level tags and a final synthesis. A Codex CLI adapter is deferred until it can be isolated from the private vault and host files. No live provider qualification yet.
 3b. Taxonomy consolidation (implemented): one explicitly authorized taxonomy-only model job proposes conservative equivalent-topic merges; proposals are stored for digest-confirmed review, preserve surviving stable IDs and aliases, and atomically remap both document and section memberships. No rereading source text, no reclassification, and no downstream deliveries. Stale proposals cannot apply. Remaining indexing: selective reclassification and reuse across metadata-only source revisions. Automatic incremental scheduling is opt-in and persisted per collection (3c). Do not trigger indexing on enrichment.
 4a. Local retrieval (implemented): exact topic ID/path/label/alias filters with descendant expansion, native topic tags, deterministic taxonomy phrase/definition matching, FTS5 summary and source-text union, deduplicated candidate sources with per-signal match flags. Once a scope is indexed, query exports read only candidate files; original source excerpts are ranked with semantic section matches prioritized and a source-diversity first pass. Report coverage before topic filters, verify accepted bytes and preserve source-version citations. With no semantic indexing, preserve lexical export fallback. No query-time inference. Owner HTTP search accepts topic filters. 4b. Remote retrieval (implemented): a distinct collection-scoped reader credential and pinned read-only destination support the same search and corpus export core. Capture credentials cannot read; reader credentials cannot capture, stage, manage the service or use delivery. The typed HTTP research API also accepts owner sessions for future dashboard use. No remote checkpoints, arbitrary output paths or attachment downloads. Dashboard controls remain outstanding.
-5a. Thematic navigation (implemented): extend the existing generated-file manifest; collection views/topics/ and existing authors/<author-slug>/topics/ contain linked summaries, dates, counts, descriptions and exact version IDs, with descendant membership and deduplication. Existing doc library views enables them. Semantic publication refreshes only topic pages; unchanged files are not rewritten. Before a source revision, withdrawal or deletion, affected manifested pages are removed even if their taxonomy membership is stale. Checkpoints preserve ownership; transferred collections can regenerate derived pages. Optional on-demand cited LLM synthesis and cache freshness remain outstanding (5b).
+5a. Thematic navigation (implemented): extend the existing generated-file manifest; collection views/topics/ and existing authors/<author-slug>/topics/ contain linked summaries, dates, counts, descriptions and exact version IDs, with descendant membership and deduplication. Existing doc library views enables them. Semantic publication refreshes only topic pages; unchanged files are not rewritten. Before a source revision, withdrawal or deletion, affected manifested pages are removed even if their taxonomy membership is stale. Checkpoints preserve ownership; transferred collections can regenerate derived pages. 5b. Cached on-demand synthesis (implemented): exact topic/author scope, topic definition/descendant digest, accepted source version and artifact digest set, prompt digest, model and token limits fence the latest synthesis. A cache hit uses no inference. Pure source additions retain a visibly outdated synthesis; changed evidence or topic definitions hide the old synthesis until refreshed. Withdrawal/deletion purge every cached result whose input provenance includes that source, and existing view invalidation removes the rendered copy. Model output is structured, with only exact supplied source version citations accepted.
 6. Dashboard: index and research section, per-collection and per-author progress (indexed/pending/failed/outdated), taxonomy, configured model, token/cost data when reported, build/pause/retry/refresh, corpus export and dossier generation.
 
 ## Manual indexing workflow (development branch)
@@ -119,8 +119,21 @@ not an additional source registry. No new model inference is required.
 Successful semantic publication and consolidation refresh topic pages; source
 lifecycle operations invalidate affected pages before changing evidence visibility.
 Only changed owned files are rewritten; edited or untracked files are never
-overwritten. Use doc library views for explicit repair/rebuild. Optional
-cross-source LLM synthesis will be implemented separately.
+overwritten. Use doc library views for explicit repair/rebuild. Cross-source synthesis is optional and generated on demand:
+
+    doc --collection finance index dossier monetary/dollar-liquidity --author @haremfinacer --model openai:MODEL --allow-hosted
+    doc --collection finance index dossiers
+
+Omit --author for a collection-wide synthesis. The CLI returns cited JSON and
+updates enabled topic views. The latest successful synthesis for each scope is
+cached; a matching model, token limits, prompt, taxonomy scope and exact source
+set reuse it without a hosted request (even without a provider key). New relevant
+classified sources make it stale. Changes to previously used versions or topic
+definitions hide it; withdrawal/deletion purge it. Original verified source
+text, never earlier summaries or syntheses, is sent on a miss. A single bounded
+request covers at most 1,000 sources and 100,000 estimated input tokens; larger
+dossiers fail explicitly rather than truncate. Index coverage refers to known
+classified sources; unindexed sources may later expand the dossier.
 
 ## Acceptance
 

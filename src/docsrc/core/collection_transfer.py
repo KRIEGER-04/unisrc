@@ -48,7 +48,7 @@ DIRECT = (
     "capture_requests", "connector_instances", "delivery_events",
     "consumer_subscriptions", "consumer_deliveries",
     "semantic_taxonomies", "semantic_topics", "semantic_jobs", "semantic_job_items",
-    "semantic_taxonomy_proposals", "semantic_schedules",
+    "semantic_taxonomy_proposals", "semantic_schedules", "semantic_dossier_runs",
     "semantic_classifications", "semantic_topic_assignments", "semantic_sections", "semantic_section_topics",
     "semantic_note_projections", "semantic_note_intents",
 )

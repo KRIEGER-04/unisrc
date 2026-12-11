@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS semantic_jobs (
     id TEXT NOT NULL,
     taxonomy_revision INTEGER NOT NULL CHECK (taxonomy_revision > 0),
     model TEXT NOT NULL,
-    kind TEXT NOT NULL DEFAULT 'classify' CHECK (kind IN ('classify','consolidate')),
+    kind TEXT NOT NULL DEFAULT 'classify' CHECK (kind IN ('classify','consolidate','dossier')),
     state TEXT NOT NULL CHECK (state IN ('running','succeeded','failed','cancelled')),
     created_at TEXT NOT NULL,
     finished_at TEXT,
@@ -180,6 +180,28 @@ CREATE TABLE IF NOT EXISTS semantic_job_items (
     FOREIGN KEY (source_id,version_id) REFERENCES versions(source_id,id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS semantic_jobs_by_source ON semantic_job_items(collection,source_id,job_id);
+
+
+-- Dossier provenance uses the exact input versions in semantic_job_items.
+-- Only the latest completed synthesis per topic/author scope is retained.
+CREATE TABLE IF NOT EXISTS semantic_dossier_runs (
+    collection TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    topic_id TEXT NOT NULL,
+    author_key TEXT NOT NULL,
+    topic_digest TEXT NOT NULL,
+    member_digest TEXT NOT NULL,
+    prompt_digest TEXT NOT NULL,
+    max_input_tokens INTEGER NOT NULL CHECK (max_input_tokens BETWEEN 4000 AND 100000),
+    max_output_tokens INTEGER NOT NULL CHECK (max_output_tokens BETWEEN 1024 AND 16384),
+    source_count INTEGER NOT NULL CHECK (source_count BETWEEN 1 AND 1000),
+    result TEXT,
+    PRIMARY KEY (collection,job_id),
+    FOREIGN KEY (collection,job_id) REFERENCES semantic_jobs(collection,id) ON DELETE CASCADE,
+    FOREIGN KEY (collection,topic_id) REFERENCES semantic_topics(collection,id) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS semantic_dossier_latest
+    ON semantic_dossier_runs(collection,topic_id,author_key) WHERE result IS NOT NULL;
 
 -- Completed ranges are local semantic derivatives, not delivery artifacts.
 CREATE TABLE IF NOT EXISTS semantic_sections (
@@ -291,6 +313,10 @@ BEGIN
     WHERE collection=NEW.collection AND state='running' AND id IN (
         SELECT job_id FROM semantic_job_items WHERE collection=NEW.collection AND source_id=NEW.id
     );
+    -- Withdrawn/deleted evidence may not survive inside a cached synthesis,
+    -- even if the source was not directly cited or had since been revised.
+    DELETE FROM semantic_dossier_runs WHERE collection=NEW.collection AND NEW.visibility<>'active'
+    AND job_id IN (SELECT job_id FROM semantic_job_items WHERE collection=NEW.collection AND source_id=NEW.id);
     DELETE FROM semantic_sections WHERE collection=NEW.collection AND source_id=NEW.id;
     DELETE FROM semantic_classifications WHERE collection=NEW.collection AND source_id=NEW.id;
 END;

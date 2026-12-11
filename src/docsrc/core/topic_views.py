@@ -71,7 +71,7 @@ def render(library, collection: str) -> dict[str, bytes]:
     # One row per active classified source; no repeated source body in the
     # projection. Incomplete section-only results are not document summaries.
     rows = library.db.execute("""SELECT s.id AS source_id,v.id AS version_id,
-        v.metadata,c.date_key,sc.summary,a.path AS accepted_path
+        v.metadata,c.date_key,sc.summary,a.path AS accepted_path,a.sha256 AS markdown_sha256
         FROM semantic_classifications sc JOIN sources s
         ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.source_id,sc.version_id)
         JOIN versions v ON v.id=sc.version_id
@@ -146,6 +146,8 @@ def render(library, collection: str) -> dict[str, bytes]:
         return (collection_root(collection) if key is None else
                 PurePosixPath(collection)/"authors"/_slug(key)/"topics")
 
+    from .semantic_dossiers import cache_rows,render_cached,topic_digest
+    caches=cache_rows(library.db,collection)
     per_scope: dict[str | None,list[tuple[object,str,int]]] = defaultdict(list)
     for (key,tid),members in sorted(groups.items(),key=lambda pair:(pair[0][0] is not None,pair[0][0] or "",taxonomy.by_id[pair[0][1]].path)):
         topic=taxonomy.by_id[tid]
@@ -155,8 +157,9 @@ def render(library, collection: str) -> dict[str, bytes]:
                "**Topic:** "+markdown_text(topic.tag),
                markdown_text(topic.description),
                f"**Sources:** {len(members)} (including descendant topics)",
-               "Document summaries are generated semantic metadata, not primary evidence. Follow the source links for verification.",
-               "## Sources"]
+               "Document summaries are generated semantic metadata, not primary evidence. Follow the source links for verification."]
+        lines.extend(render_cached(library.db,caches.get((key or "",tid)),topic_digest(taxonomy,tid),members,path))
+        lines.append("## Sources")
         for row in members:
             lines.extend([
                 "<!-- docsrc-source: "+row["source_id"]+" "+row["version_id"]+" -->",
