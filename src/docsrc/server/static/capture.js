@@ -1394,10 +1394,30 @@ function renderJobFailure(parent,value,{showId=true}={}){
     quietText(block,"No further diagnostic was retained. Use a synthetic provider check before retrying.");
   if(showId&&(value.id||value.job_id))quietText(block,"Job: "+(value.id||value.job_id)).classList.add("job-identifier");
 }
+function elapsedLabel(seconds){
+  if(seconds==null||!Number.isFinite(seconds)||seconds<0)return "—";
+  if(seconds<1)return seconds.toLocaleString(undefined,{maximumFractionDigits:2})+" s";
+  const total=Math.floor(seconds),hours=Math.floor(total/3600),minutes=Math.floor(total%3600/60),secs=total%60;
+  return (hours?hours+"h ":"")+(minutes||hours?minutes+"m ":"")+secs+"s";
+}
+function rateLabel(rate){
+  return rate==null||!Number.isFinite(rate)?"—":rate.toLocaleString(undefined,{maximumFractionDigits:2});
+}
+function usageLabel(tokens,measured,total){
+  return tokens==null?"Not reported":formatNumber(tokens)+(measured<total?" ("+measured+"/"+total+" batches)":"");
+}
+function runMetrics(parent,items){
+  const box=append(parent,"div","");box.className="count-strip throughput-metrics";
+  for(const [label,value] of items){
+    const metric=append(box,"div","");append(metric,"strong",value);append(metric,"span",label);
+  }
+}
 function renderJobTable(panel,jobs){
-  const headers=["Kind","Model","State","Started","Input / output","Error details"];
-  const rows=jobs.map(j=>[j.kind,j.model,j.state,shortDate(j.created_at),
-    (j.input_tokens??"—")+" / "+(j.output_tokens??"—"),"—"]);
+  const headers=["Kind","Model","State","Started","Elapsed","Indexed","Docs/min","Input / output","Error details"];
+  const rows=jobs.map(j=>[j.section_mode==="section"?"Section":j.section_mode==="final"?"Final synthesis":humanLabel(j.kind),j.model,j.state,shortDate(j.created_at),
+    elapsedLabel(j.elapsed_seconds),j.kind==="classify"&&j.state==="succeeded"?formatNumber(j.indexed_count):"—",
+    rateLabel(j.documents_per_minute),
+    (j.input_tokens==null?"—":formatNumber(j.input_tokens))+" / "+(j.output_tokens==null?"—":formatNumber(j.output_tokens)),"—"]);
   indexTable(panel,headers,rows);
   panel.querySelectorAll("tbody tr").forEach((row,i)=>{
     const job=jobs[i],cell=row.lastElementChild;
@@ -1405,25 +1425,48 @@ function renderJobTable(panel,jobs){
     cell.replaceChildren();renderJobFailure(cell,job);
   });
 }
+function renderRecentThroughput(s){
+  const panel=field("index-throughput");panel.replaceChildren();
+  const stats=s.recent_throughput||[];
+  panel.hidden=!stats.length;
+  if(!stats.length)return;
+  append(panel,"h3","Recent batch throughput");
+  quietText(panel,"Weighted rate for successful classification batches in the 20 most recent jobs, grouped by model. Excludes idle time and failed calls; section-only batches count as time, not documents.");
+  const table=append(panel,"div","");table.className="table-scroll";
+  indexTable(table,["Model","Batches","Indexed","Batch time","Mean batch","Docs/min"],
+    stats.map(m=>[m.model,formatNumber(m.batches),formatNumber(m.indexed),elapsedLabel(m.elapsed_seconds),
+      elapsedLabel(m.average_batch_seconds),rateLabel(m.documents_per_minute)]));
+}
 function renderManualRun(s){
   const panel=field("index-run-status");panel.replaceChildren();
-  const run=s.manual_run,active=run&&["running","stopping"].includes(run.state);
+  const latest=s.manual_run,active=latest&&["running","stopping"].includes(latest.state);
   field("index-build").disabled=!!(runSubmitting||active||s.running_job||s.schedule?.enabled);
   field("index-build-all").disabled=field("index-build").disabled;
-  // A completed run is visible in job history and the index counts, not
-  // a permanent activity card. Failures/recovery still need attention.
-  const actionable=run&&["failed","blocked"].includes(run.state)&&activeIndexTab==="index-build-view";
-  panel.hidden=!(active||s.running_job||s.publication_intents||actionable);
+  const run=active||(!s.running_job&&activeIndexTab==="index-build-view")?latest:null;
+  // Keep the completed run on the build tab, not above the review workspace.
+  panel.hidden=!(run||s.running_job||s.publication_intents);
   if(panel.hidden)return;
   const head=append(panel,"div","");head.className="section-heading";
-  const left=append(head,"div","");append(left,"h3","Indexing activity");
+  const left=append(head,"div","");append(left,"h3",run&&!active?"Last indexing run":"Indexing activity");
   badge(head,active?run.state:s.running_job?"running":run?.state||"idle",active?"accent":run?.state==="failed"?"danger":run?.state==="blocked"?"warn":run?.state==="completed"?"good":"neutral");
   if(run){
     quietText(left,run.model+" · "+formatNumber(run.selected)+" selected documents"+(run.max_batches===null?"":" · "+run.max_batches+" model-call limit"));
     meter(panel,"Sources indexed by this run",run.indexed,run.selected);
+    const metrics=[
+      ["Elapsed (whole run)",elapsedLabel(run.elapsed_seconds)],
+      ["Documents / minute",rateLabel(run.documents_per_minute)],
+      ["Input tokens (reported)",usageLabel(run.input_tokens,run.input_measured_batches,run.completed_batches)],
+      ["Output tokens (reported)",usageLabel(run.output_tokens,run.output_measured_batches,run.completed_batches)]
+    ];
+    if(run.estimated_remaining_seconds!=null)metrics.push(["Estimated remaining",elapsedLabel(run.estimated_remaining_seconds)]);
+    runMetrics(panel,metrics);
     quietText(panel,formatNumber(run.completed_batches)+" completed · "+formatNumber(run.attempted_batches)+" attempted batches"+
       (run.max_batches===null?"":" / "+run.max_batches)+
+      (run.section_batches?" · "+formatNumber(run.section_batches)+" section-only batches":"")+
       (run.job_id?" · Processing current batch":run.state==="running"?" · Preparing next batch":""));
+    quietText(panel,"Whole-run rate includes preparation, inference, writer settlement and publication. Token totals cover reported usage of successful batches only."+
+      (run.estimated_remaining_seconds!=null?" Estimated remaining time assumes the current average rate.":""));
+    if(!active&&run.finished_at)quietText(panel,"Finished "+shortDate(run.finished_at));
     if(run.reason){
       const failedJob=run.last_job_id&&s.recent_jobs.find(j=>j.id===run.last_job_id&&j.state==="failed");
       if(run.state==="failed"||run.state==="blocked")
@@ -1435,7 +1478,10 @@ function renderManualRun(s){
     },"quiet").disabled=run.stop_requested;
   }else quietText(left,s.running_job?"A semantic job is running.":"No manual run in progress.");
   if(s.running_job){
+    const job=s.recent_jobs.find(j=>j.id===s.running_job.id);
     quietText(panel,humanLabel(s.running_job.kind)+" · "+s.running_job.model+" · "+shortDate(s.running_job.created_at));
+    if(job)runMetrics(panel,[["Current batch elapsed",elapsedLabel(job.elapsed_seconds)],
+      ["Sources in batch",job.source_count==null?"—":formatNumber(job.source_count)]]);
     button(panel,"Cancel current job",async()=>{
       if(!await confirmInline("Cancel this job's result? A request already sent may still incur charges.","Cancel job"))return;
       await call(indexEndpoint("cancel"),{job_id:s.running_job.id});await indexDashboard(false);
@@ -1488,6 +1534,7 @@ async function indexStatus() {
   if(s.catalog_missing)badge(progress,s.catalog_missing+" catalog sources require reconciliation","warn");
   const count=field("review-nav-count");count.hidden=!s.pending_review_documents;count.textContent=formatNumber(s.pending_review_documents);
   renderManualRun(s);
+  renderRecentThroughput(s);
   const config=field("index-schedule");config.replaceChildren();
   if(s.schedule){
     const q=s.schedule;

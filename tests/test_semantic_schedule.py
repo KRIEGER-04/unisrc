@@ -56,7 +56,8 @@ class SchedulerTest(unittest.TestCase):
             for d in payload["documents"]]},100,20,None)
 
     def worker(self,lib,provider=None):
-        return schedules.Scheduler(lib,provider=provider or self.provider,clock=lambda:self.now)
+        return schedules.Scheduler(lib,provider=provider or self.provider,clock=lambda:self.now,
+                                   elapsed_clock=lambda:self.now.timestamp())
 
     def finish(self,worker):
         worker.flight.result.result(timeout=5)
@@ -112,18 +113,37 @@ class SchedulerTest(unittest.TestCase):
                 selection=Selection(author=("HF",)),max_batches=None)
             self.assertEqual(started["selected"],3)
             self.assertEqual(started["state"],"running")
+            self.assertEqual(started["elapsed_seconds"],0)
+            self.assertIsNone(started["input_tokens"])
             self.save(lib,"later")
+            self.now+=timedelta(seconds=15)
+            live=worker.manual_status(LOCAL_OWNER,"reference")
+            self.assertEqual(live["elapsed_seconds"],15)
+            self.assertEqual(live["documents_per_minute"],0)
+            self.assertIsNone(live["estimated_remaining_seconds"])
             for n in range(3):
+                self.now+=timedelta(seconds=15 if n==0 else 30)
                 self.finish(worker)
                 report=worker.manual_status(LOCAL_OWNER,"reference")
                 self.assertEqual(report["indexed"],n+1)
                 self.assertEqual(report["completed_batches"],n+1)
+                self.assertEqual(report["elapsed_seconds"],30*(n+1))
+                self.assertEqual(report["documents_per_minute"],2)
+                self.assertEqual(report["input_tokens"],100*(n+1))
+                self.assertEqual(report["output_tokens"],20*(n+1))
+                self.assertEqual(report["input_measured_batches"],n+1)
+                self.assertEqual(report["output_measured_batches"],n+1)
+                self.assertEqual(report["section_batches"],0)
+                self.assertEqual(report["estimated_remaining_seconds"],30*(2-n) if n<2 else None)
                 if n<2:
                     self.assertEqual(report["state"],"running")
                     self.assertTrue(worker.tick())
             report=worker.manual_status(LOCAL_OWNER,"reference")
             self.assertEqual(report["state"],"completed")
             self.assertEqual(report["reason"],"scope_exhausted")
+            self.assertIsNotNone(report["finished_at"])
+            self.now+=timedelta(seconds=60)
+            self.assertEqual(worker.manual_status(LOCAL_OWNER,"reference"),report)
             self.assertEqual(len(self.calls),3)
             self.assertFalse(worker.tick())
             self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["pending_review_documents"],3)
@@ -131,6 +151,27 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(self.calls[1]["topics"][0]["approval"],"provisional")
             self.assertNotIn("Funding analysis later",str(self.calls))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_recent_throughput_counts_only_completed_documents(self):
+        from docsrc.core.semantic_diagnostics import recent_throughput, _elapsed_seconds
+        # Different batch sizes and long-document sections must be weighted
+        # by duration, not averaged as individual rates.
+        jobs=[
+            {"kind":"classify","state":"succeeded","model":"a","elapsed_seconds":30,"indexed_count":2,"section_mode":None},
+            {"kind":"classify","state":"succeeded","model":"a","elapsed_seconds":60,"indexed_count":0,"section_mode":"section"},
+            {"kind":"classify","state":"succeeded","model":"a","elapsed_seconds":30,"indexed_count":1,"section_mode":"final"},
+            {"kind":"classify","state":"failed","model":"a","elapsed_seconds":60,"indexed_count":0,"section_mode":None},
+            {"kind":"classify","state":"running","model":"a","elapsed_seconds":90,"indexed_count":0,"section_mode":None},
+            {"kind":"classify","state":"succeeded","model":"b","elapsed_seconds":10,"indexed_count":1,"section_mode":None},
+            {"kind":"classify","state":"succeeded","model":"a","elapsed_seconds":0,"indexed_count":1,"section_mode":None},
+            {"kind":"dossier","state":"succeeded","model":"a","elapsed_seconds":120,"indexed_count":None,"section_mode":None},
+        ]
+        stats={r["model"]:r for r in recent_throughput(jobs)}
+        self.assertEqual(stats["a"],{"model":"a","batches":3,"indexed":3,"section_batches":1,
+            "elapsed_seconds":120,"documents_per_minute":1.5,"average_batch_seconds":40})
+        self.assertEqual(stats["b"]["documents_per_minute"],6)
+        self.assertEqual(_elapsed_seconds("2026-01-01T11:59:30Z",None,self.now),30)
+        self.assertIsNone(_elapsed_seconds("2026-01-01T12:00:01Z",None,self.now))
 
     def test_manual_exact_document_limit_is_independent_of_batch_size(self):
         with open_installation(self.state) as (i,db):

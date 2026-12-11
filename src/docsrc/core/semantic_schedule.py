@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 from threading import Thread
+from time import monotonic
 from uuid import uuid4
 
 from .catalog import Catalog,Selection
@@ -152,9 +153,16 @@ class ManualRun:
     max_documents: int
     max_input_tokens: int
     max_output_tokens: int
+    started_at: str
+    started_monotonic: float
     attempted: int = 0
     completed: int = 0
     indexed: int = 0
+    section_batches: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    input_measured_batches: int = 0
+    output_measured_batches: int = 0
     job_id: str | None = None
     last_job_id: str | None = None
     stop_requested: bool = False
@@ -178,32 +186,57 @@ def _infer(future: Future, provider, model: str, payload: dict, max_output_token
 
 
 class Scheduler:
-    def __init__(self, library, *, provider=infer, clock=_now):
+    def __init__(self, library, *, provider=infer, clock=_now, elapsed_clock=monotonic):
         self.library = library
         self.db = library.db
         self.provider = provider
         self.clock = clock
+        self.elapsed_clock = elapsed_clock
         self.flight: Flight | None = None
         self.manual_run: ManualRun | None = None
         # Replace whole public snapshots under the writer. HTTP snapshot
         # readers may copy these dictionaries, but never touch the writer DB.
         self._manual_reports: dict[str,dict] = {}
 
+    def _manual_snapshot(self, report: dict) -> dict:
+        # HTTP readers never access the writer connection or mutable ManualRun.
+        # Only the monotonic clock advances between published batch reports.
+        value=dict(report)
+        started=value.pop("_started_monotonic")
+        active=value["state"] in {"running","stopping"}
+        elapsed=max(0.0,self.elapsed_clock()-started) if active else value["elapsed_seconds"]
+        value["elapsed_seconds"]=round(elapsed,3)
+        value["documents_per_minute"]=round(60*value["indexed"]/elapsed,3) if elapsed>0 else None
+        value["estimated_remaining_seconds"]=None
+        # With a call limit or requested stop, the full scope may not complete.
+        if (active and value["state"]=="running" and value["max_batches"] is None
+                and 0<value["indexed"]<value["selected"] and elapsed>0):
+            value["estimated_remaining_seconds"]=round(elapsed*(value["selected"]-value["indexed"])/value["indexed"],1)
+        return value
+
     def manual_status(self, actor: Actor, collection: str) -> dict | None:
         actor.require(collection)
         report=self._manual_reports.get(collection)
-        return dict(report) if report is not None else None
+        return self._manual_snapshot(report) if report is not None else None
 
     def _report_manual(self, run: ManualRun, state: str, reason: str | None=None, *, detail: dict | None=None) -> dict:
+        active=state in {"running","stopping"}
         report={"run_id":run.id,"state":state,"reason":reason,"model":run.model,
                 "selected":run.selected,"indexed":run.indexed,"attempted_batches":run.attempted,
-                "completed_batches":run.completed,"max_batches":run.max_batches,
+                "completed_batches":run.completed,"section_batches":run.section_batches,"max_batches":run.max_batches,
                 "max_documents":run.max_documents,"job_id":run.job_id,"last_job_id":run.last_job_id,
+                "started_at":run.started_at,"finished_at":None if active else _stamp(self.clock()),
+                "_started_monotonic":run.started_monotonic,
+                "elapsed_seconds":max(0.0,self.elapsed_clock()-run.started_monotonic),
+                "input_tokens":run.input_tokens if run.input_measured_batches else None,
+                "output_tokens":run.output_tokens if run.output_measured_batches else None,
+                "input_measured_batches":run.input_measured_batches,
+                "output_measured_batches":run.output_measured_batches,
                 "stop_requested":run.stop_requested,**diagnostics.sanitize(detail)}
         self._manual_reports[run.collection]=report
-        if state not in {"running","stopping"}:
+        if not active:
             self.manual_run=None
-        return dict(report)
+        return self._manual_snapshot(report)
 
     def stop_manual(self, actor: Actor, collection: str, run_id: str) -> dict:
         _write(self.db,actor,collection)
@@ -287,6 +320,7 @@ class Scheduler:
             configured=status(self.db,actor,collection)
             if configured and configured["enabled"]:
                 raise Conflict("pause recurring indexing before starting a manual run")
+            started_at,started_monotonic=_stamp(self.clock()),self.elapsed_clock()
             scope=Catalog(self.library).indexing_scope(actor,selection,collection,snapshot=True,max_sources=max_sources)
             if scope["catalog_missing"]:
                 raise CoreError("reconcile missing catalog projections before indexing")
@@ -295,7 +329,7 @@ class Scheduler:
                 return {"state":"idle","reason":"no_matching_sources" if not scope["matched"] else "already_indexed",
                         "scope":scope,"oversized":[],"scan_limited":False}
             run=ManualRun(uuid4().hex,collection,model,selection,versions,len(versions),max_batches,
-                          max_documents,max_input_tokens,max_output_tokens)
+                          max_documents,max_input_tokens,max_output_tokens,started_at,started_monotonic)
             self.manual_run=run
             return {**self._next_manual(run,actor),"scope":scope}
         elif kind=="consolidate":
@@ -375,7 +409,7 @@ class Scheduler:
         if run is None:
             return
         run.job_id=None
-        settled=self.db.execute("SELECT state,error_code FROM semantic_jobs WHERE collection=? AND id=?",
+        settled=self.db.execute("SELECT state,error_code,input_tokens,output_tokens FROM semantic_jobs WHERE collection=? AND id=?",
                                (flight.collection,flight.job_id)).fetchone()
         if settled is None or settled["state"]!="succeeded":
             self._report_manual(run,"failed",settled["error_code"] if settled else "interrupted",
@@ -383,6 +417,13 @@ class Scheduler:
             return
         run.completed+=1
         run.indexed+=indexed
+        run.section_batches+=int(indexed==0)
+        if settled["input_tokens"] is not None:
+            run.input_tokens+=settled["input_tokens"]
+            run.input_measured_batches+=1
+        if settled["output_tokens"] is not None:
+            run.output_tokens+=settled["output_tokens"]
+            run.output_measured_batches+=1
         # Section-only batches are successful paid attempts, but their
         # source version stays in the finite plan until final classification.
         if indexed:

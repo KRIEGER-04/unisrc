@@ -255,6 +255,8 @@ const assert = require("node:assert/strict");
       "--code","provider_error","--diagnostic",JSON.stringify({provider_detail:"codex_rate_limit",provider_exit_status:1}));
     await page.locator('[data-index-tab="index-history-view"]').click();
     await page.locator("#index-history").filter({hasText:"Codex reported a quota or rate limit."}).waitFor();
+    assert.equal(await page.locator("#index-history th").filter({hasText:"Docs/min"}).count(),1);
+    assert.equal(await page.locator("#index-history th").filter({hasText:"Elapsed"}).count(),1);
     assert.ok((await page.locator("#index-history").textContent()).includes(failedBatch.batch.id));
     await page.locator('[data-index-tab="index-review-view"]').click();
     const batch=cli("index","prepare","--model","codex","--max-documents","1");

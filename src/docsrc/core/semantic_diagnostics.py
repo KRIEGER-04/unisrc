@@ -6,6 +6,7 @@ authority for job identity/state. Never retain raw provider or source text.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -155,17 +156,63 @@ def record(library,collection: str,job_id: str,detail: object) -> None:
         logging.getLogger(__name__).warning("Could not retain semantic job diagnostics")
 
 
+def _elapsed_seconds(start: str, end: str | None, now: datetime) -> float | None:
+    """Registry wall time to settlement, not provider generation time."""
+    try:
+        seconds=((datetime.fromisoformat(end) if end else now)-datetime.fromisoformat(start)).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return round(seconds,3) if seconds>=0 else None
+
+
+def recent_throughput(jobs: list[dict]) -> list[dict]:
+    """Weighted rate across recent successful classification batches, by model.
+
+    Counts use retained registry job items, not the current classification
+    projection. A section-only batch consumes time but indexes zero sources.
+    """
+    models={}
+    for job in jobs:
+        if job["kind"]!="classify" or job["state"]!="succeeded":
+            continue
+        elapsed=job["elapsed_seconds"]
+        if elapsed is None or elapsed<=0:
+            continue
+        model=job["model"]
+        stats=models.setdefault(model,{"model":model,"batches":0,"indexed":0,"section_batches":0,"elapsed_seconds":0.0})
+        stats["batches"]+=1
+        stats["indexed"]+=job["indexed_count"]
+        stats["section_batches"]+=int(job["section_mode"]=="section")
+        stats["elapsed_seconds"]+=elapsed
+    for stats in models.values():
+        elapsed=stats["elapsed_seconds"]
+        stats["documents_per_minute"]=round(60*stats["indexed"]/elapsed,3)
+        stats["elapsed_seconds"]=round(elapsed,3)
+        stats["average_batch_seconds"]=round(elapsed/stats["batches"],3)
+    return list(models.values())
+
+
 def recent_jobs(library,actor,collection: str,*,limit: int=20) -> list[dict]:
     actor.require(collection)
     if not actor.can_manage_identity:
         raise CoreError("semantic diagnostics require owner access")
     details=_read(library,collection)
     items=[]
+    now=datetime.now(timezone.utc)
     for row in library.db.execute("""SELECT j.id,j.kind,j.model,j.state,j.created_at,j.finished_at,
         j.input_tokens,j.output_tokens,j.cost,j.error_code,
-        (SELECT count(*) FROM semantic_job_items i WHERE i.collection=j.collection AND i.job_id=j.id) AS source_count
+        (SELECT count(*) FROM semantic_job_items i WHERE i.collection=j.collection AND i.job_id=j.id) AS source_count,
+        (SELECT p.mode FROM semantic_sections p WHERE p.collection=j.collection AND p.job_id=j.id) AS section_mode
         FROM semantic_jobs j WHERE j.collection=? ORDER BY j.created_at DESC,j.id LIMIT ?""",(collection,limit)):
         value=dict(row)
+        elapsed=_elapsed_seconds(value["created_at"],value["finished_at"],now)
+        value["elapsed_seconds"]=elapsed
+        count=None
+        if value["kind"]=="classify":
+            count=(value["source_count"] if value["state"]=="succeeded" and value["section_mode"]!="section" else 0)
+        value["indexed_count"]=count
+        value["documents_per_minute"]=(round(60*count/elapsed,3)
+            if count is not None and value["state"]=="succeeded" and elapsed is not None and elapsed>0 else None)
         extra=details.get(value["id"])
         if extra and value["state"]=="failed" and extra["error_code"]==value["error_code"]:
             value.update(extra["detail"])
