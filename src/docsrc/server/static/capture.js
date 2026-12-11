@@ -334,7 +334,7 @@ field("obsidian-clear").onclick=report(()=>{
   localStorage.removeItem(obsidianKey());loadObsidianRouting();
 });
 async function settings() {
-  const controls=field("staging-limits").querySelectorAll("input,button");
+  const controls=field("staging-limits").querySelectorAll("input,select,button");
   for(const control of controls)control.disabled=true;
   const [data,index]=await Promise.all([call("/api/v2/settings"),call(indexEndpoint("status"))]);
   loadObsidianRouting();
@@ -345,6 +345,7 @@ async function settings() {
     ["Authentication",humanLabel(data.authentication)],["Private LAN HTTP",data.lan_http]]);
   field("max-items").value=String(data.staging.max_items);
   field("max-bytes").value=String(data.staging.max_bytes);
+  field("staging-overflow").value=data.staging.overflow_policy||"reject";
   for(const control of controls)control.disabled=false;
   field("tag-vocabulary").replaceChildren();tagList(field("tag-vocabulary"),data.tag_vocabulary);
   const panel=field("credentials");panel.replaceChildren();
@@ -363,7 +364,8 @@ async function settings() {
   if(!data.credentials.length)emptyState(panel,"No credentials configured.");
 }
 field("staging-limits").onsubmit=report(async()=>{
-  await call("/api/v2/settings/staging-limits",{max_items:Number(field("max-items").value),max_bytes:Number(field("max-bytes").value)});
+  await call("/api/v2/settings/staging-limits",{max_items:Number(field("max-items").value),
+    max_bytes:Number(field("max-bytes").value),overflow_policy:field("staging-overflow").value});
   await settings();field("status").textContent="Staging limits saved.";
 });
 field("tag-form").onsubmit=report(async()=>{
@@ -710,7 +712,9 @@ function receiptPresentation(receipt){
     return {title:"In staging",detail:"Open staging to acquire or review the input.",tone:"neutral",busy:false};
   }
   if(item.reference_state==="withdrawn")return {title:"Withdrawn",detail:"Normal library access was withdrawn.",tone:"neutral",busy:false};
-  if(item.processing_state==="dismissed")return {title:"Not saved",detail:humanLabel(item.reason_code||"unavailable"),tone:"neutral",busy:false};
+  if(item.processing_state==="dismissed")return item.reason_code==="capacity_evicted"?
+    {title:"Evicted from staging",detail:"Old inbox content was discarded to make room for a newer capture.",tone:"warn",busy:false}:
+    {title:"Not saved",detail:humanLabel(item.reason_code||"unavailable"),tone:"neutral",busy:false};
   return {title:"Capture not confirmed",detail:item.reason_code?humanLabel(item.reason_code):"Inspect the receipt before retrying.",tone:"danger",busy:false};
 }
 function captureReceiptActions(parent,receipt){
@@ -916,7 +920,8 @@ function awaitingAcquisition(item){
   return item.state==="inbox"&&(item.retrieval==="acquiring"||(item.retrieval==="unacquired"&&item.auto_acquire));
 }
 function stageStatus(panel,item){
-  const stateLabel={inbox:"",filtered:"Set aside",promoting:"Approving",promoted_cleanup:"Approving",promoted:"Approved",discarded:"Discarded",discarding:"Discarding"}[item.state]||"";
+  const stateLabel=item.reason_code==="capacity_evicted"?"Evicted (capacity)":
+    ({inbox:"",filtered:"Set aside",promoting:"Approving",promoted_cleanup:"Approving",promoted:"Approved",discarded:"Discarded",discarding:"Discarding"}[item.state]||"");
   if(stateLabel)badge(panel,stateLabel,item.state==="promoted"?"good":item.state==="filtered"?"neutral":"warn");
   const label=item.retrieval==="unacquired"?(awaitingAcquisition(item)?"Retrieval queued":"Not acquired"):
     item.retrieval==="ready"?(item.state==="filtered"?"Acquired":"Ready for review"):item.retrieval==="acquiring"?"Acquiring":
@@ -972,11 +977,14 @@ async function list(offset=0,refresh=false){
   finally{if(generation===stageGeneration)stageListBusy=false;}
   if(generation!==stageGeneration||activePage!=="staging-page")return;
   stageOffset=offset;stagePending=data.items.some(awaitingAcquisition);
-  const signature=JSON.stringify([stageView,data.items.map(stageKey),data.capacity.items,data.capacity.bytes]);
+  const signature=JSON.stringify([stageView,data.items.map(stageKey),data.capacity.items,data.capacity.bytes,data.capacity.overflow_policy,data.capacity.evicted_count]);
   if(refresh&&signature===stageSignature)return;
   stageSignature=signature;
   field("staging-capacity").textContent=formatNumber(data.capacity.items)+" / "+formatNumber(data.capacity.max_items)+" candidates · "+
-    formatBytes(data.capacity.bytes)+" / "+formatBytes(data.capacity.max_bytes)+(data.capacity.backpressure?" · Capacity limit reached":"");
+    formatBytes(data.capacity.bytes)+" / "+formatBytes(data.capacity.max_bytes)+
+    (data.capacity.overflow_policy==="oldest-first"?" · Oldest-first eviction":" · Reject overflow")+
+    (data.capacity.evicted_count?" · "+formatNumber(data.capacity.evicted_count)+" evicted":"")+
+    (data.capacity.backpressure?" · Capacity limit reached":"");
   const previous=new Map(stageCards),panel=field("results"),rows=[],reopen=[];
   stageCards.clear();
   if(!refresh)selectedStage.clear();

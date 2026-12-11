@@ -12,6 +12,7 @@ import unicodedata
 from typing import TYPE_CHECKING, Any
 
 from docsrc.export.corpus import SX_KINDS, clean_tweet_body, strip_markdown_frontmatter, sx_date, sx_key, sx_meta_authors, sx_terms
+from docsrc.acquisition.tweet_identity import normalize_twitter_author_key
 from .commands import Actor, CoreError, IntegrityError
 from .metadata import normalize_user_tag, normalize_path_tag_component, build_path_tag_trie, tags_from_relpath
 from .models import DocumentPacket
@@ -125,17 +126,20 @@ def make_projection(source_id: str, version_id: str, kind: str, metadata: dict,
                     markdown: bytes, *, tweet_handle: str | None = None) -> Projection:
     key,start,end = date_bounds(metadata.get("published_at"))
     authors: dict[str,str] = {}
-    for label in metadata.get("authors") or []:
-        for author in sx_meta_authors({"authors":[label]}):
-            authors[author] = label
-    if tweet_handle:
-        authors[sx_key(tweet_handle)] = "@" + tweet_handle.lstrip("@")
-        for label in metadata.get("authors") or []:
-            suffix = " (@" + tweet_handle.lstrip("@") + ")"
-            if label.casefold().endswith(suffix.casefold()):
-                display = label[:-len(suffix)].strip()
-                if display:
-                    authors[sx_key(display)] = display
+    labels=metadata.get("authors") or []
+    handle=normalize_twitter_author_key(tweet_handle) if kind=="tweet" else ""
+    if handle:
+        # One verified account, one author key. Display names and the
+        # formatted "Name (@handle)" label are not additional authors.
+        suffix=" (@"+handle+")"
+        label=next((v for v in labels if v.casefold().endswith(suffix)),None)
+        if label is None and len(labels)==1 and sx_key(labels[0])!=handle and "@" not in labels[0]:
+            label=labels[0].strip()+suffix
+        authors[handle]=label or "@"+handle
+    else:
+        for label in labels:
+            for author in sx_meta_authors({"authors":[label]}):
+                authors[author]=label
     tags = tuple(sorted(set(normalize_user_tag(t) for t in metadata.get("tags",[]) if normalize_user_tag(t))))
     body = strip_markdown_frontmatter(markdown.decode("utf-8"))
     if kind == "tweet":
@@ -196,9 +200,24 @@ class Catalog:
         conditions=["s.collection=?","s.visibility='active'"]
         args: list[Any]=[collection]
         if selection.author:
-            conditions.append("EXISTS (SELECT 1 FROM library_authors u WHERE u.source_id=s.id AND u.author_key IN ("+
-                              ",".join("?" for _ in selection.author)+"))")
-            args.extend(selection.author)
+            # Preserve exact display-name and full-label selections for
+            # verified tweet accounts, without making those aliases authors.
+            # Ambiguous display names remain separate account keys.
+            keys=set(selection.author)
+            for row in self.db.execute("""SELECT DISTINCT u.author_key,u.display
+                FROM library_authors u JOIN tweet_match_index t ON t.source_id=u.source_id
+                JOIN library_catalog c ON c.source_id=u.source_id
+                JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
+                WHERE s.collection=? AND s.visibility='active' AND c.kind='tweet' AND u.author_key=t.author_key""",(collection,)):
+                label=row["display"]
+                suffix=" (@"+row["author_key"]+")"
+                aliases={sx_key(label)}
+                if label.casefold().endswith(suffix):
+                    aliases.add(sx_key(label[:-len(suffix)]))
+                if aliases.intersection(selection.author):
+                    keys.add(row["author_key"])
+            conditions.append("EXISTS (SELECT 1 FROM library_authors u WHERE u.source_id=s.id AND u.author_key IN (SELECT value FROM json_each(?)))")
+            args.append(json.dumps(sorted(keys)))
         semantic_tags = self._semantic_tag_filters(selection,collection) if coverage else frozenset()
         for tag in selection.tags:
             # Coverage precedes semantic filters, even when a semantic path

@@ -29,7 +29,7 @@ from docsrc.core.library import Library
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint, sha256
 from docsrc.core.filesystem import verify
 from docsrc.core.prepared import decode_packet,decode_request
-from docsrc.core.staging import Staging
+from docsrc.core.staging import Staging, evicted
 from .auth import AuthorizationError
 
 MAX_REQUEST=2*1024**2
@@ -323,7 +323,8 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
                           disposition="filtered" if state=="filtered" else "staged")
             if state in {"discarded","discarding"}:
                 result.update(processing_state="dismissed",reference_state="not_saved",retention="deleted",
-                              reason_code="discarded",assessment={"confidence":"unassessed"})
+                              reason_code="capacity_evicted" if evicted(db,collection,stage["id"]) else "discarded",
+                              assessment={"confidence":"unassessed"})
                 receipt_args=None
             elif state=="promoted":
                 receipt_args=(stage["promotion_actor"],row["collection"],stage["promotion_id"])

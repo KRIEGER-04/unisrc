@@ -13,14 +13,15 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import tempfile
 from typing import Any, TYPE_CHECKING
 from uuid import uuid4
 
 from docsrc.acquisition.dispatch import acquisition_cache_key, produce, validate_request
 from .acquisition_group import create_group, finish_group, group_row
 from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand, StageReceipt
-from .collections import require_collection_writable
-from .filesystem import checked_dir, fsync_dir, verify, write_new
+from .collections import require_collection_writable, validate_collection_id
+from .filesystem import checked_dir, fsync_dir, verify, write_new, read_regular
 from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, fingerprint
 from .prepared import decode_packet, decode_request, encode_packets, encode_request
 from .retention import require_active, require_identity, require_request, require_cache
@@ -34,6 +35,48 @@ DEFAULT_BYTES = 512 * 1024**2
 INSTALLATION_BYTES = 2 * 1024**3
 FREE_RESERVE = 16 * 1024**2
 TERMINAL = ("promoted", "discarded")
+OVERFLOW_POLICIES = ("reject", "oldest-first")
+EVICTION_ACTOR = "system-stage-eviction"
+
+
+def overflow_policy_path(state: Path, collection: str) -> Path:
+    return state / ("staging-overflow-" + validate_collection_id(collection) + ".json")
+
+
+def overflow_policy(state: Path, collection: str) -> str:
+    path=overflow_policy_path(state,collection)
+    if not os.path.lexists(path):
+        return "reject"
+    try:
+        value=json.loads(read_regular(path,1024))
+    except (ValueError,CoreError,OSError) as exc:
+        raise IntegrityError("invalid staging overflow configuration") from exc
+    if value not in OVERFLOW_POLICIES:
+        raise IntegrityError("invalid staging overflow configuration")
+    return value
+
+
+def _set_overflow_policy(state: Path, collection: str, value: str) -> None:
+    path=overflow_policy_path(state,collection)
+    # A rename publishes the flushed private file atomically.
+    if os.path.lexists(path):
+        overflow_policy(state,collection)
+    fd,name=tempfile.mkstemp(prefix=".staging-overflow-",dir=state)
+    temp=Path(name)
+    try:
+        with os.fdopen(fd,"wb") as stream:
+            stream.write(json.dumps(value).encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp,path)
+        fsync_dir(state)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def evicted(db: sqlite3.Connection, collection: str, candidate_id: str) -> bool:
+    return db.execute("""SELECT 1 FROM review_requests WHERE collection=? AND candidate_id=?
+        AND actor=? AND action='discard'""",(collection,candidate_id,EVICTION_ACTOR)).fetchone() is not None
 
 
 def _json(value: object) -> str:
@@ -76,7 +119,11 @@ class Staging:
                                (collection,)).fetchone()[0]
         total = self.db.execute("SELECT coalesce(sum(byte_size),0) FROM stage_payloads").fetchone()[0]
         free = shutil.disk_usage(self.root).free
+        evictions=self.db.execute("""SELECT count(*) FROM review_requests
+            WHERE collection=? AND actor=? AND action='discard'""",(collection,EVICTION_ACTOR)).fetchone()[0]
         return {"items": count, "bytes": size, "max_items": limits[0] if limits else DEFAULT_ITEMS,
+                "overflow_policy":overflow_policy(self.library.installation.state,collection),
+                "evicted_count":evictions,
                 "max_bytes": limits[1] if limits else DEFAULT_BYTES,
                 "installation_bytes": total, "installation_max_bytes": INSTALLATION_BYTES,
                 "free_bytes": free, "backpressure": count >= (limits[0] if limits else DEFAULT_ITEMS)
@@ -87,7 +134,7 @@ class Staging:
         return self._usage(collection)
 
     def configure_limits(self, actor: Actor, collection: str, *, max_items: int,
-                         max_bytes: int) -> dict:
+                         max_bytes: int, overflow: str | None = None) -> dict:
         self._review_permission(actor, collection)
         actor.require(collection, save=True)
         require_collection_writable(self.db,collection)
@@ -95,21 +142,69 @@ class Staging:
             raise CoreError("staging configuration is not authorized")
         if type(max_items) is not int or type(max_bytes) is not int or not 1 <= max_items <= 10000 or not 1 <= max_bytes <= INSTALLATION_BYTES:
             raise ValueError("invalid staging limits")
+        if overflow is not None and overflow not in OVERFLOW_POLICIES:
+            raise ValueError("invalid staging overflow policy")
+        # Independent collection settings; neither triggers eviction until
+        # a later admission requires room.
+        if overflow is not None:
+            _set_overflow_policy(self.library.installation.state,collection,overflow)
         with self.db:
             self.db.execute("""INSERT INTO staging_limits VALUES (?,?,?)
                 ON CONFLICT(collection) DO UPDATE SET max_items=excluded.max_items,max_bytes=excluded.max_bytes""",
                             (collection, max_items, max_bytes))
         return self.capacity(actor, collection)
 
+    def _capacity_plan(self, collection: str, candidate_id: str, size: int,
+                       new_candidate: bool) -> list:
+        require_collection_writable(self.db,collection)
+        usage=self._usage(collection)
+        message="staging capacity exceeded; review or discard existing candidates"
+        # The new scratch bytes must fit before we discard anything.
+        if usage["free_bytes"] < size+FREE_RESERVE:
+            raise CoreError(message)
+        count_needed=max(0,usage["items"]+int(new_candidate)-usage["max_items"]) if new_candidate else 0
+        bytes_needed=max(0,usage["bytes"]+size-usage["max_bytes"],
+                         usage["installation_bytes"]+size-INSTALLATION_BYTES)
+        if not count_needed and not bytes_needed:
+            return []
+        if usage["overflow_policy"]!="oldest-first" or size>usage["max_bytes"]:
+            raise CoreError(message)
+        # Plan the complete eviction before deleting anything. Protect
+        # set-aside, acquiring, uncertain, promoting and pending review items.
+        victims=[]
+        released=0
+        for row in self.db.execute("""SELECT c.*,
+            (SELECT coalesce(sum(p.byte_size),0) FROM stage_payloads p
+             WHERE p.candidate_id=c.id AND p.collection=c.collection AND p.status='owned') AS reclaim_bytes
+            FROM stage_candidates c WHERE c.collection=? AND c.id<>? AND c.state='inbox'
+            AND c.retrieval IN ('unacquired','ready','failed')
+            AND NOT EXISTS (SELECT 1 FROM review_requests r WHERE r.collection=c.collection
+                AND r.candidate_id=c.id AND r.status='pending')
+            ORDER BY c.created_at,c.id""",(collection,candidate_id)):
+            victims.append(row)
+            released+=row["reclaim_bytes"]
+            if len(victims)>=count_needed and released>=bytes_needed:
+                return victims
+        raise CoreError(message+"; protected candidates cannot be automatically evicted")
+
+    def _evict(self, collection: str, victims: list) -> None:
+        """Caller commits eviction intents together with the verified admission."""
+        require_collection_writable(self.db,collection)
+        for row in victims:
+            changed=self.db.execute("""UPDATE stage_candidates SET revision=revision+1
+                WHERE collection=? AND id=? AND state='inbox' AND revision=?""",
+                (collection,row["id"],row["revision"])).rowcount
+            if changed!=1:
+                raise Conflict("staging eviction plan changed")
+            command=ReviewCommand("evict-"+uuid4().hex,row["id"],row["revision"],"discard")
+            self.db.execute("INSERT INTO review_requests VALUES (?,?,?,?,?,?,'pending')",
+                (EVICTION_ACTOR,collection,command.request_id,fingerprint(asdict(command)),row["id"],"discard"))
+            self._release(row,"discarding")
+
     def _write_payload(self, collection: str, candidate_id: str, plan: dict,
-                       blobs: dict[str, bytes], *, new_candidate: bool = False) -> str:
+                       blobs: dict[str, bytes], *, new_candidate: bool = False) -> tuple[str,list]:
         size = sum(map(len, blobs.values()))
-        usage = self._usage(collection)
-        if (new_candidate and usage["items"] >= usage["max_items"]
-                or usage["bytes"] + size > usage["max_bytes"]
-                or usage["installation_bytes"] + size > INSTALLATION_BYTES
-                or usage["free_bytes"] < size + FREE_RESERVE):
-            raise CoreError("staging capacity exceeded; review or discard existing candidates")
+        victims=self._capacity_plan(collection,candidate_id,size,new_candidate)
         payload_id = uuid4().hex
         directory = self.root / payload_id
         if os.path.lexists(directory):
@@ -124,7 +219,7 @@ class Staging:
         for digest, data in blobs.items():
             write_new(directory / digest, data)
             verify(directory / digest, digest, len(data))
-        return payload_id
+        return payload_id,victims
 
     def _payload(self, row, column: str) -> tuple[Path, dict]:
         payload_id = row[column]
@@ -253,7 +348,7 @@ class Staging:
                                 (*args, binding, command.admission.value, candidate_id))
             return self._receipt(existing, command.request_id)
         candidate_id = uuid4().hex
-        payload_id = self._write_payload(command.collection, candidate_id, plan, blobs, new_candidate=True)
+        payload_id,victims = self._write_payload(command.collection, candidate_id, plan, blobs, new_candidate=True)
         now = _now()
         with self.db:
             self.db.execute("UPDATE stage_payloads SET status='owned' WHERE id=? AND status='writing'", (payload_id,))
@@ -264,6 +359,9 @@ class Staging:
                  payload_id if retrieval == "ready" else None, _json(baseline) if baseline is not None else None, now, now))
             self.db.execute("INSERT INTO stage_requests VALUES (?,?,?,?,?,?)",
                             (*args, binding, command.admission.value, candidate_id))
+            self._evict(command.collection,victims)
+        if victims:
+            self._cleanup()
         return self._receipt(self._row(command.collection, candidate_id), command.request_id)
 
     def retain_failed(self, actor: Actor, collection: str, request_id: str,
@@ -298,6 +396,8 @@ class Staging:
         result = {"candidate_id": row["id"], "state": row["state"], "retrieval": row["retrieval"],
                   "revision": row["revision"], "created_at": row["created_at"], "updated_at": row["updated_at"]}
         if row["state"] in ("discarded", "discarding", "promoted", "promoted_cleanup"):
+            if row["state"] in ("discarded","discarding") and evicted(self.db,row["collection"],row["id"]):
+                result["reason_code"]="capacity_evicted"
             if row["state"] == "promoted":
                 result["outputs"] = [dict(r) for r in self.db.execute("""SELECT r.version_id,v.source_id
                     FROM acquisition_requests a JOIN requests r ON (r.actor,r.collection,r.id)=(a.actor,a.collection,a.id)
@@ -495,7 +595,7 @@ class Staging:
                     require_cache(self.db, collection, final_key)
                 plan,blobs = encode_packets(packets)
                 baseline = self._baseline(collection,packets)
-                payload_id = self._write_payload(collection,row["id"],{"kind":"packets","packets":plan},blobs)
+                payload_id,victims = self._write_payload(collection,row["id"],{"kind":"packets","packets":plan},blobs)
             except Exception as exc:
                 with self.db:
                     self.db.execute("UPDATE stage_candidates SET retrieval='failed',updated_at=? WHERE id=?",(_now(),row["id"]))
@@ -507,6 +607,9 @@ class Staging:
                 self.db.execute("""UPDATE stage_candidates SET prepared_payload=?,baseline=?,retrieval='ready',updated_at=?
                     WHERE id=?""",(payload_id,_json(baseline),_now(),row["id"]))
                 self.db.execute("UPDATE review_requests SET status='done' WHERE actor=? AND collection=? AND id=?",args)
+                self._evict(collection,victims)
+            if victims:
+                self._cleanup()
         return self._receipt(self._row(collection,row["id"]),command.request_id)
 
     def bulk(self, actor: Actor, commands: tuple[ReviewCommand,...],

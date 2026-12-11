@@ -194,6 +194,39 @@ class CatalogExportTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ExportOptions(selection,query="mitochondria",checkpoint="invalid")
 
+    def test_verified_tweet_author_has_one_key_and_display_alias(self):
+        from docsrc.core.catalog import make_projection, write_projection
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            def tweet(key, label, handle):
+                match={"status_id":key,"author_key":handle,"timestamp_minute":None,
+                       "timestamp_date":None,"text":"Synthetic tweet "+key}
+                value=DocumentPacket(SourceIdentity("tweet_status",key),
+                    DocumentMetadata("Tweet by "+label,authors=(label,),published_at="2026-01-01",
+                                     source_url="https://x.com/"+handle+"/status/"+key),
+                    ("Synthetic tweet "+key).encode(),
+                    (Artifact("tweet_identity","identity.json","application/json",__import__("json").dumps(match).encode()),),
+                    "partial",Provenance("native-tweet-fetch",datetime.now(timezone.utc)))
+                return self.save(lib,"tweet-"+key,value)
+            first=tweet("101","Display Name (@fixture)","fixture")
+            second=tweet("102","Changed Name (@fixture)","fixture")
+            third=tweet("103","Display Name (@other)","other")
+            catalog=Catalog(lib)
+            rows=catalog.authors(LOCAL_OWNER)["items"]
+            self.assertEqual({r["author_key"]:r["sources"] for r in rows},{"fixture":2,"other":1})
+            self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(author=("@fixture",)))),2)
+            self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(author=("Display Name",)))),3)
+            self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(author=("Changed Name (@fixture)",)))),2)
+            # Repair a previously duplicated derived catalog without changing
+            # accepted versions or invoking any acquisition/classification.
+            with db:
+                db.execute("INSERT INTO library_authors VALUES (?,?,?)",(first.source_id,"display name","Display Name"))
+            self.assertEqual(len(catalog.authors(LOCAL_OWNER)["items"]),3)
+            self.assertEqual(catalog.rebuild(LOCAL_OWNER)["issues"],[])
+            self.assertEqual({r["author_key"]:r["sources"] for r in catalog.authors(LOCAL_OWNER)["items"]},{"fixture":2,"other":1})
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.source_id,version_id=first.version_id),
+                             lib.read_markdown(LOCAL_OWNER,first.source_id))
+
     def test_author_corpus_dated_entries_and_chronology(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

@@ -139,7 +139,7 @@ def _check_quiescent(db: sqlite3.Connection, collection: str) -> list[str]:
     return [message for sql, message in checks if db.execute(sql, (collection,)).fetchone()]
 
 
-def _owned_files(db: sqlite3.Connection, collection: str) -> tuple[list[dict], list[str]]:
+def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]) -> tuple[list[dict], list[str]]:
     entries: dict[tuple[str, str], dict] = {}
     stage_dirs: list[str] = []
 
@@ -198,6 +198,14 @@ def _owned_files(db: sqlite3.Connection, collection: str) -> tuple[list[dict], l
         stage_dirs.append(directory)
         for digest, size in blobs.items():
             add("state", directory + "/" + digest, digest, size)
+    # An explicitly configured staging retention policy is authoritative
+    # collection state, not installation-global configuration.
+    from .staging import overflow_policy, overflow_policy_path
+    policy=overflow_policy_path(roots["state"],collection)
+    if os.path.lexists(policy):
+        overflow_policy(roots["state"],collection)
+        data=read_regular(policy,1024)
+        add("state",policy.name,hashlib.sha256(data).hexdigest(),len(data))
     return [entries[key] for key in sorted(entries)], sorted(stage_dirs)
 
 
@@ -214,7 +222,7 @@ def _verify_files(roots: dict[str, Path], files: list[dict], dirs: list[str]) ->
 
 def _snapshot(db: sqlite3.Connection, collection: str, roots: dict[str, Path]) -> dict:
     tables = _row_manifest(db, collection)
-    files, dirs = _owned_files(db, collection)
+    files, dirs = _owned_files(db, collection, roots)
     _verify_files(roots, files, dirs)
     value = {"collection": collection, "schema_version": SCHEMA_VERSION,
              "tables": tables, "files": files, "stage_directories": dirs}

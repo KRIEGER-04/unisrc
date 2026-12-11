@@ -242,6 +242,8 @@ def parser() -> argparse.ArgumentParser:
     limits = review_actions.add_parser("limits")
     limits.add_argument("--max-items",type=int,required=True)
     limits.add_argument("--max-bytes",type=int,required=True)
+    limits.add_argument("--overflow-policy",choices=("reject","oldest-first"),
+                        help="reject new items or evict oldest eligible inbox candidates; omitted preserves the policy")
     for action in ("acquire","refresh","promote","filter","restore","discard"):
         operation = review_actions.add_parser(action)
         operation.add_argument("candidates",nargs="+",help="one candidate ID with --revision, or explicit ID:REVISION pairs")
@@ -565,7 +567,7 @@ def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> 
     elif action == "capacity":
         emit(staging.capacity(actor,args.collection))
     elif action == "limits":
-        emit(staging.configure_limits(actor,args.collection,max_items=args.max_items,max_bytes=args.max_bytes))
+        emit(staging.configure_limits(actor,args.collection,max_items=args.max_items,max_bytes=args.max_bytes,overflow=args.overflow_policy))
     else:
         root_id = args.request_id or uuid4().hex
         if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}",root_id):

@@ -898,6 +898,26 @@ serve(state,0,authentication="required")
             row=db.execute("SELECT token_digest FROM service_credentials WHERE id=?",(self.owner["credential_id"],)).fetchone()
             self.assertNotEqual(row["token_digest"],self.owner["token"])
 
+    def test_capture_eviction_receipt_and_owner_configuration(self):
+        self.start()
+        self.login()
+        limits=self.owner_call("POST","/api/v2/settings/staging-limits",
+                               {"max_items":1,"max_bytes":1048576,"overflow_policy":"oldest-first"})
+        self.assertEqual(limits["overflow_policy"],"oldest-first")
+        first=envelope("old private staged fixture",handling="stage")
+        second=envelope("new private staged fixture",handling="stage")
+        self.capture_call(first)
+        self.capture_call(second)
+        response=self.capture_call(first)
+        self.assertEqual(response["items"][0]["reason_code"],"capacity_evicted")
+        self.assertEqual(response["items"][0]["reference_state"],"not_saved")
+        self.assertEqual(response["items"][0]["retention"],"deleted")
+        rows=self.owner_call("GET","/api/v2/staging?state=all")
+        self.assertEqual(rows["capacity"]["evicted_count"],1)
+        self.assertEqual(len(rows["items"]),2)
+        self.assertEqual(sum(r.get("reason_code")=="capacity_evicted" for r in rows["items"]),1)
+        self.assertEqual(self.owner_call("GET","/api/v2/library")["items"],[])
+
     def test_capture_replay_exact_bytes_download_and_deletion(self):
         self.start()
         value=envelope("Literal <script>fixture()</script> browser text")

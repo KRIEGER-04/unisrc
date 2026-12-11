@@ -81,7 +81,7 @@ class CollectionTransferTest(unittest.TestCase):
             lib.add_alias(bio, first.source_id, SourceIdentity("fixture", "alias"), "owner evidence", "biology")
             other = lib.save(fin, command("paper", "finance-private-marker", collection="finance"))
             (i.library / "biology" / "untracked.txt").write_text("untracked-private-marker")
-            Staging(lib).configure_limits(bio, "biology", max_items=20, max_bytes=1024**2)
+            Staging(lib).configure_limits(bio, "biology", max_items=20, max_bytes=1024**2, overflow="oldest-first")
             staged = Staging(lib).stage(bio, command("staged", "private staged fixture", admission=AdmissionPolicy.STAGE))
             # A locator-only candidate has an owned empty payload directory.
             empty = Staging(lib).stage(bio, IntakeRequest(
@@ -157,6 +157,7 @@ class CollectionTransferTest(unittest.TestCase):
             self.assertEqual(Catalog(lib).vocabulary(bio, "biology"), ("biology/papers",))
             self.assertEqual(Staging(lib).show(bio, empty.candidate_id, "biology")["retrieval"], "unacquired")
             self.assertEqual(Staging(lib).show(bio, staged.candidate_id, "biology")["state"], "inbox")
+            self.assertEqual(Staging(lib).capacity(bio,"biology")["overflow_policy"],"oldest-first")
             self.assertTrue(Catalog(lib).search(bio, collection="biology", query="updated biological")["items"])
             self.assertEqual(capture_status(lib, old_actor, capture_id), captured)
             with self.assertRaises(Conflict):

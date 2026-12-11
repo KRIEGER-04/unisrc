@@ -177,6 +177,83 @@ class StagingTest(unittest.TestCase):
             another=acquire(lib,LOCAL_OWNER,command("other",packet("second")))
             self.assertEqual(another.status,"staged")
 
+    def test_oldest_first_eviction_protects_deferred_items_and_accepted_library(self):
+        from docsrc.core.collections import create_collection, local_collection_actor
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["overflow_policy"],"reject")
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=3,max_bytes=1024,overflow="oldest-first")
+            saved=lib.save(LOCAL_OWNER,command("accepted",packet("accepted","Accepted original"),AdmissionPolicy.AUTO_SAVE))
+            deferred=stage.stage(LOCAL_OWNER,command("deferred",packet("deferred")))
+            stage.review(LOCAL_OWNER,action("defer",deferred,"filter"))
+            old=stage.stage(LOCAL_OWNER,command("old",packet("old","Old private content")))
+            newer=stage.stage(LOCAL_OWNER,command("newer",packet("newer","Newer private content")))
+            # Timestamp order, not viewing time or ID order, determines eviction.
+            with db:
+                db.execute("UPDATE stage_candidates SET created_at=? WHERE id=?",("2026-01-01T00:00:00Z",old.candidate_id))
+                db.execute("UPDATE stage_candidates SET created_at=? WHERE id=?",("2026-01-02T00:00:00Z",newer.candidate_id))
+            create_collection(db,"other",library=i.library)
+            other_actor=local_collection_actor(db,"other")
+            other=stage.stage(other_actor,command("other",packet("other"),collection="other"))
+            incoming=stage.stage(LOCAL_OWNER,command("incoming",packet("incoming")))
+            summary=stage.show(LOCAL_OWNER,old.candidate_id)
+            self.assertEqual((summary["state"],summary["reason_code"]),("discarded","capacity_evicted"))
+            self.assertEqual(stage.show(LOCAL_OWNER,deferred.candidate_id)["state"],"filtered")
+            self.assertEqual(stage.show(LOCAL_OWNER,newer.candidate_id)["state"],"inbox")
+            self.assertEqual(stage.show(LOCAL_OWNER,incoming.candidate_id)["state"],"inbox")
+            self.assertEqual(stage.show(other_actor,other.candidate_id,"other")["state"],"inbox")
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["items"],3)
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM stage_payloads WHERE candidate_id=?",(old.candidate_id,)).fetchone()[0],0)
+            with self.assertRaises(Conflict):
+                stage.review(LOCAL_OWNER,action("stale",old,"promote"))
+            self.assertEqual(stage.stage(LOCAL_OWNER,command("old",packet("old","Old private content"))).status,"discarded")
+            self.assertIn(b"Accepted original",lib.read_markdown(LOCAL_OWNER,saved.source_id))
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+        with open_installation(self.state) as (i,db):
+            stage=Staging(Library(i,db))
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["overflow_policy"],"oldest-first")
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],1)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=3,max_bytes=1024)
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["overflow_policy"],"oldest-first")
+
+    def test_eviction_requires_complete_capacity_plan_and_verified_write(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=2,max_bytes=20,overflow="oldest-first")
+            old=stage.stage(LOCAL_OWNER,command("old",packet("old","a"*8)))
+            protected=stage.stage(LOCAL_OWNER,command("protected",packet("protected","b"*8)))
+            stage.review(LOCAL_OWNER,action("defer",protected,"filter"))
+            with self.assertRaisesRegex(CoreError,"capacity"):
+                stage.stage(LOCAL_OWNER,command("too-large",packet("large","c"*16)))
+            self.assertEqual(stage.show(LOCAL_OWNER,old.candidate_id)["state"],"inbox")
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],0)
+            with patch("docsrc.core.staging.write_new",side_effect=OSError("fixture write failed")):
+                with self.assertRaises(OSError):
+                    stage.stage(LOCAL_OWNER,command("new",packet("new","c"*8)))
+            self.assertEqual(stage.show(LOCAL_OWNER,old.candidate_id)["state"],"inbox")
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],0)
+            stage.recover()
+            new=stage.stage(LOCAL_OWNER,command("new",packet("new","c"*8)))
+            self.assertEqual(stage.show(LOCAL_OWNER,new.candidate_id)["state"],"inbox")
+            self.assertEqual(stage.show(LOCAL_OWNER,old.candidate_id)["reason_code"],"capacity_evicted")
+            self.assertEqual(stage.show(LOCAL_OWNER,protected.candidate_id)["state"],"filtered")
+            self.assertLessEqual(stage.capacity(LOCAL_OWNER)["bytes"],20)
+
+    def test_acquisition_growth_evicts_other_eligible_candidate_not_itself(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=2,max_bytes=20,overflow="oldest-first")
+            old=stage.stage(LOCAL_OWNER,command("old",packet("old","a"*12)))
+            request=stage.stage(LOCAL_OWNER,command("request",AcquisitionRequest("https://example.org/paper")))
+            with patch("docsrc.core.staging.produce",return_value=packet("new","b"*12)):
+                ready=stage.review(LOCAL_OWNER,action("acquire",request,"acquire"))
+            self.assertEqual(ready.retrieval,"ready")
+            self.assertEqual(stage.show(LOCAL_OWNER,old.candidate_id)["reason_code"],"capacity_evicted")
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["items"],1)
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["bytes"],12)
+
     def test_multi_output_promotion_resumes_and_fences_competing_writes(self):
         values=(packet("one","First frozen output"),packet("two","Second frozen output"))
         with open_installation(self.state) as (i,db):

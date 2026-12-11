@@ -74,6 +74,7 @@ class EmptyInput(Strict):
 class LimitsInput(Strict):
     max_items: int=Field(ge=1,le=10000)
     max_bytes: int=Field(ge=1,le=2*1024**3)
+    overflow_policy: str | None=None
 
 
 class VocabularyInput(Strict):
@@ -694,7 +695,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/settings/staging-limits" and post:
             m=self._model(LimitsInput)
-            self._json(200,Staging(lib).configure_limits(actor,collection,max_items=m.max_items,max_bytes=m.max_bytes))
+            self._json(200,Staging(lib).configure_limits(actor,collection,max_items=m.max_items,max_bytes=m.max_bytes,overflow=m.overflow_policy))
             return
         if path=="/api/v2/settings/tag-vocabulary" and post:
             m=self._model(VocabularyInput)
