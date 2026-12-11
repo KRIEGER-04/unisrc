@@ -60,9 +60,10 @@ class RestrictedCodexTest(unittest.TestCase):
         self.addCleanup(version.stop)
 
     @staticmethod
-    def events(raw, *, output_tokens=17, extra=()):
+    def events(raw, *, output_tokens=17, startup=(), extra=()):
         return ("\n".join(json.dumps(x) for x in (
             {"type": "thread.started", "thread_id": "fixture"},
+            *startup,
             {"type": "turn.started"},
             *extra,
             {"type": "item.completed", "item": {"type": "agent_message", "text": raw.decode()}},
@@ -179,6 +180,54 @@ class RestrictedCodexTest(unittest.TestCase):
                 self.assertEqual(detail["provider_cli_issue"], issue)
                 self.assertEqual(detail.get("provider_cli_setting"), setting)
                 self.assertNotIn("secret-token", str(detail))
+
+    def test_native_fail_closed_advisory(self):
+        # Recorded JSONL shape from both official binaries in CI run 48786026157.
+        raw = b'{"ok":true}'
+        advisory = {"type": "item.completed", "item": {
+            "id": "item_0", "type": "error",
+            "message": ("Code Mode is unavailable because code-mode host is disabled. "
+                        "Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`."),
+        }}
+        for phase in (None, "final_answer"):
+            events = [json.loads(line) for line in self.events(raw, output_tokens=7,
+                                                               startup=(advisory,)).splitlines()]
+            if phase is not None:
+                events[3]["item"]["phase"] = phase
+            stream = ("\n".join(json.dumps(event) for event in events) + "\n").encode()
+            self.assertEqual(cp._decode_events(stream, raw), cp.CodexResult(raw, 42, 7))
+
+        def invalid_startup(item):
+            return self.events(raw, startup=(item,))
+
+        fallback = {**advisory, "item": {**advisory["item"],
+                    "message": advisory["item"]["message"].replace("Code mode will fail closed",
+                                                                 "Falling back to direct tools")}}
+        altered = {**advisory, "item": {**advisory["item"], "message": "fixture-secret"}}
+        command = {"type": "item.started", "item": {"type": "command_execution", "command": "forbidden"}}
+        for stream in (
+            invalid_startup(fallback),
+            invalid_startup(altered),
+            self.events(raw, startup=(advisory, advisory)),
+            self.events(raw, extra=(advisory,)),
+            self.events(raw, startup=(advisory,), extra=(command,)),
+            self.events(raw, startup=(advisory,)).split(b"\n", 1)[1],
+            self.events(raw, startup=(advisory,)) + json.dumps(advisory).encode() + b"\n",
+        ):
+            with self.assertRaises(cp.CodexInvalidResponse):
+                cp._decode_events(stream, raw)
+
+        with patch.object(cp, "run_codex", side_effect=cp.CodexInvalidResponse(
+                "fixture-secret", issue="unexpected_startup_event")):
+            with self.assertRaises(ProviderError) as cm:
+                infer("codex", "Classify", {})
+            detail = cm.exception.detail()
+            self.assertEqual(detail["provider_response_issue"], "unexpected_startup_event")
+            self.assertNotIn("fixture-secret", str(detail))
+        with patch.object(cp, "run_codex", return_value=cp.CodexResult(b"not JSON", 42, 7)):
+            with self.assertRaises(ProviderError) as cm:
+                infer("codex", "Classify", {})
+            self.assertEqual(cm.exception.detail()["provider_response_issue"], "invalid_json")
 
     def test_unknown_native_error_events_still_fail_closed(self):
         raw = b'{"ok":true}'

@@ -31,12 +31,20 @@ class ProviderError(CoreError):
         "codex_output_budget": "Codex reported output usage above the requested budget.",
     }
 
+    _RESPONSE_ISSUES = frozenset({
+        "malformed_event", "event_sequence", "unexpected_startup_event", "unexpected_turn_item",
+        "invalid_agent_message", "unexpected_event", "incomplete_turn", "output_mismatch",
+        "invalid_usage", "invalid_json",
+    })
+
     def __init__(self, message: str, *, detail_code: str | None = None,
-                 cli_issue: str | None = None, cli_setting: str | None = None):
+                 cli_issue: str | None = None, cli_setting: str | None = None,
+                 response_issue: str | None = None):
         super().__init__(message)
         self.detail_code = detail_code if detail_code in self._DETAILS else None
         self.cli_issue = cli_issue
         self.cli_setting = cli_setting
+        self.response_issue = response_issue if response_issue in self._RESPONSE_ISSUES else None
 
     def detail(self) -> dict:
         if self.detail_code is None:
@@ -48,6 +56,8 @@ class ProviderError(CoreError):
             result["provider_cli_issue"] = self.cli_issue
             if self.cli_setting:
                 result["provider_cli_setting"] = self.cli_setting
+        if self.detail_code == "codex_invalid_response" and self.response_issue:
+            result["provider_response_issue"] = self.response_issue
         return result
 
 
@@ -145,8 +155,12 @@ def infer(model: str, system: str, payload: dict, *, max_output_tokens: int = MA
                                 cli_issue=exc.cli_issue, cli_setting=exc.cli_setting) from None
         except CodexUnavailable:
             raise ProviderError("restricted Codex inference failed", detail_code="codex_configuration") from None
-        except (CodexInvalidResponse, ValueError, TypeError, KeyError, UnicodeError):
-            raise ProviderError("restricted Codex inference failed", detail_code="codex_invalid_response") from None
+        except CodexInvalidResponse as exc:
+            raise ProviderError("restricted Codex inference failed", detail_code="codex_invalid_response",
+                                response_issue=exc.issue) from None
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            raise ProviderError("restricted Codex inference failed", detail_code="codex_invalid_response",
+                                response_issue="invalid_json") from None
         except (CoreError, OSError):
             raise ProviderError("restricted Codex inference failed", detail_code="codex_execution_failed") from None
     key = key_for(model)

@@ -27,7 +27,9 @@ class CodexUnavailable(CoreError):
 
 
 class CodexInvalidResponse(CoreError):
-    pass
+    def __init__(self, message: str, *, issue: str = "invalid_json"):
+        self.issue = issue
+        super().__init__(message)
 
 
 class CodexExecutionError(CoreError):
@@ -343,48 +345,83 @@ def codex_config(model: str) -> CodexConfig:
     return CodexConfig(executable, overrides, env)
 
 
+# Both pinned CLI protocol variants emit this advisory as an error item
+# even though disabling the code-mode host is intentional. The upstream
+# take_unavailable_warning() distinguishes fail-closed from direct fallback.
+_CODE_MODE_DISABLED_ADVISORY = (
+    "Code Mode is unavailable because code-mode host is disabled. "
+    "Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`."
+)
+
+
 def _decode_events(events: bytes, raw: bytes) -> CodexResult:
-    """Accept exactly one completed, text-only turn, never a tool transcript."""
-    started = completed = False
+    """Accept exactly one completed text-only turn and one known startup advisory."""
+    thread_started = started = completed = advisory_seen = False
     final = None
     usage = None
+    issue = "malformed_event"
     try:
         for line in events.splitlines():
+            issue = "malformed_event"
             item = json.loads(line)
             kind = item["type"]
+            issue = "event_sequence"
             if completed:
                 raise ValueError()
             if kind == "thread.started":
-                if started:
+                if thread_started or started:
                     raise ValueError()
+                thread_started = True
             elif kind == "turn.started":
-                if started:
+                if not thread_started or started:
                     raise ValueError()
                 started = True
             elif kind in {"item.started", "item.updated", "item.completed"}:
                 event = item["item"]
-                if not started or event["type"] not in {"reasoning", "agent_message"}:
+                if not started:
+                    issue = "unexpected_startup_event"
+                    # Accept precisely the locally generated advisory in its
+                    # observed position. Never accept direct-tool fallback,
+                    # arbitrary warnings, duplicate advisories or in-turn errors.
+                    if (thread_started and not advisory_seen and kind == "item.completed"
+                            and set(item) == {"type", "item"}
+                            and isinstance(event, dict) and set(event) == {"id", "type", "message"}
+                            and isinstance(event["id"], str) and event["id"]
+                            and event["type"] == "error"
+                            and event["message"] == _CODE_MODE_DISABLED_ADVISORY):
+                        advisory_seen = True
+                        continue
+                    raise ValueError()
+                issue = "unexpected_turn_item"
+                if event["type"] not in {"reasoning", "agent_message"}:
                     raise ValueError()
                 if kind == "item.completed" and event["type"] == "agent_message":
+                    issue = "invalid_agent_message"
                     if final is not None or not isinstance(event["text"], str):
                         raise ValueError()
                     final = event["text"]
             elif kind == "turn.completed":
                 if not started:
                     raise ValueError()
+                issue = "invalid_usage"
                 usage = item["usage"]
                 completed = True
             else:
-                # Includes command/file/MCP calls, failures, errors and
-                # unexpected event protocols. No partial output is accepted.
+                issue = "unexpected_event"
                 raise ValueError()
-        if not completed or final is None or raw.decode("utf-8").strip() != final.strip():
+        issue = "incomplete_turn"
+        if not completed or final is None:
             raise ValueError()
+        issue = "output_mismatch"
+        if raw.decode("utf-8").strip() != final.strip():
+            raise ValueError()
+        issue = "invalid_usage"
         counts = (usage["input_tokens"], usage["output_tokens"])
         if any(type(v) is not int or not 0 <= v <= 10**9 for v in counts):
             raise ValueError()
     except (ValueError, KeyError, TypeError, AttributeError, UnicodeError):
-        raise CodexInvalidResponse("Codex did not return one completed tool-free text response") from None
+        raise CodexInvalidResponse("Codex did not return one completed tool-free text response",
+                                   issue=issue) from None
     return CodexResult(raw, *counts)
 
 
