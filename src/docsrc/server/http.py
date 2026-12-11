@@ -28,7 +28,7 @@ from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
 from docsrc.connectors.base import ScheduleDefinition
 from .auth import AuthenticationError,AuthorizationError,Credentials,SESSION_SECONDS
-from .capture import MAX_REQUEST,MAX_IMAGE_REQUEST,capabilities,capture_status,submit
+from .capture import MAX_REQUEST,MAX_IMAGE_REQUEST,capabilities,capture_status,submit,capture_acquisition_requested
 from .address import allowed_peer,authority,listener_address
 
 SESSION_COOKIE="docsrc_session"
@@ -144,7 +144,7 @@ class SearchInput(Strict):
 _METADATA_GET={"/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/overview","/api/v2/operations",
                "/api/v2/settings","/api/v2/connectors","/api/v2/consumers",
-               "/api/v2/library","/api/v2/library/withdrawn",
+               "/api/v2/library","/api/v2/library/withdrawn","/api/v2/staging",
                "/api/v2/index/status","/api/v2/index/topics","/api/v2/index/authors",
                "/api/v2/index/proposals","/api/v2/index/dossiers"}
 
@@ -726,7 +726,13 @@ class Handler(BaseHTTPRequestHandler):
                 value=body_preview(data)
                 self._json(200,{**value,"nodes":markdown_nodes(value["text"])})
             elif match[3]=="preview":
-                self._json(200,{"text":data[:65536].decode("utf-8","ignore"),"truncated":len(data)>65536})
+                # Preserve the existing raw-text API; render the verified
+                # note body for current and historical Library disclosures.
+                from .semantic import body_preview
+                from .markdown_preview import markdown_nodes
+                value=body_preview(data)
+                self._json(200,{"text":data[:65536].decode("utf-8","ignore"),"truncated":len(data)>65536,
+                                "nodes":markdown_nodes(value["text"]),"body_truncated":value["truncated"]})
             else:
                 self._send(200,data,"text/plain; charset=utf-8",{"Content-Disposition":'attachment; filename="document.md"'})
             return
@@ -762,8 +768,21 @@ class Handler(BaseHTTPRequestHandler):
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=3)
             if set(q)-{"state","limit","offset"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid staging query")
-            self._json(200,staging.list(actor,collection,state=q.get("state",["inbox"])[0],
-                                       limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0])))
+            result=staging.list(actor,collection,state=q.get("state",["inbox"])[0],
+                                limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]))
+            for item in result["items"]:
+                item["auto_acquire"]=capture_acquisition_requested(lib,collection,item["candidate_id"])
+            self._json(200,result)
+            return
+        match=re.fullmatch(r"/api/v2/staging/("+HEX+r")/preview",path)
+        if match and not post:
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
+            if set(q)!={"revision","output"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid staged preview selector")
+            data=staging.read_artifact(actor,match[1],int(q["revision"][0]),"markdown","document.md",collection,
+                                       output=int(q["output"][0]))
+            from .markdown_preview import markdown_nodes
+            self._json(200,{"nodes":markdown_nodes(data[:65536].decode("utf-8","ignore")),"truncated":len(data)>65536})
             return
         match=re.fullmatch(r"/api/v2/staging/("+HEX+r")/artifact",path)
         if match and not post:
@@ -778,6 +797,11 @@ class Handler(BaseHTTPRequestHandler):
         if match:
             if not post and match[2] is None:
                 result=staging.show(actor,match[1],collection)
+                result["auto_acquire"]=capture_acquisition_requested(lib,collection,match[1])
+                from .markdown_preview import markdown_nodes
+                for output in result.get("outputs",[]):
+                    if "preview" in output:
+                        output["preview_nodes"]=markdown_nodes(output["preview"])
                 if result["state"] in {"inbox","filtered"}:
                     result["capture_annotations"]=[dict(r) for r in lib.db.execute("""SELECT c.confidence,c.note,c.rationale FROM capture_requests c
                         JOIN stage_requests r ON (r.actor,r.collection,r.id)=(c.actor,c.collection,c.core_id)

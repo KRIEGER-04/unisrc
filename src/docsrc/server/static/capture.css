@@ -339,6 +339,10 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .rendered-markdown .markdown-media{color:var(--muted);font-size:12px}
 .rendered-markdown>*:first-child{margin-top:0}
 .rendered-markdown>*:last-child{margin-bottom:0}
+.content-disclosure{margin:8px 0;min-width:0}
+.content-disclosure>div:not([hidden]){margin-top:8px;border-top:1px solid var(--border);padding:12px 0}
+.stage-progress{flex:1 1 100%;min-width:80px;max-width:240px}
+.state-pill{cursor:default}
 .taxonomy-card .state-pill{white-space:nowrap;overflow-wrap:normal;word-break:normal;max-width:none;margin-right:0}
 .taxonomy-card th:nth-child(2),.taxonomy-card td:nth-child(2){min-width:104px;width:104px;white-space:nowrap}
 .taxonomy-card th:nth-child(3),.taxonomy-card th:nth-child(4),.taxonomy-card td:nth-child(3),.taxonomy-card td:nth-child(4){min-width:70px;width:70px}

@@ -289,8 +289,53 @@ async function operations(data) {
     }
   }
 }
+// Vault identity is client-local, never inferred from server paths or the
+// last active vault. An explicitly selected ID is required for every link.
+function obsidianRelative(value,allowEmpty=false){
+  if(value===""&&allowEmpty)return true;
+  return typeof value==="string"&&value.length<=2048&&!/[\\:\x00-\x1f\x7f#?]/.test(value)&&
+    value.split("/").every(part=>part&&part!=="."&&part!=="..");
+}
+function obsidianKey(){return "docsrc-obsidian:"+browserSession?.installation;}
+function obsidianMapping(){
+  if(!browserSession?.installation)return null;
+  try{
+    const m=JSON.parse(localStorage.getItem(obsidianKey()));
+    if(m&&/^[0-9a-f]{16}$/.test(m.vault)&&obsidianRelative(m.prefix,true))return m;
+  }catch{}
+  return null;
+}
+function obsidianLink(parent,record){
+  const mapping=obsidianMapping(),path=record.visible_markdown_path;
+  if(!mapping||!obsidianRelative(path)||!path.toLowerCase().endsWith(".md"))return;
+  const relative=mapping.prefix?mapping.prefix+"/"+path:path;
+  if(!obsidianRelative(relative))return;
+  const a=append(parent,"a","Open in Obsidian");
+  a.href="obsidian://open?vault="+encodeURIComponent(mapping.vault)+"&file="+encodeURIComponent(relative);
+  a.rel="noopener noreferrer";
+  parent.append(document.createTextNode(" "));
+}
+function loadObsidianRouting(){
+  const mapping=obsidianMapping();
+  field("obsidian-vault").value=mapping?.vault||"";
+  field("obsidian-prefix").value=mapping?.prefix||"";
+  field("obsidian-routing-status").textContent=mapping?
+    "Routing configured for this vault ID. The local vault must contain the corresponding synced files.":
+    "No vault mapping; Obsidian links are disabled.";
+}
+field("obsidian-routing").onsubmit=report(()=>{
+  const vault=field("obsidian-vault").value.trim().toLowerCase(),prefix=field("obsidian-prefix").value.trim();
+  if(!browserSession?.installation||!/^[0-9a-f]{16}$/.test(vault)||!obsidianRelative(prefix,true))
+    throw Error("Enter an exact Obsidian vault ID and a relative library folder (no absolute paths or parent traversal).");
+  localStorage.setItem(obsidianKey(),JSON.stringify({vault,prefix}));
+  loadObsidianRouting();
+});
+field("obsidian-clear").onclick=report(()=>{
+  localStorage.removeItem(obsidianKey());loadObsidianRouting();
+});
 async function settings() {
   const [data,index]=await Promise.all([call("/api/v2/settings"),call(indexEndpoint("status"))]);
+  loadObsidianRouting();
   reviewSavedMode=null;updateReviewStatus(index);
   const settingsPanel=field("settings");settingsPanel.replaceChildren();
   append(settingsPanel,"h3","Installation");
@@ -651,9 +696,43 @@ async function captures(offset=0) {
   captureNext=data.next_offset;field("capture-next").hidden=captureNext===null;
 }
 field("capture-next").onclick=report(()=>captures(captureNext));
-async function list(offset=0) {
+let stageOffset=0,stageSignature="",stagePending=false,stageGeneration=0,stageListBusy=false;
+let stageReviewId=null,stageReviewBusy=false,stageReviewGeneration=0,stageActionBusy=false;
+function awaitingAcquisition(item) {
+  return item.state==="inbox"&&(item.retrieval==="acquiring"||
+    (item.retrieval==="unacquired"&&item.auto_acquire));
+}
+function stageStatus(panel,item) {
+  badge(panel,item.state);
+  const label=item.retrieval==="unacquired"?(item.auto_acquire&&item.state==="inbox"?"Awaiting acquisition":"Not acquired"):
+    item.retrieval==="ready"?"Ready for review":item.retrieval==="acquiring"?"Acquiring":
+    item.retrieval==="failed"?"Acquisition failed":item.retrieval==="uncertain"?"Acquisition uncertain":null;
+  if(label)badge(panel,label,awaitingAcquisition(item)?"warn":item.retrieval==="ready"?"good":
+    ["failed","uncertain"].includes(item.retrieval)?"danger":"neutral");
+  if(awaitingAcquisition(item)){
+    const progress=append(panel,"progress","");progress.className="stage-progress";
+    progress.setAttribute("aria-label",label);
+  }
+}
+async function list(offset=0,refresh=false) {
+  const generation=++stageGeneration;stageListBusy=true;
+  const priorReview=refresh?stageReviewId:null;
+  if(!refresh){
+    stageReviewId=null;stageReviewBusy=false;stageReviewGeneration++;stagePending=false;
+    field("review").removeAttribute("aria-busy");field("staging-capacity").textContent="Loading staging…";
+  }
   const query=new URLSearchParams({limit:"25",offset:String(offset),state:field("state").value});
-  const data=await call("/api/v2/staging?"+query);
+  let data;
+  try{data=await call("/api/v2/staging?"+query);}
+  catch(error){
+    if(!refresh&&generation===stageGeneration)field("staging-capacity").textContent="Could not load staging. Refresh to retry.";
+    throw error;
+  }finally{if(generation===stageGeneration)stageListBusy=false;}
+  if(generation!==stageGeneration||activePage!=="staging-page")return;
+  stageOffset=offset;stagePending=data.items.some(awaitingAcquisition);
+  const signature=JSON.stringify([data.items.map(i=>[i.candidate_id,i.state,i.retrieval,i.revision,i.auto_acquire]),data.capacity.items,data.capacity.bytes]);
+  if(refresh&&signature===stageSignature)return;
+  stageSignature=signature;
   const panel=field("results");panel.replaceChildren();selectedStage.clear();updateBulk();
   field("review").replaceChildren();
   field("staging-capacity").textContent=formatNumber(data.capacity.items)+" / "+formatNumber(data.capacity.max_items)+" candidates · "+
@@ -662,34 +741,73 @@ async function list(offset=0) {
     const row=append(panel,"section","");
     const title=item.outputs?.[0]?.metadata?.title||item.input?.locator||item.input?.file?.name||item.candidate_id;
     append(row,"h3",title);
-    const states=append(row,"div","");states.className="toolbar";badge(states,item.state);badge(states,item.retrieval);
+    const states=append(row,"div","");states.className="toolbar";stageStatus(states,item);
     quietText(states,"Revision "+item.revision);
+    if(item.retrieval==="unacquired"&&!awaitingAcquisition(item))quietText(row,"No acquired content yet. Open Review to acquire it.");
+    if(item.retrieval==="failed"||item.retrieval==="uncertain")quietText(row,"Open Review to inspect and retry explicitly.");
     if(["inbox","filtered"].includes(item.state)) {
       const check=document.createElement("input");check.type="checkbox";check.setAttribute("aria-label","Select "+item.candidate_id);
       check.onchange=()=>{if(check.checked)selectedStage.set(item.candidate_id,item);else selectedStage.delete(item.candidate_id);updateBulk();};
       row.append(check);
     }
     const open=button(row,"Review",()=>review(item.candidate_id),"primary");open.setAttribute("aria-label","Review "+item.candidate_id);
+    if(item.retrieval==="ready"&&["inbox","filtered"].includes(item.state)){
+      for(const [i,output] of (item.outputs||[]).entries()){
+        const selector={revision:String(item.revision),output:String(i+1)};
+        const base="/api/v2/staging/"+item.candidate_id;
+        const label=item.output_count===1?"Read acquired content":"Read acquired content: "+(output.metadata?.title||"Output "+(i+1));
+        contentDisclosure(row,label,base+"/preview?"+new URLSearchParams(selector));
+        link(row,"Download acquired Markdown",base+"/artifact?"+
+          new URLSearchParams({...selector,role:"markdown",name:"document.md"}),true);
+      }
+      if(item.output_count>(item.outputs||[]).length)quietText(row,"Open Review to inspect all "+item.output_count+" outputs.");
+    }
   }
   if(!data.items.length)emptyState(panel,"No candidates in this view.");
   next=data.next_offset;field("next").hidden=next===null;
+  if(priorReview&&data.items.some(i=>i.candidate_id===priorReview))await review(priorReview,false);
+  else stageReviewId=null;
 }
-async function reviewAction(item,action,approval=false,requestId=requestId()) {
+async function reviewAction(item,action,approval=false,actionId=requestId()) {
   return call("/api/v2/staging/"+item.candidate_id+"/actions",
-    {request_id:requestId,revision:item.revision,action,allow_hosted_vision:approval});
+    {request_id:actionId,revision:item.revision,action,allow_hosted_vision:approval});
 }
-async function review(id) {
-  const item=await call("/api/v2/staging/"+id);
+async function review(id,scroll=true) {
+  const generation=++stageReviewGeneration;
+  stageReviewId=id;stageReviewBusy=true;
   const panel=field("review");panel.replaceChildren();
+  quietText(panel,"Loading candidate…");
+  panel.setAttribute("aria-busy","true");
+  if(scroll)panel.scrollIntoView({block:"start",behavior:"auto"});
+  let item;
+  try{item=await call("/api/v2/staging/"+id);}
+  catch(error){
+    if(generation===stageReviewGeneration){
+      panel.replaceChildren();quietText(panel,error.message+" Open Review to retry.");
+    }
+    throw error;
+  }finally{if(generation===stageReviewGeneration){stageReviewBusy=false;panel.removeAttribute("aria-busy");}}
+  if(generation!==stageReviewGeneration||activePage!=="staging-page")return;
+  panel.replaceChildren();
   append(panel,"h3","Source review");
-  badge(panel,item.state);badge(panel,item.retrieval);
+  stageStatus(panel,item);
+  if(awaitingAcquisition(item))quietText(panel,"The authorized retrieval is pending. Content will appear when acquisition completes.");
+  else if(item.retrieval==="unacquired")quietText(panel,"No content has been acquired. Select Acquire to retrieve and freeze the representation.");
+  else if(["failed","uncertain"].includes(item.retrieval))quietText(panel,"No verified prepared content. Inspect the candidate and retry acquisition explicitly.");
   quietText(panel,"Revision "+item.revision+" · Candidate "+id);
   for(const output of item.outputs||[]) {
     append(panel,"h3",output.metadata?.title||output.source_id||"Output");
     if(output.coverage)append(panel,"p","Coverage: "+output.coverage);
-    if(output.preview!==undefined){append(panel,"pre",output.preview).className="source-preview";if(output.preview_truncated)quietText(panel,"Preview truncated; download the source artifact for full content.");}
+    const outputNumber=String((item.outputs||[]).indexOf(output)+1);
+    const selector={revision:String(item.revision),output:outputNumber};
+    if(output.preview!==undefined){
+      renderSourceMarkdown(panel,output.preview_nodes);
+      if(output.preview_truncated)contentDisclosure(panel,"Read more acquired content","/api/v2/staging/"+id+"/preview?"+new URLSearchParams(selector));
+      link(panel,"Download acquired Markdown","/api/v2/staging/"+id+"/artifact?"+
+        new URLSearchParams({...selector,role:"markdown",name:"document.md"}),true);
+    }
     for(const asset of output.artifacts||[])link(panel,"Download "+asset.name,"/api/v2/staging/"+id+"/artifact?"+
-      new URLSearchParams({revision:String(item.revision),role:asset.role,name:asset.name,output:String((item.outputs||[]).indexOf(output)+1)}),true);
+      new URLSearchParams({...selector,role:asset.role,name:asset.name}),true);
   }
   if(item.input){
     const input=item.input;
@@ -716,8 +834,25 @@ async function review(id) {
       if(action==="discard"&&!confirm("Permanently discard this private candidate?"))return;
       const hosted=action==="acquire"&&!!item.input?.vision_model;
       if(hosted&&!confirm("Authorize hosted vision for this candidate (one paid call per configured model, including fallbacks)?"))return;
-      await reviewAction(item,action,hosted,key);
-      await list();field("status").textContent="Review action completed: "+action;
+      if(stageActionBusy)return;
+      stageActionBusy=true;
+      const controls=[...panel.querySelectorAll("button")];
+      for(const control of controls)control.disabled=true;
+      const progress=append(panel,"progress","");progress.setAttribute("aria-label",humanLabel(action)+" in progress");
+      const message=quietText(panel,action==="acquire"?"Acquiring content…":humanLabel(action)+" in progress…");
+      message.setAttribute("role","status");
+      try{
+        await reviewAction(item,action,hosted,key);
+        await list(stageOffset);
+        if(["acquire","refresh","restore"].includes(action)&&activePage==="staging-page")await review(id,false);
+        field("status").textContent="Review action completed: "+action;
+      }catch(error){
+        message.textContent="Action not confirmed. Refresh to inspect the current state before retrying.";
+        throw error;
+      }finally{
+        stageActionBusy=false;progress.remove();
+        for(const control of controls)control.disabled=false;
+      }
     },action==="promote"?"primary":action==="discard"?"danger":"");
   }
 }
@@ -736,6 +871,36 @@ function updateBulk() {
 }
 field("filters").onsubmit=report(()=>list());
 field("next").onclick=report(()=>list(next));
+setInterval(async()=>{
+  if(activePage!=="staging-page"||!stagePending||stageListBusy||stageReviewBusy||stageActionBusy||
+      selectedStage.size||document.hidden||sessionSuspended)return;
+  try{await list(stageOffset,true);}catch{/* Keep the last committed view; Refresh remains available. */}
+},1500);
+
+// Lazy, inline source disclosure; never inject HTML or nest a scrolling reader.
+function contentDisclosure(parent,label,path){
+  const block=append(parent,"div","");block.className="content-disclosure";
+  const toggle=button(block,label,async()=>{
+    const open=content.hidden;
+    content.hidden=!open;toggle.setAttribute("aria-expanded",String(open));
+    toggle.textContent=open?"Hide content":label;
+    const generation=++revision;
+    if(!open){content.replaceChildren();content.removeAttribute("aria-busy");return;}
+    content.replaceChildren();quietText(content,"Loading source…");content.setAttribute("aria-busy","true");
+    try{
+      const value=await call(path);
+      if(generation!==revision||!content.isConnected)return;
+      content.replaceChildren();renderSourceMarkdown(content,value.nodes);
+      if(value.body_truncated??value.truncated)quietText(content,"Preview limited to 64 KiB. Download the Markdown for the rest.");
+    }catch(error){
+      if(generation!==revision||!content.isConnected)return;
+      content.replaceChildren();quietText(content,error.message+" Close and reopen to retry.");
+    }finally{if(generation===revision)content.removeAttribute("aria-busy");}
+  },"quiet");
+  toggle.setAttribute("aria-expanded","false");
+  const content=append(block,"div","");content.hidden=true;let revision=0;
+  return block;
+}
 async function library(offset=0) {
   const data=await call("/api/v2/library/search",{query:field("library-keyword").value||null,
     author:field("library-author").value?[field("library-author").value]:[],
@@ -745,12 +910,15 @@ async function library(offset=0) {
   for(const row of data.items) {
     const section=append(panel,"section","");
     append(section,"h3",row.metadata.title);
-    quietText(section,[row.kind,row.date_key||"Unknown date",...row.metadata.authors].filter(Boolean).join(" · "));
-    badge(section,row.coverage);
+    quietText(section,[row.kind,row.date_key||"Unknown date",...row.metadata.authors,"Coverage: "+humanLabel(row.coverage)].filter(Boolean).join(" · "));
     if(row.semantic_summary)append(section,"p",row.semantic_summary).className="source-summary";
     const tags=[...new Set([...(row.metadata.tags||[]),...(row.semantic_tags||[])])];
     if(tags.length)tagList(section,tags);
+    const version="/api/v2/library/"+row.source_id+"/versions/"+row.version_id;
     button(section,"Versions",()=>libraryDetail(row));
+    obsidianLink(section,row);
+    contentDisclosure(section,"Read saved content",version+"/preview");
+    link(section,"Download Markdown",version+"/markdown",true);
   }
   if(!data.items.length)emptyState(panel,"No matching saved sources.");
   if(data.unindexed)append(panel,"p",data.unindexed+" unindexed sources require reconciliation.");
@@ -777,14 +945,11 @@ async function libraryDetail(record) {
   const preview=append(panel,"section","");
   for(const v of data.items) {
     const row=append(panel,"section","");
-    badge(row,v.is_current?"current":"historical",v.is_current?"good":"neutral");badge(row,v.coverage);
-    quietText(row,shortDate(v.accepted_at)+" · "+v.version_id);
+    badge(row,v.is_current?"current":"historical",v.is_current?"good":"neutral");
+    quietText(row,shortDate(v.accepted_at)+" · "+v.version_id+" · Coverage: "+humanLabel(v.coverage));
+    obsidianLink(row,v);
     const version=base+"/versions/"+v.version_id;
-    button(row,"Read saved content",async()=>{
-      const value=await call(version+"/preview");preview.replaceChildren();
-      append(preview,"h3","Verified Markdown");append(preview,"pre",value.text).className="source-preview";
-      if(value.truncated)append(preview,"p","Preview limited to 64 KiB; download for full content.");
-    });
+    contentDisclosure(row,"Read saved content",version+"/preview");
     link(row,"Download Markdown",version+"/markdown",true);
     button(row,"Artifacts",async()=>{
       const manifests=await call(version+"/artifacts");preview.replaceChildren();

@@ -21,8 +21,8 @@ from docsrc.acquisition.network import clean_url
 from docsrc.acquisition.render import markdown_text
 from docsrc.acquisition.tweet_identity import live_status_id
 from docsrc.acquisition.media_native import video_id
-from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest
-from docsrc.core.collections import select_collection, require_collection_writable
+from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand
+from docsrc.core.collections import select_collection, require_collection_writable, local_installation_actor
 from docsrc.core.delivery import version_delivery_state
 from docsrc.core.intake import acquire
 from docsrc.core.library import Library
@@ -378,6 +378,57 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
                                   reason_code=None,payload_available=True,retention="available")
     return {"schema":"CaptureStatus/v2","capture_id":cid,"request_key":cid,"destination":row["collection"],
             "received_at":row["received_at"],"items":[result]}
+
+
+# Retrieval consent belongs to the exact durable browser capture, not to
+# the reviewer or the existence of an arbitrary staged URL. Do not widen
+# CLI/connector Stage semantics, or retry failed/uncertain provider attempts.
+_CAPTURE_RETRIEVAL = """EXISTS (SELECT 1 FROM stage_requests r
+    JOIN capture_requests c ON (c.actor,c.collection,c.core_id)=(r.actor,r.collection,r.id)
+    WHERE r.collection=s.collection AND r.candidate_id=s.id AND c.handling='stage' AND c.retrieval=1)"""
+
+
+def capture_acquisition_requested(library: Library, collection: str, candidate_id: str) -> bool:
+    return library.db.execute(
+        "SELECT 1 FROM stage_candidates s WHERE s.collection=? AND s.id=? "
+        "AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=s.collection) AND "+_CAPTURE_RETRIEVAL,
+        (collection,candidate_id)).fetchone() is not None
+
+
+def acquire_pending_capture(library: Library) -> bool:
+    """Run one explicitly authorized browser retrieval on the service writer.
+
+    The persisted capture/stage binding is the queue; no second job registry
+    or implicit promotion. The normal review action owns its revision,
+    crash recovery, verified payload and hosted-vision consent checks.
+    """
+    db=library.db
+    row=db.execute("""SELECT s.id,s.collection,s.revision FROM stage_candidates s
+        WHERE s.state='inbox' AND s.retrieval='unacquired'
+        AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=s.collection)
+        AND """+_CAPTURE_RETRIEVAL+" ORDER BY s.created_at,s.id LIMIT 1").fetchone()
+    if row is None:
+        return False
+    staging=Staging(library)
+    try:
+        # Defense in depth: only the same bounded browser retrieval profiles
+        # accepted by _prepare, never hosted vision or arbitrary local inputs.
+        candidate=staging._row(row["collection"],row["id"])
+        directory,plan=staging._payload(candidate,"input_payload")
+        request=decode_request(directory,plan["request"])
+        if request.vision_model or request.file is not None or resolve_profile(request) not in {"website","tweet","youtube"}:
+            raise CoreError("invalid automatic browser retrieval request")
+        staging.review(local_installation_actor(db),
+                       ReviewCommand("capture-acquire-"+row["id"]+"-"+str(row["revision"]),
+                                     row["id"],row["revision"],"acquire"),row["collection"])
+    except (CoreError,ValueError,OSError):
+        # review() records provider failures itself. A preflight failure
+        # must also settle visibly, rather than be retried every service tick.
+        with db:
+            db.execute("""UPDATE stage_candidates SET retrieval='failed',revision=revision+1,updated_at=?
+                WHERE id=? AND collection=? AND revision=? AND state='inbox' AND retrieval='unacquired'""",
+                (_now(),row["id"],row["collection"],row["revision"]))
+    return True
 
 
 def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict:

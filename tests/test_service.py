@@ -19,7 +19,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
 from uuid import UUID, uuid4
 
-from docsrc.core.commands import IntakeRequest, LOCAL_OWNER, WriterActive
+from docsrc.core.commands import IntakeRequest, LOCAL_OWNER, WriterActive, CoreError
 from docsrc.core.installation import initialize, open_installation, writer_lock
 from docsrc.core.intake import acquire
 from docsrc.core.library import Library
@@ -913,6 +913,7 @@ serve(state,0,authentication="required")
         base="/api/v2/library/"+row["source_id"]+"/versions/"+row["version_id"]
         preview=self.owner_call("GET",base+"/preview")
         self.assertIn("browser text",preview["text"])
+        self.assertIn("browser text",json.dumps(preview["nodes"]))
         self.assertNotIn("Private review note",preview["text"])
         self.assertNotIn("<script>",preview["text"])
         code,headers,raw=self.http("GET",base+"/artifact?"+urlencode({"role":"original","name":"browser.txt"}),
@@ -994,7 +995,28 @@ serve(state,0,authentication="required")
         self.assertEqual(self.http("GET","/../../etc/passwd",headers={"Cookie":self.cookie})[0],404)
 
     def test_url_stage_and_explicit_bookmark_use_shared_core(self):
-        self.start()
+        # A blocked synthetic native acquisition proves that staging is
+        # readable while the writer is working, then becomes ready, not saved.
+        launcher = """
+import sys,time,json
+from pathlib import Path
+from docsrc.acquisition import tweet
+from docsrc.server.runtime import serve
+state=Path(sys.argv[1])
+def live_http(*args,**kwargs):
+    (state/"capture-started").touch()
+    deadline=time.monotonic()+12
+    while not (state/"capture-release").exists() and time.monotonic()<deadline:
+        time.sleep(.02)
+    node={"id":"42","url":"https://x.com/fixture/status/42","text":"Native staged fixture","author":{"screen_name":"fixture"},"lang":"en"}
+    return json.dumps({"code":200,"status":node,"thread":[node]}).encode()
+tweet.live_http=live_http
+serve(state,0,authentication="required")
+"""
+        self.start(launcher=launcher)
+        self.login()
+        release=self.state/"capture-release"
+        self.addCleanup(release.touch)
         url="https://example.org/reference"
         bookmark=envelope(sensitivity="public")
         bookmark["items"]=[{"item_id":"1","kind":"web_capture","locator":url,
@@ -1004,15 +1026,63 @@ serve(state,0,authentication="required")
         self.assertEqual(saved["items"][0]["coverage"],"bookmark")
         self.assertEqual(saved["items"][0]["retrieval_state"],"not_requested")
         stage=envelope(sensitivity="public")
-        stage["items"]=[{"item_id":"1","kind":"web_capture","locator":url,
+        stage["items"]=[{"item_id":"1","kind":"web_capture","locator":"https://x.com/fixture/status/42",
                          "capture_intent":"link_only","acquisition_policy":"server_if_allowed",
-                         "handling_intent":"stage"}]
+                         "handling_intent":"stage","profile_hint":"tweet","metadata":{"status_id":"42","tweet_media":"none"}}]
         result=self.capture_call(stage)
         self.assertEqual(result["items"][0]["reference_state"],"staged")
         self.assertEqual(result["items"][0]["retrieval_state"],"requested")
-        self.login()
+        deadline=time.monotonic()+6
+        try:
+            while not (self.state/"capture-started").exists() and time.monotonic()<deadline:
+                time.sleep(.02)
+            self.assertTrue((self.state/"capture-started").exists())
+            item=self.owner_call("GET","/api/v2/staging")["items"][0]
+            self.assertTrue(item["auto_acquire"])
+            self.assertEqual(item["retrieval"],"acquiring")
+            self.assertEqual(len(self.owner_call("GET","/api/v2/library")["items"]),1)
+            self.assertEqual(self.http("GET","/api/v2/staging",headers=self.bearer())[0],403)
+        finally:
+            release.touch()
+        deadline=time.monotonic()+10
+        while time.monotonic()<deadline:
+            item=self.owner_call("GET","/api/v2/staging")["items"][0]
+            if item["retrieval"]!="acquiring":
+                break
+            time.sleep(.05)
+        self.assertEqual(item["retrieval"],"ready")
+        base="/api/v2/staging/"+item["candidate_id"]
+        detail=self.owner_call("GET",base)
+        self.assertIn("Native staged fixture",detail["outputs"][0]["preview"])
+        self.assertIn("Native staged fixture",json.dumps(detail["outputs"][0]["preview_nodes"]))
+        preview=base+"/preview?"+urlencode({"revision":item["revision"],"output":1})
+        self.assertIn("Native staged fixture",json.dumps(self.owner_call("GET",preview)["nodes"]))
         self.assertEqual(len(self.owner_call("GET","/api/v2/library")["items"]),1)
-        self.assertEqual(self.owner_call("GET","/api/v2/staging")["items"][0]["retrieval"],"unacquired")
+        replay=self.capture_call(stage)
+        self.assertEqual(replay["items"][0]["retrieval_state"],"complete")
+
+    def test_pending_capture_failure_does_not_auto_retry_or_fetch_manual_stage(self):
+        from docsrc.server.capture import acquire_pending_capture
+        from docsrc.core.staging import Staging
+        with open_installation(self.state) as (installation,db):
+            lib=Library(installation,db)
+            actor=Credentials(db).authenticate(self.capture["token"]).actor
+            manual=acquire(lib,LOCAL_OWNER,IntakeRequest("manual-stage","reference",AdmissionPolicy.STAGE,
+                                                        AcquisitionRequest("https://example.org/manual")))
+            with patch("docsrc.core.staging.produce",side_effect=CoreError("fixture failure")) as produce:
+                self.assertFalse(acquire_pending_capture(lib))
+                value=envelope(sensitivity="public")
+                value["items"]=[{"item_id":"1","kind":"web_capture","locator":"https://example.org/automatic",
+                                  "capture_intent":"url_only","acquisition_policy":"server_if_allowed",
+                                  "handling_intent":"stage"}]
+                raw=json.dumps(value).encode()
+                self.assertEqual(submit(lib,actor,raw)["items"][0]["retrieval_state"],"requested")
+                self.assertTrue(acquire_pending_capture(lib))
+                self.assertFalse(acquire_pending_capture(lib))
+                produce.assert_called_once()
+                self.assertEqual(submit(lib,actor,raw)["items"][0]["retrieval_state"],"failed")
+            self.assertEqual(Staging(lib).show(LOCAL_OWNER,manual.candidate_id)["retrieval"],"unacquired")
+            self.assertEqual(lib.list(LOCAL_OWNER),[])
 
     def test_restart_stale_descriptor_and_session_expiry(self):
         self.start()
