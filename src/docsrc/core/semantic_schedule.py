@@ -12,8 +12,9 @@ from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 from threading import Thread
+from uuid import uuid4
 
-from .catalog import Selection
+from .catalog import Catalog,Selection
 from .collections import local_collection_actor, require_collection_writable
 from .commands import Actor, Conflict, CoreError
 from . import semantic_pipeline as pipeline
@@ -137,6 +138,27 @@ class Flight:
     max_documents: int = 64
 
 
+@dataclass
+class ManualRun:
+    """Service-lifetime plan; actual model jobs remain durable in SQLite."""
+    id: str
+    collection: str
+    model: str
+    selection: Selection
+    versions: set[str]
+    selected: int
+    max_batches: int | None
+    max_documents: int
+    max_input_tokens: int
+    max_output_tokens: int
+    attempted: int = 0
+    completed: int = 0
+    indexed: int = 0
+    job_id: str | None = None
+    last_job_id: str | None = None
+    stop_requested: bool = False
+
+
 def _infer(future: Future, provider, model: str, payload: dict, max_output_tokens: int, system: str) -> None:
     # This is the only function run on the worker. No DB, file or service
     # access; no provider exceptions or untrusted output in logs.
@@ -154,7 +176,70 @@ class Scheduler:
         self.provider = provider
         self.clock = clock
         self.flight: Flight | None = None
+        self.manual_run: ManualRun | None = None
+        # Replace whole public snapshots under the writer. HTTP snapshot
+        # readers may copy these dictionaries, but never touch the writer DB.
+        self._manual_reports: dict[str,dict] = {}
 
+    def manual_status(self, actor: Actor, collection: str) -> dict | None:
+        actor.require(collection)
+        report=self._manual_reports.get(collection)
+        return dict(report) if report is not None else None
+
+    def _report_manual(self, run: ManualRun, state: str, reason: str | None=None) -> dict:
+        report={"run_id":run.id,"state":state,"reason":reason,"model":run.model,
+                "selected":run.selected,"indexed":run.indexed,"attempted_batches":run.attempted,
+                "completed_batches":run.completed,"max_batches":run.max_batches,
+                "max_documents":run.max_documents,"job_id":run.job_id,"last_job_id":run.last_job_id,
+                "stop_requested":run.stop_requested}
+        self._manual_reports[run.collection]=report
+        if state not in {"running","stopping"}:
+            self.manual_run=None
+        return dict(report)
+
+    def stop_manual(self, actor: Actor, collection: str, run_id: str) -> dict:
+        _write(self.db,actor,collection)
+        run=self.manual_run
+        if run is None or (run.collection,run.id)!=(collection,run_id):
+            raise Conflict("manual indexing run changed; refresh status")
+        run.stop_requested=True
+        if run.job_id is None:
+            return self._report_manual(run,"stopped","operator_stop")
+        return self._report_manual(run,"stopping","operator_stop")
+
+    def _next_manual(self, run: ManualRun, actor: Actor) -> dict:
+        if run.stop_requested:
+            return self._report_manual(run,"stopped","operator_stop")
+        if run.max_batches is not None and run.attempted>=run.max_batches:
+            return self._report_manual(run,"completed","batch_limit")
+        if not run.versions:
+            return self._report_manual(run,"completed","scope_exhausted")
+        prepared=None
+        try:
+            # Credentials and the actual source version are rechecked for each
+            # call. New captures or revisions are excluded by the snapshot.
+            key_for(run.model)
+            prepared=pipeline.prepare(self.library,actor,run.collection,run.selection,run.model,
+                max_input_tokens=run.max_input_tokens,max_documents=run.max_documents,
+                version_ids=tuple(sorted(run.versions)))
+        except (CoreError,ValueError,OSError):
+            self._report_manual(run,"failed","prepare_failed")
+            if not run.attempted:
+                raise
+            return self.manual_status(actor,run.collection)
+        if prepared["batch"] is None:
+            blocked=bool(prepared["oversized"] or prepared["scan_limited"])
+            state="blocked" if blocked else "completed"
+            reason="blocked_sources" if blocked else "scope_exhausted"
+            report=self._report_manual(run,state,reason)
+            return {**report,"oversized":prepared["oversized"],"scan_limited":prepared["scan_limited"]}
+        run.attempted+=1
+        run.job_id=prepared["batch"]["id"]
+        run.last_job_id=run.job_id
+        self._launch(run.collection,None,run.job_id,"classify",run.model,prepared["payload"],
+                     pipeline.SYSTEM,run.max_output_tokens,run.max_documents)
+        return {**self._report_manual(run,"running"),"kind":"classify",
+                "estimated_input_tokens":prepared["estimated_input_tokens"]}
 
     def _launch(self, collection: str, revision: int|None, job_id: str, kind: str,
                 model: str, payload: dict, system: str, max_output_tokens: int, max_documents: int) -> None:
@@ -170,25 +255,42 @@ class Scheduler:
 
     def start_manual(self, actor: Actor, collection: str, kind: str, model: str, *,
                      max_input_tokens: int, max_output_tokens: int, max_documents: int=64,
-                     selection: Selection=Selection(),topic: str|None=None,author: str|None=None) -> dict:
+                     selection: Selection=Selection(),topic: str|None=None,author: str|None=None,
+                     max_batches: int|None=1) -> dict:
         """Explicit owner-triggered job; shares the one service inference worker."""
         from . import semantic_consolidation as consolidation,semantic_dossiers as dossiers
         actor.require(collection,save=True)
         if not actor.can_manage_identity:
             raise CoreError("manual semantic jobs require owner access")
         require_collection_writable(self.db,collection)
-        if self.flight is not None:
+        if self.flight is not None or self.manual_run is not None:
             raise Conflict("semantic service worker is busy; inspect indexing status")
         if not 1024<=max_output_tokens<=16384:
             raise ValueError("invalid output budget")
         if kind=="classify":
-            key_for(model)
-            prepared=pipeline.prepare(self.library,actor,collection,selection,model,
-                max_input_tokens=max_input_tokens,max_documents=max_documents)
-            if prepared["batch"] is None:
-                return {"state":"idle","oversized":prepared["oversized"],"scan_limited":prepared["scan_limited"]}
-            job_id=prepared["batch"]["id"]
-            system=pipeline.SYSTEM
+            parse_model(model)
+            if (max_batches is not None and (type(max_batches) is not int or not 1<=max_batches<=100)
+                    or type(max_documents) is not int or not 1<=max_documents<=128
+                    or type(max_input_tokens) is not int or not 4000<=max_input_tokens<=100000):
+                raise ValueError("invalid manual indexing limits")
+            # Do not reserve a second inference run while this collection has
+            # an external CLI job or a resumed recurring schedule.
+            if self.db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
+                raise Conflict("settle the running semantic job before starting another")
+            configured=status(self.db,actor,collection)
+            if configured and configured["enabled"]:
+                raise Conflict("pause recurring indexing before starting a manual run")
+            scope=Catalog(self.library).indexing_scope(actor,selection,collection,snapshot=True)
+            if scope["catalog_missing"]:
+                raise CoreError("reconcile missing catalog projections before indexing")
+            versions=set(scope.pop("versions"))
+            if not versions:
+                return {"state":"idle","reason":"no_matching_sources" if not scope["matched"] else "already_indexed",
+                        "scope":scope,"oversized":[],"scan_limited":False}
+            run=ManualRun(uuid4().hex,collection,model,selection,versions,len(versions),max_batches,
+                          max_documents,max_input_tokens,max_output_tokens)
+            self.manual_run=run
+            return {**self._next_manual(run,actor),"scope":scope}
         elif kind=="consolidate":
             key_for(model)
             prepared=consolidation.prepare(self.library,actor,collection,model,max_input_tokens=max_input_tokens)
@@ -216,20 +318,32 @@ class Scheduler:
                 "estimated_input_tokens":prepared["estimated_input_tokens"]}
 
     def _finish_manual(self, flight: Flight) -> None:
-        row=self.db.execute("SELECT state FROM semantic_jobs WHERE collection=? AND id=?",
+        row=self.db.execute("SELECT state,error_code FROM semantic_jobs WHERE collection=? AND id=?",
                             (flight.collection,flight.job_id)).fetchone()
+        run=self.manual_run
+        if run is not None and (run.collection,run.job_id)!=(flight.collection,flight.job_id):
+            raise Conflict("manual run and active flight disagree")
         if row is None or row["state"]!="running":
             self.flight=None
+            if run is not None:
+                run.job_id=None
+                self._report_manual(run,"stopped" if row and row["state"]=="cancelled" else "failed",
+                                    row["error_code"] if row else "interrupted")
             return
         require_collection_writable(self.db,flight.collection)
         actor=local_collection_actor(self.db,flight.collection)
         code="provider_error" if flight.result.result() is None else "interrupted"
+        publication_failed=False
+        indexed=0
         try:
             if flight.result.result() is not None:
                 if flight.kind=="classify":
                     answer=pipeline.complete(self.library,actor,flight.collection,flight.job_id,flight.result.result())
-                    if answer["state"]=="succeeded" and answer["indexed"]:
-                        pipeline.publish_pending(self.library,actor,flight.collection,limit=flight.max_documents)
+                    if answer["state"]=="succeeded":
+                        indexed=answer["indexed"]
+                        if indexed:
+                            publication=pipeline.publish_pending(self.library,actor,flight.collection,limit=flight.max_documents)
+                            publication_failed=bool(publication["failures"])
                 elif flight.kind=="consolidate":
                     from .semantic_consolidation import complete
                     complete(self.library,actor,flight.collection,flight.job_id,flight.result.result())
@@ -238,12 +352,40 @@ class Scheduler:
                     complete(self.library,actor,flight.collection,flight.job_id,flight.result.result())
         except (CoreError,OSError,ValueError):
             # Never repeat a paid request after a writer or publication failure.
-            pass
+            publication_failed=True
         with self.db:
             self.db.execute("""UPDATE semantic_jobs SET state='failed',error_code=?,finished_at=?
                 WHERE collection=? AND id=? AND state='running'""",
                 (code,_stamp(self.clock()),flight.collection,flight.job_id))
         self.flight=None
+        if run is None:
+            return
+        run.job_id=None
+        settled=self.db.execute("SELECT state,error_code FROM semantic_jobs WHERE collection=? AND id=?",
+                               (flight.collection,flight.job_id)).fetchone()
+        if settled is None or settled["state"]!="succeeded":
+            self._report_manual(run,"failed",settled["error_code"] if settled else "interrupted")
+            return
+        run.completed+=1
+        run.indexed+=indexed
+        # Section-only batches are successful paid attempts, but their
+        # source version stays in the finite plan until final classification.
+        if indexed:
+            committed={r[0] for r in self.db.execute("""SELECT version_id FROM semantic_classifications
+                WHERE collection=? AND job_id=?""",(flight.collection,flight.job_id))}
+            run.versions.difference_update(committed)
+        if publication_failed:
+            self._report_manual(run,"failed","publication_failed")
+        elif run.stop_requested:
+            self._report_manual(run,"stopped","operator_stop")
+        elif not run.versions:
+            self._report_manual(run,"completed","scope_exhausted")
+        elif run.max_batches is not None and run.attempted>=run.max_batches:
+            self._report_manual(run,"completed","batch_limit")
+        else:
+            # The next writer tick may launch another call; a stop request
+            # can settle the run in the gap without spending another call.
+            self._report_manual(run,"running")
 
     def _advance(self, row, code: str, *, pause: bool = False, tomorrow: bool = False) -> None:
         require_collection_writable(self.db,row["collection"])
@@ -323,6 +465,11 @@ class Scheduler:
         """Run one bounded writer step. Never wait for network inference."""
         if self.flight is not None:
             self._finish()
+            return True
+        if self.manual_run is not None:
+            run=self.manual_run
+            actor=local_collection_actor(self.db,run.collection)
+            self._next_manual(run,actor)
             return True
         now=self.clock().astimezone(timezone.utc)
         row=self.db.execute("""SELECT * FROM semantic_schedules

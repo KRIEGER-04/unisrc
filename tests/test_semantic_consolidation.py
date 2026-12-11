@@ -38,6 +38,9 @@ class ConsolidationTest(unittest.TestCase):
         self.state=self.root/"state"
         self.vault=self.root/"vault"
         initialize(self.state,self.vault)
+        from docsrc.core.semantic_review import configure
+        with open_installation(self.state) as (i,db):
+            configure(Library(i,db),LOCAL_OWNER,"reference",0,"automatic")
 
     def save(self,library,key,body):
         packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=("HF",)),

@@ -524,7 +524,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise HttpError(404,"unknown indexing route")
             if not post:
                 if action=="status":
-                    value=index.status(lib,actor,collection)
+                    value=index.status(lib,actor,collection,app.semantic_scheduler)
                 elif action=="topics":
                     value=index.topics(lib,actor,collection)
                 elif action in {"authors","dossiers"}:
@@ -555,8 +555,15 @@ class Handler(BaseHTTPRequestHandler):
                     value=index.configure(lib,actor,collection,self._model(index.ScheduleInput))
                 elif action=="control":
                     value=index.control(lib,actor,collection,self._model(index.ControlInput))
+                elif action=="scope":
+                    value=index.Catalog(lib).indexing_scope(actor,self._model(index.ScopeInput).selection(),collection)
+                elif action=="stop-run":
+                    if app.semantic_scheduler is None:
+                        raise Conflict("semantic worker not available")
+                    m=self._model(index.StopRunInput)
+                    value=app.semantic_scheduler.stop_manual(actor,collection,m.run_id)
                 elif action in {"build","consolidate","dossier"}:
-                    model={"build":index.BatchInput,"consolidate":index.ModelInput,"dossier":index.DossierInput}[action]
+                    model={"build":index.BuildInput,"consolidate":index.ModelInput,"dossier":index.DossierInput}[action]
                     value=index.start(app.semantic_scheduler,actor,collection,
                         "classify" if action=="build" else action,self._model(model))
                 elif action=="cancel":

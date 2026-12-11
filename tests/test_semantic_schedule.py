@@ -100,6 +100,79 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],3)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_finite_manual_run_reuses_taxonomy_and_excludes_new_sources(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            for key in ("first","second","third"):
+                self.save(lib,key)
+            self.save(lib,"other","Other")
+            worker=self.worker(lib)
+            started=worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",
+                max_input_tokens=40000,max_output_tokens=1024,max_documents=1,
+                selection=Selection(author=("HF",)),max_batches=None)
+            self.assertEqual(started["selected"],3)
+            self.assertEqual(started["state"],"running")
+            self.save(lib,"later")
+            for n in range(3):
+                self.finish(worker)
+                report=worker.manual_status(LOCAL_OWNER,"reference")
+                self.assertEqual(report["indexed"],n+1)
+                self.assertEqual(report["completed_batches"],n+1)
+                if n<2:
+                    self.assertEqual(report["state"],"running")
+                    self.assertTrue(worker.tick())
+            report=worker.manual_status(LOCAL_OWNER,"reference")
+            self.assertEqual(report["state"],"completed")
+            self.assertEqual(report["reason"],"scope_exhausted")
+            self.assertEqual(len(self.calls),3)
+            self.assertFalse(worker.tick())
+            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["pending_review_documents"],3)
+            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["unindexed"],2)
+            self.assertEqual(self.calls[1]["topics"][0]["approval"],"provisional")
+            self.assertNotIn("Funding analysis later",str(self.calls))
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_manual_batch_limit_and_stop(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            for key in ("one","two","three","four"):
+                self.save(lib,key)
+            worker=self.worker(lib)
+            opts=dict(max_input_tokens=40000,max_output_tokens=1024,max_documents=1,
+                      selection=Selection(author=("HF",)))
+            worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",max_batches=2,**opts)
+            self.finish(worker)
+            self.assertTrue(worker.tick())
+            self.finish(worker)
+            self.assertEqual(worker.manual_status(LOCAL_OWNER,"reference")["reason"],"batch_limit")
+            self.assertEqual(len(self.calls),2)
+            started=worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",max_batches=None,**opts)
+            stopping=worker.stop_manual(LOCAL_OWNER,"reference",started["run_id"])
+            self.assertEqual(stopping["state"],"stopping")
+            self.finish(worker)
+            self.assertEqual(worker.manual_status(LOCAL_OWNER,"reference")["state"],"stopped")
+            self.assertFalse(worker.tick())
+            self.assertEqual(len(self.calls),3)
+            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["unindexed"],1)
+
+    def test_manual_run_stops_on_provider_failure(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.save(lib,"first")
+            self.save(lib,"second")
+            attempts=[]
+            def fail(*args,**kwargs):
+                attempts.append(1)
+                raise ProviderError("fixture failure")
+            worker=self.worker(lib,fail)
+            worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",
+                max_input_tokens=40000,max_output_tokens=1024,max_documents=1,
+                selection=Selection(author=("HF",)),max_batches=None)
+            self.finish(worker)
+            self.assertEqual(worker.manual_status(LOCAL_OWNER,"reference")["reason"],"provider_error")
+            self.assertFalse(worker.tick())
+            self.assertEqual(len(attempts),1)
+
     def test_pause_fences_late_response_and_preserves_budget(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

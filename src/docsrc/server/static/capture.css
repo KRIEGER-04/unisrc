@@ -242,3 +242,17 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 #semantic-review-documents .toolbar>input[type=search]{flex:1 1 260px}
 #semantic-review-documents .toolbar>select{flex:1 1 180px}
 #semantic-review-documents .toolbar{width:100%}
+
+/* Explicit finite manual runs, independent of optional recurring schedules. */
+.manual-run-status{margin:16px 0}
+.manual-run-status .section-heading{margin:0}
+.manual-run-status .section-heading h3{margin:0 0 5px}
+.manual-run-status .meter{margin:10px 0}
+.manual-run-status>p:last-child{margin-bottom:0}
+#index-config .index-scope-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
+.index-scope-fields>label:not(.scope-all){display:flex;flex-direction:column;align-items:stretch;margin:0}
+.index-scope-fields>.scope-all,.index-scope-fields>p,.index-scope-fields>.toolbar{grid-column:1/-1;margin:0}
+.index-run-help{grid-column:1/-1;margin:0}
+#index-scope-result{overflow-wrap:anywhere}
+#index-author-coverage td button{padding:3px 0;text-align:left;min-height:24px;color:var(--accent)}
+@media(max-width:650px){#index-config .index-scope-fields{grid-template-columns:1fr}}

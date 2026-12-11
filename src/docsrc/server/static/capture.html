@@ -73,6 +73,7 @@
 </section>
 <section id="index-page" class="dashboard-page" hidden>
 <div class="page-heading"><div><p class="eyebrow">Research</p><h2>Indexing &amp; research</h2><p class="muted">Manage semantic classification, topic review and research exports.</p></div><button id="index-refresh" type="button" class="quiet">Refresh indexing</button></div>
+<div id="index-run-status" class="card manual-run-status"></div>
 <div class="index-nav" aria-label="Indexing sections">
 <button type="button" data-index-tab="index-build-view" aria-pressed="true">Indexing</button>
 <button type="button" data-index-tab="index-review-view" aria-pressed="false">Semantic review<span id="review-nav-count" class="nav-count" aria-hidden="true" hidden></span></button>
@@ -84,27 +85,35 @@
 <section id="index-build-view" data-index-view>
 <div id="index-progress" class="index-metrics"></div>
 <div class="toolbar"><button id="index-publish" type="button">Retry note publication</button><button id="index-views" type="button">Enable / refresh topic views</button></div>
-<div id="index-job" class="detail"></div>
 <div class="research-grid build-grid">
-<section class="card"><h3>Indexing configuration</h3>
+<section class="card"><h3>Run indexing</h3><p class="muted">Choose the sources, then run a fixed number of batches or finish the current selection.</p>
 <form id="index-config">
-<fieldset><legend>Source scope</legend>
-<label>Authors (one per line) <textarea id="index-authors" rows="2" maxlength="4096" placeholder="@haremfinacer"></textarea></label>
-<label>Tags (one per line) <textarea id="index-tags" rows="2" maxlength="4096"></textarea></label>
-<label><input id="index-all" type="checkbox"> All accepted sources in this collection</label>
+<fieldset class="index-scope-fields"><legend>Source selection</legend>
+<label>Authors <textarea id="index-authors" rows="2" maxlength="4096" placeholder="Exact author keys, one per line"></textarea></label>
+<label>Choose an existing author <select id="index-author-pick"><option value="">Choose from registered authors…</option></select></label>
+<label>Tags <textarea id="index-tags" rows="2" maxlength="4096" placeholder="One tag per line, e.g. hf-test"></textarea></label>
+<label class="scope-all"><input id="index-all" type="checkbox"> All accepted sources in this collection</label>
+<p id="index-extra-scope" class="muted" hidden></p>
+<div class="toolbar"><button id="index-check-scope" type="button">Check selection</button><span id="index-scope-result" role="status" class="muted">Check matching sources before running.</span></div>
 </fieldset>
 <label>Indexing model <input id="index-model" required maxlength="256" placeholder="codex or openai:MODEL"></label>
 <label>Input token limit <input id="index-input" type="number" min="4000" max="100000" value="40000" required></label>
 <label>Output token limit <input id="index-output" type="number" min="1024" max="16384" value="16384" required></label>
 <label>Documents per batch <input id="index-documents" type="number" min="1" max="128" value="64" required></label>
+<label>Batch limit for this run <input id="index-batches" type="number" min="1" max="100" value="1" required></label>
+<div class="toolbar"><button id="index-build" type="button" class="primary">Run indexing</button><button id="index-build-all" type="button">Run all matching sources</button></div>
+<p class="muted index-run-help">Documents per batch controls each model request. Batch limit controls the number of requests in this run. Long documents may use several requests. Run all uses the current unindexed selection, not future captures.</p>
+</form>
+<p class="muted">Use provider credentials in the server process environment. Manual runs stop at the chosen limit or when the selection is exhausted, and are independent of the daily recurring limit.</p>
+</section>
+<section class="card"><h3>Recurring indexing</h3><p class="muted">Optional. Save the source and model settings from the run form as a recurring schedule. Saving does not start inference.</p>
+<form id="index-schedule-config" class="form-grid">
 <label>Interval (seconds) <input id="index-interval" type="number" min="10" max="86400" value="60" required></label>
 <label>Daily scheduled batches <input id="index-daily" type="number" min="1" max="100" value="10" required></label>
-<div class="toolbar"><button id="index-build" type="button" class="primary">Index one batch</button><button type="submit">Save paused schedule</button><button id="index-load-config" type="button" class="quiet">Reload saved configuration</button></div>
-</form>
-<p class="muted">Use provider credentials in the server process environment. Saving a schedule does not send documents. Manual batches are separate from the daily scheduled limit.</p>
-</section>
-<section class="card"><h3>Automatic indexing</h3><p class="muted">A paused schedule never starts a model call. Resume only when you want recurring classification.</p><div id="index-schedule" class="rows"></div></section>
+<div class="toolbar"><button type="submit">Save paused schedule</button><button id="index-load-config" type="button" class="quiet">Reload saved configuration</button></div>
+</form><div id="index-schedule" class="rows"></div></section>
 </div>
+<section class="card"><div class="section-heading"><div><h3>Recent indexing activity</h3><p class="muted">Completed, failed and running jobs remain in the registry.</p></div><button id="index-open-history" type="button" class="quiet">Job history</button></div><div id="index-recent" class="table-scroll"></div></section>
 <section class="card"><h3>Author coverage</h3><div id="index-author-coverage" class="table-scroll"></div><button id="index-authors-next" type="button" hidden>Next authors</button></section>
 </section>
 <section id="index-search-view" data-index-view hidden><section class="card"><h3>Research corpus</h3>
@@ -124,8 +133,8 @@
 <section class="card"><h3>Review policy</h3>
 <form id="semantic-review-mode-form" class="toolbar">
 <label>Review mode <select id="semantic-review-mode">
+<option value="review-new" selected>Review new topics</option>
 <option value="automatic">Automatic — commit all</option>
-<option value="review-new">Review new topics</option>
 <option value="review-all">Review all assignments</option>
 </select></label><button type="submit">Save review mode</button>
 </form>

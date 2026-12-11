@@ -51,6 +51,9 @@ class SemanticPipelineTest(unittest.TestCase):
         self.state=self.root/"state"
         self.vault=self.root/"vault"
         initialize(self.state,self.vault)
+        from docsrc.core.semantic_review import configure
+        with open_installation(self.state) as (i,db):
+            configure(Library(i,db),LOCAL_OWNER,"reference",0,"automatic")
 
     def save(self,lib,key,body,author="HF",request=None):
         return lib.save(LOCAL_OWNER,IntakeRequest(request or key,"reference",AdmissionPolicy.AUTO_SAVE,packet(key,body,author)))
@@ -111,7 +114,7 @@ class SemanticPipelineTest(unittest.TestCase):
             topics=tuple(Topic(f"{n:032x}",f"theme-{n}",f"Theme {n}","Synthetic scope")
                          for n in range(1,161))
             reg=SemanticRegistry(db)
-            reg.replace_taxonomy(LOCAL_OWNER,"reference",0,Taxonomy(topics))
+            reg.replace_taxonomy(LOCAL_OWNER,"reference",reg.taxonomy(LOCAL_OWNER,"reference")[0],Taxonomy(topics))
             prepared=self.prepare(lib)
             response={"new_topics":[],"documents":[{"version_id":receipt.version_id,
                       "topics":[t.path for t in topics],"summary":"Many independent themes."}]}

@@ -1,6 +1,6 @@
 const field = id => document.getElementById(id);
 let pending, csrf, next, selectedCollection;
-let activePage = "overview-page", libraryNext, captureNext;
+let activePage = "overview-page", activeIndexTab="index-build-view", libraryNext, captureNext;
 const selectedStage = new Map();
 // randomUUID requires a secure context; getRandomValues is also available on
 // explicitly selected private HTTP origins. Keep cryptographic UUIDv4 IDs.
@@ -281,7 +281,8 @@ async function connected(session) {
   field("trusted-warning").hidden=session.authentication!=="trusted"||["127.0.0.1","localhost"].includes(location.hostname);
   field("token").value="";field("connect").hidden=true;field("dashboard").hidden=false;
   const available=session.collections||[];
-  const requested=new URLSearchParams(location.hash.slice(1)).get("collection");
+  const route=new URLSearchParams(location.hash.slice(1));
+  const requested=route.get("collection");
   selectedCollection=available.length===1?available[0]:available.includes(requested)?requested:null;
   const selector=field("collection-select");
   selector.replaceChildren(new Option("Choose collection",""),...available.map(id=>new Option(id,id)));
@@ -293,7 +294,12 @@ async function connected(session) {
   field("dashboard-nav").hidden=!selectedCollection;
   field("dest").replaceChildren(...(selectedCollection?[new Option(selectedCollection,selectedCollection)]:[]));
   field("capture").hidden=!selectedCollection;
-  if(selectedCollection) await showPage(activePage);
+  if(selectedCollection) {
+    const requestedPage=route.get("page"),requestedTab=route.get("index");
+    if(document.querySelectorAll(".dashboard-page").length&&[...document.querySelectorAll(".dashboard-page")].some(p=>p.id===requestedPage))activePage=requestedPage;
+    if([...document.querySelectorAll("[data-index-view]")].some(p=>p.id===requestedTab))activeIndexTab=requestedTab;
+    await showPage(activePage);
+  }
   else {
     for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=true;
     field("status").textContent="Choose a collection to continue.";
@@ -301,9 +307,15 @@ async function connected(session) {
 }
 field("connect").onsubmit=report(async()=>connected(await call("/api/v2/session",{},field("token").value)));
 field("logout").onclick=report(async()=>{await call("/api/v2/session/logout",{});location.reload();});
+function rememberNavigation() {
+  if(!selectedCollection)return;
+  const route=new URLSearchParams({collection:selectedCollection,page:activePage});
+  if(activePage==="index-page")route.set("index",activeIndexTab);
+  history.replaceState(null,"","#"+route.toString());
+}
 async function showPage(page) {
   if(!selectedCollection)return;
-  activePage=page;
+  activePage=page;rememberNavigation();
   for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=p.id!==page;
   for(const b of document.querySelectorAll("[data-panel]")){
     const current=b.dataset.panel===page;b.setAttribute("aria-pressed",String(current));
@@ -315,7 +327,7 @@ async function showPage(page) {
   else if(page==="capture-page")await captures();
   else if(page==="staging-page")await list();
   else if(page==="library-page")await library();
-  else if(page==="index-page")await indexDashboard(true);
+  else if(page==="index-page"){await indexDashboard(true);await showIndexTab(activeIndexTab);}
   else if(page==="connectors-page")await connectors();
   else if(page==="consumers-page")await consumers();
   else if(page==="settings-page")await settings();
@@ -788,19 +800,89 @@ function loadIndexConfig() {
       ["index-documents",s.max_documents],["index-interval",s.interval_seconds],["index-daily",s.max_batches_per_day]])
     field(id).value=String(value);
   if(!field("dossier-model").value)field("dossier-model").value=s.model;
+  markScopeUnchecked();
 }
 function modelOptions() {
   return {model:field("index-model").value.trim(),max_input_tokens:numberOf("index-input"),
     max_output_tokens:numberOf("index-output")};
 }
-function batchOptions() {
+function scopeOptions() {
   const s=indexState?.schedule;
   // Preserve CLI-defined date/kind restrictions while editing an existing
-  // configuration. The saved revision fences concurrent owner edits.
+  // configuration, and expose those inherited filters instead of hiding them.
   const prior=s&&s.revision===indexFormRevision?s.selector:null;
-  return {...modelOptions(),author:linesOf("index-authors"),tags:linesOf("index-tags"),
+  return {author:linesOf("index-authors"),tags:linesOf("index-tags"),
     kind:prior?.kind||[],since:prior?.since||null,until:prior?.until||null,
-    all_sources:field("index-all").checked,max_documents:numberOf("index-documents")};
+    all_sources:field("index-all").checked};
+}
+function batchOptions() {
+  return {...modelOptions(),...scopeOptions(),max_documents:numberOf("index-documents")};
+}
+function markScopeUnchecked(){
+  const scope=scopeOptions(),extra=field("index-extra-scope");
+  const parts=[scope.kind.length?"Kinds: "+scope.kind.join(", "):"",scope.since?"Since "+scope.since:"",scope.until?"Until "+scope.until:""].filter(Boolean);
+  extra.hidden=!parts.length;extra.textContent=parts.length?"Also using saved schedule filters: "+parts.join(" · "):"";
+  field("index-scope-result").textContent="Check matching sources before running.";
+}
+async function checkIndexScope(scope=scopeOptions()){
+  const any=scope.author.length||scope.tags.length||scope.kind.length||scope.since||scope.until;
+  if(scope.all_sources&&any)throw Error("Clear the source filters or uncheck all sources.");
+  if(!scope.all_sources&&!any)throw Error("Choose an author or tag, or explicitly select all sources.");
+  const result=await call(indexEndpoint("scope"),scope);
+  const el=field("index-scope-result");el.replaceChildren();
+  if(result.catalog_missing)badge(el,result.catalog_missing+" catalog projections need reconciliation","warn");
+  else if(!result.matched)badge(el,"No matching sources","warn");
+  else if(!result.unindexed)badge(el,"All matching sources already indexed","good");
+  else badge(el,formatNumber(result.unindexed)+" ready to index","good");
+  append(el,"span"," "+formatNumber(result.matched)+" matched · "+formatNumber(result.indexed)+" already indexed");
+  return result;
+}
+for(const id of ["index-authors","index-tags","index-all"])field(id).addEventListener("input",markScopeUnchecked);
+field("index-author-pick").onchange=()=>{
+  const pick=field("index-author-pick");
+  if(!pick.value)return;
+  const authors=linesOf("index-authors");
+  if(!authors.includes(pick.value))field("index-authors").value=[...authors,pick.value].join("\n");
+  field("index-all").checked=false;pick.value="";markScopeUnchecked();
+};
+field("index-check-scope").onclick=report(()=>checkIndexScope());
+function runReason(reason){
+  return ({scope_exhausted:"No more eligible source versions from this run.",batch_limit:"Batch limit reached.",
+    operator_stop:"Stopped at your request.",operator_cancelled:"Current batch cancelled; no further batches will start.",
+    source_changed:"A source changed during indexing.",blocked_sources:"Remaining sources need attention (section or input limits).",
+    provider_error:"Model request failed.",invalid_response:"Model response failed validation.",publication_failed:"Classification committed, but note publication needs attention.",
+    prepare_failed:"Could not prepare the next batch. Check scope, credentials and taxonomy/input budget.",
+    interrupted:"Job was interrupted."})[reason]||humanLabel(reason||"");
+}
+function renderManualRun(s){
+  const panel=field("index-run-status");panel.replaceChildren();
+  const head=append(panel,"div","");head.className="section-heading";
+  const left=append(head,"div","");append(left,"h3","Indexing activity");
+  const run=s.manual_run,active=run&&["running","stopping"].includes(run.state);
+  badge(head,active?run.state:s.running_job?"running":run?.state||"idle",active?"accent":run?.state==="failed"?"danger":run?.state==="blocked"?"warn":run?.state==="completed"?"good":"neutral");
+  if(run){
+    quietText(left,run.model+" · "+(run.max_batches===null?"All matching source versions":run.max_batches+" batch limit"));
+    meter(panel,"Sources indexed by this run",run.indexed,run.selected);
+    quietText(panel,formatNumber(run.completed_batches)+" completed · "+formatNumber(run.attempted_batches)+" attempted batches"+
+      (run.max_batches===null?"":" / "+run.max_batches)+
+      (run.job_id?" · Processing current batch":run.state==="running"?" · Preparing next batch":""));
+    if(run.reason)append(panel,"p",runReason(run.reason));
+    if(active)button(panel,run.stop_requested?"Stop requested":"Stop after current batch",async()=>{
+      await call(indexEndpoint("stop-run"),{run_id:run.run_id});await indexDashboard(false);
+    },"quiet").disabled=run.stop_requested;
+  }else quietText(left,s.running_job?"A semantic job is running.":"No manual run in progress.");
+  if(s.running_job){
+    quietText(panel,humanLabel(s.running_job.kind)+" · "+s.running_job.model+" · "+shortDate(s.running_job.created_at));
+    button(panel,"Cancel current job",async()=>{
+      if(!confirm("Fence this job's result? A request already sent may still incur charges."))return;
+      await call(indexEndpoint("cancel"),{job_id:s.running_job.id});await indexDashboard(false);
+    },"danger");
+  }
+  if(s.publication_intents)badge(panel,"Unfinished publication requires recovery","warn");
+  quietText(panel,s.views.enabled?(s.views.complete?"Generated views enabled.":"Generated views require refresh."):"Generated views disabled.");
+  field("index-build").disabled=!!(active||s.running_job||s.schedule?.enabled);
+  field("index-build-all").disabled=field("index-build").disabled;
+  if(s.schedule?.enabled)quietText(panel,"Pause recurring indexing to start a manual run.");
 }
 function confirmHosted(model,description) {
   return confirm(description+" in "+selectedCollection+" using "+model+
@@ -821,15 +903,7 @@ async function indexStatus() {
     " reported provider cost across "+s.usage.priced_batches+" priced jobs (not a complete bill).":"No provider cost reported.");
   if(s.catalog_missing)badge(progress,s.catalog_missing+" catalog sources require reconciliation","warn");
   const count=field("review-nav-count");count.hidden=!s.pending_review_documents;count.textContent=formatNumber(s.pending_review_documents);
-  const current=field("index-job");current.replaceChildren();
-  badge(current,s.running_job?"running":"idle");
-  append(current,"p",s.running_job?humanLabel(s.running_job.kind)+" · "+s.running_job.model+" · "+shortDate(s.running_job.created_at):"No running semantic job.");
-  if(s.running_job)button(current,"Cancel current job",async()=>{
-    if(!confirm("Fence this job's result? A request already sent may still incur charges."))return;
-    await call(indexEndpoint("cancel"),{job_id:s.running_job.id});await indexDashboard(false);
-  });
-  if(s.publication_intents)append(current,"p","Unfinished publication requires recovery before more indexing.");
-  append(current,"p",s.views.enabled?(s.views.complete?"Generated views enabled.":"Generated views require refresh."):"Generated views are disabled.");
+  renderManualRun(s);
   const config=field("index-schedule");config.replaceChildren();
   if(s.schedule){
     const q=s.schedule;
@@ -848,17 +922,32 @@ async function indexStatus() {
       // form had a different saved revision, require an explicit reload.
       if(indexFormRevision===q.revision)indexFormRevision=indexState.schedule.revision;
     });
-    field("index-config").querySelector("button[type=submit]").disabled=q.enabled;
+    field("index-schedule-config").querySelector("button[type=submit]").disabled=q.enabled;
   }else append(config,"p","No automatic schedule configured.");
-  indexTable(field("index-history"),["Kind","Model","State","Started","Input / output","Error"],s.recent_jobs.map(j=>
-    [j.kind,j.model,j.state,j.created_at,(j.input_tokens??"—")+" / "+(j.output_tokens??"—"),j.error_code||"—"]));
+  const historyRows=s.recent_jobs.map(j=>[j.kind,j.model,j.state,shortDate(j.created_at),(j.input_tokens??"—")+" / "+(j.output_tokens??"—"),j.error_code||"—"]);
+  const historyHeaders=["Kind","Model","State","Started","Input / output","Error"];
+  indexTable(field("index-history"),historyHeaders,historyRows);
+  indexTable(field("index-recent"),historyHeaders,historyRows.slice(0,5));
   updateReviewStatus(s);
   return s;
 }
 async function authorCoverage(offset=0) {
   const data=await call(indexEndpoint("authors")+"?limit=50&offset="+offset);
-  indexTable(field("index-author-coverage"),["Author","Indexed / total","Unindexed","Failed unindexed","Stale notes"],
+  const panel=field("index-author-coverage");
+  indexTable(panel,["Author","Indexed / total","Unindexed","Failed unindexed","Stale notes"],
     data.items.map(a=>[a.display,a.indexed+" / "+a.sources,a.unindexed,a.failed_unindexed,a.stale_projections]));
+  panel.querySelectorAll("tbody tr").forEach((row,i)=>{
+    const cell=row.firstElementChild,author=data.items[i];cell.replaceChildren();
+    button(cell,author.display,()=>{
+      const authors=linesOf("index-authors");
+      if(!authors.includes(author.author_key))field("index-authors").value=[...authors,author.author_key].join("\n");
+      field("index-all").checked=false;markScopeUnchecked();
+      field("index-authors").focus();
+    },"quiet");
+  });
+  const pick=field("index-author-pick");
+  if(offset===0)pick.replaceChildren(new Option("Choose from registered authors…",""));
+  for(const a of data.items)if(![...pick.options].some(o=>o.value===a.author_key))pick.append(new Option(a.display+" ("+a.unindexed+" unindexed)",a.author_key));
   authorNext=data.next_offset;field("index-authors-next").hidden=authorNext===null;
 }
 function renderIndexTopics() {
@@ -1125,6 +1214,7 @@ field("semantic-review-prev").onclick=report(()=>canReloadReview()?reviewPanel(M
 field("semantic-review-next").onclick=report(()=>canReloadReview()?reviewPanel(reviewNext):undefined);
 
 async function showIndexTab(id) {
+  activeIndexTab=id;rememberNavigation();
   for(const p of document.querySelectorAll("[data-index-view]"))p.hidden=p.id!==id;
   for(const b of document.querySelectorAll("[data-index-tab]"))b.setAttribute("aria-pressed",String(b.dataset.indexTab===id));
   if(id==="index-review-view"&&!reviewDirty)await reviewPanel(reviewLoaded?reviewOffset:0);
@@ -1148,17 +1238,33 @@ field("index-load-config").onclick=report(async()=>{await indexStatus();loadInde
 field("index-authors-next").onclick=report(()=>authorCoverage(authorNext));
 field("index-dossiers-next").onclick=report(()=>dossierPanel(dossierNext));
 field("index-topic-filter").oninput=renderIndexTopics;
-field("index-config").onsubmit=report(async()=>{
+field("index-config").onsubmit=report(()=>runIndex(false));
+field("index-schedule-config").onsubmit=report(async()=>{
+  if(!field("index-config").reportValidity())return;
   await call(indexEndpoint("schedule"),{...batchOptions(),revision:indexFormRevision,interval_seconds:numberOf("index-interval"),
     max_batches_per_day:numberOf("index-daily"),allow_hosted:false});
   await indexDashboard(true);field("status").textContent="Paused indexing schedule saved.";
 });
-field("index-build").onclick=report(async()=>{
+async function runIndex(all){
   if(!field("index-config").reportValidity())return;
-  const body=batchOptions();if(!confirmHosted(body.model,"Index one selected batch"))return;
-  const result=await call(indexEndpoint("build"),{...body,allow_hosted:true});await indexDashboard(false);
-  field("status").textContent=result.state==="idle"?"No eligible batch; inspect blocked or unindexed sources.":"Indexing batch started.";
-});
+  const body=batchOptions(),scope=await checkIndexScope();
+  if(scope.catalog_missing||!scope.unindexed){
+    field("status").textContent=scope.catalog_missing?"Reconcile missing catalog projections first.":
+      !scope.matched?"No sources match the selected authors and tags.":"All matching sources are already indexed.";
+    return;
+  }
+  const max_batches=all?null:numberOf("index-batches");
+  const desc=all?"Index all "+scope.unindexed+" currently matching unindexed sources":
+    "Index up to "+max_batches+" batches of "+body.max_documents+" documents ("+scope.unindexed+" unindexed sources match)";
+  if(!confirmHosted(body.model,desc))return;
+  const result=await call(indexEndpoint("build"),{...body,max_batches,allow_hosted:true});await indexDashboard(false);
+  field("status").textContent=result.state==="idle"?
+    (result.reason==="no_matching_sources"?"No matching sources.":"All matching sources already indexed."):
+    result.state==="running"?"Indexing run started. You may reload or close this page.":runReason(result.reason);
+}
+field("index-build").onclick=report(()=>runIndex(false));
+field("index-build-all").onclick=report(()=>runIndex(true));
+field("index-open-history").onclick=report(()=>showIndexTab("index-history-view"));
 field("index-publish").onclick=report(async()=>{
   const result=await call(indexEndpoint("publish"),{limit:128});await indexDashboard(false);
   field("status").textContent=result.published+" published · "+result.pending+" pending · "+result.failures.length+" failures";

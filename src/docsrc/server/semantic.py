@@ -27,20 +27,31 @@ class ModelInput(Strict):
     allow_hosted: bool=False
 
 
-class BatchInput(ModelInput):
+class ScopeInput(Strict):
     author: list[str]=Field(default_factory=list,max_length=32)
     tags: list[str]=Field(default_factory=list,max_length=32)
     kind: list[str]=Field(default_factory=list,max_length=32)
     since: str|None=Field(default=None,max_length=10)
     until: str|None=Field(default=None,max_length=10)
     all_sources: bool=False
-    max_documents: int=Field(default=64,ge=1,le=128)
-
     def selection(self) -> Selection:
         selection=Selection(tuple(self.author),tuple(self.tags),tuple(self.kind),self.since,self.until)
         if (selection==Selection())!=self.all_sources:
             raise ValueError("explicitly select all sources or at least one filter, not both")
         return selection
+
+
+class BatchInput(ModelInput,ScopeInput):
+    max_documents: int=Field(default=64,ge=1,le=128)
+
+
+class BuildInput(BatchInput):
+    # Null explicitly selects every currently matching unindexed version.
+    max_batches: int|None=Field(default=1,ge=1,le=100)
+
+
+class StopRunInput(Strict):
+    run_id: str=Field(pattern=r"^[0-9a-f]{32}$")
 
 
 class ScheduleInput(BatchInput):
@@ -104,13 +115,14 @@ class ReviewDocumentsInput(Strict):
     edits: list[ReviewDocumentInput]=Field(min_length=1,max_length=128)
 
 
-def status(library,actor,collection: str) -> dict:
+def status(library,actor,collection: str,worker=None) -> dict:
     value=SemanticRegistry(library.db).status(actor,collection)
     recent=[dict(r) for r in library.db.execute("""SELECT id,kind,model,state,created_at,finished_at,
         input_tokens,output_tokens,cost,error_code FROM semantic_jobs
         WHERE collection=? ORDER BY created_at DESC,id LIMIT 20""",(collection,))]
     inventory=author_views.inventory(library,collection)
     return {**value,"collection":collection,"recent_jobs":recent,
+            "manual_run":worker.manual_status(actor,collection) if worker is not None else None,
             "views":{"enabled":inventory is not None,"complete":bool(inventory and inventory["complete"])},
             "catalog_missing":Catalog(library).missing_count(actor,collection)}
 
@@ -166,7 +178,7 @@ def start(worker,actor,collection: str,kind: str,m: ModelInput) -> dict:
     parse_model(m.model)
     options={"max_input_tokens":m.max_input_tokens,"max_output_tokens":m.max_output_tokens}
     if kind=="classify":
-        options.update(selection=m.selection(),max_documents=m.max_documents)
+        options.update(selection=m.selection(),max_documents=m.max_documents,max_batches=m.max_batches)
     elif kind=="dossier":
         options.update(topic=m.topic,author=m.author)
     return worker.start_manual(actor,collection,kind,m.model,**options)

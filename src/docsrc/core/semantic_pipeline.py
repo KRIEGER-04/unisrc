@@ -174,7 +174,8 @@ def _long_payload(db, collection: str, source_id: str, doc: dict,
 
 def prepare(library, actor: Actor, collection: str, selection: Selection, model: str, *,
             max_input_tokens: int, max_documents: int = 64,
-            schedule: tuple[int,str] | None = None) -> dict:
+            schedule: tuple[int,str] | None = None,
+            version_ids: tuple[str, ...] | None = None) -> dict:
     """Select verified full bodies, then durably claim their exact versions.
 
     No provider call while holding the writer. Oversized sources are processed
@@ -214,7 +215,7 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
     stop = False
     while examined < MAX_SCAN and not stop:
         rows = catalog.rows(actor, selection, collection, limit=min(128, MAX_SCAN-examined),
-                            offset=offset, semantic_unindexed=True)
+                            offset=offset, semantic_unindexed=True,version_ids=version_ids)
         if not rows:
             break
         for row in rows:

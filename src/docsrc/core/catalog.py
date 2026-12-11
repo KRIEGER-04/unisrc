@@ -243,15 +243,44 @@ class Catalog:
             WHERE """+" AND ".join(conditions),args).fetchone()
         return {**dict(row),"unindexed":row["sources"]-row["indexed"]}
 
+    def indexing_scope(self, actor: Actor, selection: Selection, collection: str = "reference",
+                       *, snapshot: bool = False) -> dict:
+        """Exact indexing selection (not research coverage's pre-topic denominator).
+
+        Optionally capture only the currently eligible version IDs for a finite
+        manual run. Later saves/revisions must never expand that authorization.
+        """
+        actor.require(collection)
+        if selection.topics:
+            raise ValueError("indexing selection does not support topic filters")
+        conditions,args=self._scope(selection,collection)
+        source_sql=""" FROM sources s JOIN versions v ON v.id=s.current_version_id
+            JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
+            JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
+            LEFT JOIN semantic_classifications sc
+              ON (sc.collection,sc.source_id,sc.version_id)=(s.collection,s.id,v.id)
+            WHERE """+" AND ".join(conditions)
+        row=self.db.execute("SELECT count(*) AS matched,count(sc.source_id) AS indexed"+source_sql,args).fetchone()
+        result={**dict(row),"unindexed":row["matched"]-row["indexed"],
+                "catalog_missing":self.missing_count(actor,collection)}
+        if snapshot:
+            result["versions"]=tuple(r[0] for r in self.db.execute(
+                "SELECT v.id"+source_sql+" AND sc.source_id IS NULL ORDER BY v.accepted_at DESC,s.id",args))
+        return result
+
     def rows(self, actor: Actor, selection: Selection, collection: str = "reference",
              *, query: str | None = None, limit: int = 100, offset: int = 0,
-             semantic_unindexed: bool = False) -> list[dict]:
+             semantic_unindexed: bool = False,
+             version_ids: tuple[str, ...] | None = None) -> list[dict]:
         actor.require(collection)
         if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid library page")
         conditions,args=self._scope(selection,collection)
         if semantic_unindexed:
             conditions.append("sc.source_id IS NULL")
+        if version_ids is not None:
+            conditions.append("v.id IN (SELECT value FROM json_each(?))")
+            args.append(json.dumps(version_ids))
         from .semantic_registry import SemanticRegistry
         taxonomy=None
         if selection.topics or query is not None:

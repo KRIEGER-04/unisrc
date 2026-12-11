@@ -19,7 +19,7 @@ MODES = ("automatic", "review-new", "review-all")
 
 def mode_for(db, collection: str) -> str:
     row = db.execute("SELECT mode FROM semantic_review_settings WHERE collection=?",(collection,)).fetchone()
-    return row[0] if row else "automatic"
+    return row[0] if row else "review-new"
 
 
 def provisional_ids(db, collection: str) -> set[str]:
@@ -127,7 +127,8 @@ def configure(library, actor: Actor, collection: str, revision: int, mode: str) 
     _begin(library,actor,collection,revision)
     if mode not in MODES:
         raise ValueError("unknown semantic review mode")
-    if mode!=mode_for(library.db,collection):
+    if mode!=mode_for(library.db,collection) or not library.db.execute(
+            "SELECT 1 FROM semantic_review_settings WHERE collection=?",(collection,)).fetchone():
         with library.db:
             library.db.execute("""INSERT INTO semantic_review_settings VALUES (?,?)
                 ON CONFLICT(collection) DO UPDATE SET mode=excluded.mode""",(collection,mode))
