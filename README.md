@@ -188,6 +188,8 @@ eval "$(doc completion zsh)"
 
 If your zsh framework already calls `compinit`, only add the last line after it. For Bash, add `eval "$(doc completion bash)"` to `~/.bashrc` (or the startup file sourced by your interactive Bash). Start a new shell or source the configuration. Complete commands, nested subcommands, options, option values and input paths with Tab. Local completion also suggests saved author keys, tags, named destinations and collection IDs; it reads only the selected installation, never retrieves documents, starts the service, or contacts remote hosts. A missing, busy or ambiguous local registry does not block ordinary command completion. Shell registration is explicit; installation never edits shell files.
 
+Author-timeline discovery reports provider HTTP status, network errors and specific response-validation failures. `--page-size` requests an upstream page size; up to 100 returned statuses may be processed to avoid dropping rows when FxTwitter expands timeline modules. Failures do not advance the cursor.
+
 
 ### Reference corpus integrity checkpoint
 

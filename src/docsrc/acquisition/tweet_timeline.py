@@ -15,6 +15,7 @@ from urllib.parse import urlencode, urlsplit
 
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, SourceIdentity, fingerprint, sha256
 from .tweet_fetch import live_http
+from .network import ProviderResponseError
 from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key
 
 HOST = "api.fxtwitter.com"
@@ -149,7 +150,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
                count: int=20, cursor: str | None=None, include_replies: bool=False, include_thread: bool=True,
                media: str="images", image_max_bytes: int=8*1024**2,
                video_max_bytes: int=25*1024**2, get: Fetcher | None=None,
-               max_page_bytes: int=MAX_PAGE_BYTES) -> TimelinePage:
+               max_page_bytes: int=MAX_PAGE_BYTES, max_page_items: int=MAX_PAGE_SIZE) -> TimelinePage:
     handle=author_handle(author_url)
     if type(include_thread) is not bool or media not in {"none","images","videos","all"} or any(
             type(n) is not int or not 1<=n<=25*1024**2 for n in (image_max_bytes,video_max_bytes)):
@@ -159,7 +160,9 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     if type(count) is not int or not 1<=count<=MAX_PAGE_SIZE or type(include_replies) is not bool:
         raise ValueError("invalid timeline page options")
     if type(max_page_bytes) is not int or not 1<=max_page_bytes<=MAX_PAGE_BYTES:
-        raise ValueError("invalid timeline page budget")
+        raise ValueError("invalid timeline page byte budget")
+    if type(max_page_items) is not int or not count<=max_page_items<=MAX_PAGE_SIZE:
+        raise ValueError("invalid timeline page item budget")
     cursor=cursor_value(cursor)
     params={"count":count}
     if include_replies:
@@ -170,36 +173,62 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     # page and may hide relevant results. Filter exact UTC bounds ourselves.
     endpoint=f"https://{HOST}/2/profile/{handle}/statuses?"+urlencode(params)
     raw=(get(endpoint,max_page_bytes,HOST) if get is not None else
-         live_http(endpoint,limit=max_page_bytes,retries=1))
+         live_http(endpoint,limit=max_page_bytes))
     if not isinstance(raw,bytes) or not raw or len(raw)>max_page_bytes:
-        raise ValueError("timeline response exceeds byte budget or is empty")
-    response=json.loads(raw)
-    if not isinstance(response,dict) or response.get("code")!=200:
-        raise ValueError("timeline provider did not return a successful page")
+        raise ProviderResponseError("empty or oversized timeline response")
+    try:
+        response=json.loads(raw)
+    except (UnicodeError,json.JSONDecodeError,RecursionError) as exc:
+        raise ProviderResponseError("timeline response is not valid JSON") from exc
+    if not isinstance(response,dict):
+        raise ProviderResponseError("timeline response is not a JSON object")
+    code=response.get("code")
+    if code!=200:
+        if type(code) is int and 100<=code<=599:
+            raise ProviderResponseError(f"FxTwitter timeline API code {code}")
+        raise ProviderResponseError("timeline response lacks a valid success code")
     results=response.get("results")
-    if not isinstance(results,list) or len(results)>count:
-        raise ValueError("invalid timeline result count")
+    if not isinstance(results,list):
+        raise ProviderResponseError("timeline response lacks a results array")
+    # FxTwitter forwards count to upstream GraphQL and flattens timeline
+    # modules; its implementation does not slice the returned status array.
+    # Treat count as a request hint, accept the complete bounded page, and
+    # never truncate rows and advance past them.
+    if len(results)>max_page_items:
+        raise ProviderResponseError(f"timeline returned {len(results)} statuses; page item budget is {max_page_items}")
     pagination=response.get("cursor")
-    if pagination is not None and not isinstance(pagination,dict):
-        raise ValueError("invalid timeline pagination")
-    bottom=cursor_value((pagination or {}).get("bottom"))
+    if not isinstance(pagination,dict) or "bottom" not in pagination:
+        raise ProviderResponseError("timeline response lacks a bottom cursor")
+    try:
+        bottom=cursor_value(pagination["bottom"])
+    except ValueError as exc:
+        raise ProviderResponseError("invalid timeline continuation cursor") from exc
     if bottom is not None and bottom==cursor:
-        raise ValueError("timeline cursor did not advance")
+        raise ProviderResponseError("timeline cursor did not advance")
     page_digest=sha256(raw)
     entries=[]
     other=outside=0
     seen=set()
-    for raw_node in results:
+    for ordinal,raw_node in enumerate(results,1):
         if not isinstance(raw_node,dict):
-            raise ValueError("invalid timeline result")
+            raise ProviderResponseError(f"timeline row {ordinal} is not an object")
         if raw_node.get("type")=="tombstone":
             # Unavailable/deleted posts are not new content. A missing status
             # is never a deletion command.
             continue
-        node=validate_status(raw_node)
+        try:
+            node=validate_status(raw_node)
+        except (ValueError,TypeError,AttributeError,OverflowError) as exc:
+            # validate_status errors have fixed local text, never provider data.
+            detail=str(exc) if isinstance(exc,ValueError) and str(exc) in {
+                "invalid timeline status identity","timeline status URL does not match native ID",
+                "expected an X/Twitter status URL","missing timeline author identity",
+                "missing timeline status text","timeline status has no verified creation time"
+            } else "invalid status fields"
+            raise ProviderResponseError(f"timeline row {ordinal}: {detail}") from exc
         sid=live_node_id(node)
         if sid in seen:
-            raise ValueError("duplicate status ID within timeline page")
+            raise ProviderResponseError("duplicate status ID within timeline page")
         seen.add(sid)
         author=node["author"]
         if normalize_twitter_author_key(author["screen_name"])!=handle:
@@ -212,7 +241,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         content=_json(_content(node))
         evidence=_json(node)
         if len(content)>MAX_RECORD_BYTES or len(evidence)>MAX_RECORD_BYTES:
-            raise ValueError("timeline status exceeds per-record byte budget")
+            raise ProviderResponseError(f"timeline row {ordinal} exceeds per-record byte budget")
         record=Artifact("tweet_record","timeline-content.json","application/json",content)
         observations=(Artifact("provider_record","timeline-status.json","application/json",evidence),
                       Artifact("provenance","timeline-page.json","application/json",

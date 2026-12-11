@@ -8,6 +8,8 @@ import time
 from uuid import uuid4
 
 from docsrc.acquisition.tweet_timeline import canonical_author, cursor_value, bound_date, fetch_page
+from docsrc.acquisition.network import failure_detail
+from urllib.error import HTTPError
 from .commands import Actor, CoreError, IntegrityError, IntakeRequest
 from .intake import acquire
 from .library import Library
@@ -70,8 +72,16 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
                 page=fetch_page(url,begin=begin,end=end,count=page_size,cursor=current,
                     include_replies=include_replies,include_thread=include_thread,media=media,image_max_bytes=image_max_bytes,
                     video_max_bytes=video_max_bytes)
-            except (OSError,ValueError,CoreError):
-                report["error"]="timeline page unavailable or invalid; retry this cursor"
+            except (OSError,ValueError,CoreError) as exc:
+                detail=failure_detail(exc)
+                if isinstance(exc,HTTPError):
+                    if exc.code==404:
+                        detail += " (account not found, unavailable, or empty timeline)"
+                    elif exc.code==429:
+                        detail += " (rate limited; retry later)"
+                    elif exc.code>=500:
+                        detail += " (provider/upstream failure)"
+                report["error"]=f"FxTwitter timeline request failed: {detail}; page not advanced"
                 break
             report["scanned"]+=page.scanned
             report["skipped_other_author"]+=page.skipped_other_author
