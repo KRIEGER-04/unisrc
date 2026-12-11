@@ -53,13 +53,17 @@ class SemanticRegistry:
         if self.db.execute("SELECT 1 FROM semantic_note_intents WHERE collection=?",(collection,)).fetchone():
             raise Conflict("recover unfinished semantic note publication first")
 
-    def taxonomy(self, actor: Actor, collection: str) -> tuple[int, Taxonomy]:
+    def taxonomy(self, actor: Actor, collection: str, *, include_provisional: bool = False) -> tuple[int, Taxonomy]:
         actor.require(collection)
+        if include_provisional and not actor.can_manage_identity:
+            raise CoreError("provisional taxonomy requires owner access")
         state = self.db.execute("SELECT revision FROM semantic_taxonomies WHERE collection=?",
                                 (collection,)).fetchone()
         topics = tuple(Topic(r["id"], r["path"], r["label"], r["description"], tuple(json.loads(r["aliases"])))
-                       for r in self.db.execute("SELECT * FROM semantic_topics WHERE collection=? ORDER BY path",
-                                                (collection,)))
+                       for r in self.db.execute("""SELECT t.* FROM semantic_topics t WHERE t.collection=?
+                           AND (? OR NOT EXISTS (SELECT 1 FROM semantic_provisional_topics p
+                               WHERE (p.collection,p.topic_id)=(t.collection,t.id))) ORDER BY t.path""",
+                                                (collection,int(include_provisional))))
         return (state[0] if state else 0), Taxonomy(topics)
 
     def replace_taxonomy(self, actor: Actor, collection: str, expected_revision: int,
@@ -76,6 +80,8 @@ class SemanticRegistry:
         # Reconstruct from the immutable topic values rather than trusting
         # mutable lookup dictionaries on a caller-supplied Taxonomy instance.
         taxonomy = Taxonomy(tuple(taxonomy.by_id.values()))
+        from .semantic_review import require_settled
+        require_settled(self.db,collection)
         revision, old = self.taxonomy(actor, collection)
         if revision != expected_revision:
             raise Conflict("taxonomy changed; reload before editing")
@@ -204,7 +210,10 @@ class SemanticRegistry:
         job = self._running(collection, job_id)
         if job["kind"]!="classify":
             raise Conflict("job is not a source classification")
-        revision, taxonomy = self.taxonomy(actor, collection)
+        from .semantic_review import mode_for, provisional_ids
+        revision, taxonomy = self.taxonomy(actor, collection, include_provisional=True)
+        mode = mode_for(self.db,collection)
+        provisional = provisional_ids(self.db,collection)
         if job["taxonomy_revision"] != revision:
             raise Conflict("taxonomy changed during semantic batch")
         items = self.db.execute("""SELECT i.source_id,i.version_id,s.current_version_id,s.visibility
@@ -234,11 +243,19 @@ class SemanticRegistry:
                 results = (Classification(expected[0],all_topics,results[0].summary),)
         elif any(sections.progress(self.db,collection,item["source_id"],item["version_id"]) for item in items):
             raise Conflict("source has unfinished section progress")
+        # In automatic mode an unresolved provisional parent must not become
+        # approved implicitly through creation of a descendant.
+        proposed_paths = {taxonomy.by_id[tid].path for tid in provisional}
+        new_pending = {t.id for t in additions if mode != "automatic" or any(
+            t.path.startswith(path + "/") for path in proposed_paths)}
+        provisional.update(new_pending)
         with self.db:
             if additions:
                 for topic in additions:
                     self.db.execute("INSERT INTO semantic_topics VALUES (?,?,?,?,?,?)",
                                     (collection, topic.id, topic.path, topic.label, topic.description, _json(topic.aliases)))
+                self.db.executemany("INSERT INTO semantic_provisional_topics VALUES (?,?)",
+                                    ((collection,tid) for tid in sorted(new_pending)))
                 self.db.execute("UPDATE semantic_taxonomies SET revision=? WHERE collection=?",
                                 (revision + 1, collection))
                 # Adding topics cannot invalidate an unchanged published note.
@@ -254,14 +271,22 @@ class SemanticRegistry:
                 items = ()
             for item, result in zip(items, results, strict=True):
                 source_id = item["source_id"]
+                self.db.execute("DELETE FROM semantic_review_documents WHERE collection=? AND source_id=?",
+                                (collection,source_id))
                 self.db.execute("DELETE FROM semantic_topic_assignments WHERE collection=? AND source_id=?",
                                 (collection, source_id))
                 self.db.execute("""INSERT INTO semantic_classifications VALUES (?,?,?,?,?)
                     ON CONFLICT(collection,source_id) DO UPDATE SET version_id=excluded.version_id,
                     job_id=excluded.job_id,summary=excluded.summary""",
                     (collection, source_id, result.version_id, job_id, result.summary))
+                pending = tuple(tid for tid in result.topic_ids if mode == "review-all" or tid in provisional)
                 self.db.executemany("INSERT INTO semantic_topic_assignments VALUES (?,?,?)",
-                                    ((collection, source_id, topic_id) for topic_id in result.topic_ids))
+                                    ((collection, source_id, tid) for tid in result.topic_ids if tid not in pending))
+                if pending or mode == "review-all":
+                    self.db.execute("INSERT INTO semantic_review_documents VALUES (?,?,?)",
+                                    (collection,source_id,"review-all" if mode == "review-all" else "review-new"))
+                    self.db.executemany("INSERT INTO semantic_pending_assignments VALUES (?,?,?)",
+                                        ((collection,source_id,tid) for tid in pending))
             updated = self.db.execute("""UPDATE semantic_jobs SET state='succeeded',finished_at=?,
                 input_tokens=?,output_tokens=?,cost=?
                 WHERE collection=? AND id=? AND state='running'""", (_now(), *usage, collection, job_id)).rowcount
@@ -303,7 +328,9 @@ class SemanticRegistry:
         actor.require(collection)
         if not 1 <= limit <= 1000 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid semantic result page")
-        topic = self.db.execute("SELECT path FROM semantic_topics WHERE collection=? AND id=?",
+        topic = self.db.execute("""SELECT t.path FROM semantic_topics t WHERE t.collection=? AND t.id=?
+            AND NOT EXISTS (SELECT 1 FROM semantic_provisional_topics p
+                WHERE (p.collection,p.topic_id)=(t.collection,t.id))""",
                                 (collection, topic_id)).fetchone()
         if topic is None:
             raise CoreError("unknown topic")
@@ -349,7 +376,9 @@ class SemanticRegistry:
             LEFT JOIN semantic_classifications c ON (c.collection,c.source_id,c.version_id)=(p.collection,p.source_id,p.version_id)
             WHERE p.collection=? AND p.mode='section' AND j.state='succeeded'""",(collection,)).fetchone())
         from .semantic_schedule import status as schedule_status
+        from .semantic_review import review_status
         return {"taxonomy_revision": revision, "topics": len(taxonomy.by_id), **section_counts,
+                **review_status(self.db,collection),
                 "schedule":schedule_status(self.db,actor,collection),
                 "active_sources": total, "indexed": indexed, "unindexed": total - indexed,
                 "published": published, "current_projections": current, "stale_projections": published-current,

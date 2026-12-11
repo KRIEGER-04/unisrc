@@ -6,12 +6,10 @@ handles inference outside the registry writer.
 """
 from __future__ import annotations
 
-from dataclasses import asdict
-
 from pydantic import BaseModel,ConfigDict,Field
 from typing import Literal
 
-from docsrc.core import author_views,semantic_consolidation,semantic_dossiers,semantic_schedule,semantic_pipeline
+from docsrc.core import author_views,semantic_consolidation,semantic_dossiers,semantic_schedule,semantic_pipeline,semantic_review
 from docsrc.core.catalog import Catalog,Selection
 from docsrc.core.commands import CoreError,Conflict
 from docsrc.core.semantic_registry import SemanticRegistry
@@ -78,6 +76,34 @@ class PublishInput(Strict):
     limit: int=Field(default=128,ge=1,le=1000)
 
 
+class ReviewModeInput(Strict):
+    revision: int=Field(ge=0)
+    mode: Literal["automatic","review-new","review-all"]
+
+
+class ReviewTopicInput(Strict):
+    revision: int=Field(ge=0)
+    topic_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    action: Literal["approve","merge","reject"]
+    path: str|None=Field(default=None,min_length=1,max_length=240)
+    label: str|None=Field(default=None,min_length=1,max_length=160)
+    description: str|None=Field(default=None,min_length=1,max_length=1024)
+    aliases: list[str]|None=Field(default=None,max_length=32)
+    target_id: str|None=Field(default=None,pattern=r"^[0-9a-f]{32}$")
+
+
+class ReviewDocumentInput(Strict):
+    source_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    version_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    job_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    tags: list[str]=Field(max_length=2048)
+
+
+class ReviewDocumentsInput(Strict):
+    revision: int=Field(ge=0)
+    edits: list[ReviewDocumentInput]=Field(min_length=1,max_length=128)
+
+
 def status(library,actor,collection: str) -> dict:
     value=SemanticRegistry(library.db).status(actor,collection)
     recent=[dict(r) for r in library.db.execute("""SELECT id,kind,model,state,created_at,finished_at,
@@ -90,14 +116,7 @@ def status(library,actor,collection: str) -> dict:
 
 
 def topics(library,actor,collection: str) -> dict:
-    revision,taxonomy=SemanticRegistry(library.db).taxonomy(actor,collection)
-    counts={r["topic_id"]:r["n"] for r in library.db.execute("""SELECT a.topic_id,count(*) AS n
-        FROM semantic_topic_assignments a JOIN semantic_classifications c
-        ON (c.collection,c.source_id)=(a.collection,a.source_id)
-        JOIN sources s ON (s.collection,s.id,s.current_version_id)=(c.collection,c.source_id,c.version_id)
-        WHERE a.collection=? AND s.visibility='active' GROUP BY a.topic_id""",(collection,))}
-    return {"revision":revision,"items":[{**asdict(t),"direct_sources":counts.get(t.id,0)}
-        for t in sorted(taxonomy.by_id.values(),key=lambda t:t.path)]}
+    return semantic_review.topics(library,actor,collection)
 
 
 def authors(library,actor,collection: str,*,limit: int=50,offset: int=0) -> dict:

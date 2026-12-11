@@ -186,8 +186,10 @@ class Catalog:
         # All taxonomy ancestors have definitions, so an exact path also
         # identifies any semantic subtree. No reserved tag namespace.
         return frozenset(r[0] for r in self.db.execute(
-            """SELECT path FROM semantic_topics WHERE collection=?
-               AND path IN (SELECT value FROM json_each(?))""",
+            """SELECT t.path FROM semantic_topics t WHERE t.collection=?
+               AND t.path IN (SELECT value FROM json_each(?))
+               AND NOT EXISTS (SELECT 1 FROM semantic_provisional_topics p
+                   WHERE (p.collection,p.topic_id)=(t.collection,t.id))""",
             (collection,json.dumps(selection.tags))))
 
     def _scope(self, selection: Selection, collection: str, *, coverage: bool = False):

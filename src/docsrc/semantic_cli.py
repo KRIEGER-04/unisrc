@@ -22,6 +22,14 @@ def configure(parser, filters) -> None:
     check.add_argument("--model", default="codex")
     check.add_argument("--allow-hosted", action="store_true", required=True)
     actions.add_parser("topics")
+    review_mode=actions.add_parser("review-mode",help="set collection topic-review policy")
+    review_mode.add_argument("mode",choices=("automatic","review-new","review-all"))
+    review_mode.add_argument("--revision",type=int,required=True)
+    reviews=actions.add_parser("reviews",help="inspect pending or all indexed documents")
+    reviews.add_argument("--all",action="store_true")
+    reviews.add_argument("--query",default="")
+    reviews.add_argument("--limit",type=int,default=20)
+    reviews.add_argument("--offset",type=int,default=0)
     listing=actions.add_parser("dossiers",help="list cached synthesis provenance and freshness")
     listing.add_argument("--limit",type=int,default=100)
     listing.add_argument("--offset",type=int,default=0)
@@ -100,9 +108,14 @@ def execute(library, actor, args, selection):
     action = args.index_action
     if action == "status":
         return {"installation_id": library.installation.id, "collection": collection, **reg.status(actor, collection)}
+    from .core import semantic_review as review
     if action == "topics":
-        revision, taxonomy = reg.taxonomy(actor, collection)
-        return {"revision": revision, "items": [asdict(t) for t in sorted(taxonomy.by_id.values(), key=lambda t: t.path)]}
+        return review.topics(library,actor,collection)
+    if action == "review-mode":
+        return review.configure(library,actor,collection,args.revision,args.mode)
+    if action == "reviews":
+        return review.documents(library,actor,collection,pending=not args.all,query=args.query,
+                                limit=args.limit,offset=args.offset)
     from .core import semantic_dossiers as dossiers
     if action=="dossiers":
         return dossiers.status(library,actor,collection,limit=args.limit,offset=args.offset)

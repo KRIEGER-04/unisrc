@@ -1,0 +1,346 @@
+"""Owner-supervised semantic topic discovery and assignment editing.
+
+Definitions and proposal memberships are durable, collection scoped, and
+version fenced. Only approved memberships reach the existing publication,
+research and dossier machinery. No model is called by review operations.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict
+import json
+from uuid import uuid4
+
+from .commands import Actor, Conflict, CoreError
+from .semantic import Topic, Taxonomy
+from .semantic_registry import SemanticRegistry, MAX_TOPICS
+
+MODES = ("automatic", "review-new", "review-all")
+
+
+def mode_for(db, collection: str) -> str:
+    row = db.execute("SELECT mode FROM semantic_review_settings WHERE collection=?",(collection,)).fetchone()
+    return row[0] if row else "automatic"
+
+
+def provisional_ids(db, collection: str) -> set[str]:
+    return {r[0] for r in db.execute("SELECT topic_id FROM semantic_provisional_topics WHERE collection=?",(collection,))}
+
+
+def review_status(db, collection: str) -> dict:
+    pending = db.execute("SELECT count(*) FROM semantic_review_documents WHERE collection=?",(collection,)).fetchone()[0]
+    provisional = db.execute("SELECT count(*) FROM semantic_provisional_topics WHERE collection=?",(collection,)).fetchone()[0]
+    return {"review_mode":mode_for(db,collection),"pending_review_documents":pending,"provisional_topics":provisional}
+
+
+def require_settled(db, collection: str) -> None:
+    state=review_status(db,collection)
+    if state["provisional_topics"] or state["pending_review_documents"]:
+        raise Conflict("resolve pending topics and document reviews before taxonomy consolidation")
+
+
+def topics(library, actor: Actor, collection: str) -> dict:
+    reg=SemanticRegistry(library.db)
+    revision,taxonomy=reg.taxonomy(actor,collection,include_provisional=True)
+    provisional=provisional_ids(library.db,collection)
+    direct={r[0]:r[1] for r in library.db.execute("""SELECT a.topic_id,count(*) FROM semantic_topic_assignments a
+        JOIN semantic_classifications c ON (c.collection,c.source_id)=(a.collection,a.source_id)
+        JOIN sources s ON (s.collection,s.id,s.current_version_id)=(c.collection,c.source_id,c.version_id)
+        WHERE a.collection=? AND s.visibility='active' GROUP BY a.topic_id""",(collection,))}
+    pending={r[0]:r[1] for r in library.db.execute("""SELECT topic_id,count(DISTINCT source_id)
+        FROM (SELECT topic_id,source_id FROM semantic_pending_assignments WHERE collection=?
+              UNION ALL SELECT a.topic_id,p.source_id FROM semantic_section_topics a
+              JOIN semantic_sections p ON (p.collection,p.job_id)=(a.collection,a.job_id)
+              WHERE a.collection=? AND EXISTS (SELECT 1 FROM semantic_provisional_topics q
+                  WHERE (q.collection,q.topic_id)=(a.collection,a.topic_id)))
+        GROUP BY topic_id""",(collection,collection))}
+    return {"revision":revision,**review_status(library.db,collection),
+            "items":[{**asdict(t),"provisional":t.id in provisional,
+                      "direct_sources":direct.get(t.id,0),"pending_sources":pending.get(t.id,0)}
+                     for t in sorted(taxonomy.by_id.values(),key=lambda t:t.path)]}
+
+
+def documents(library, actor: Actor, collection: str, *, pending: bool=True,
+              query: str="", limit: int=20, offset: int=0) -> dict:
+    revision,_=SemanticRegistry(library.db).taxonomy(actor,collection,include_provisional=True)
+    if (type(pending) is not bool or type(limit) is not int or type(offset) is not int
+            or not 1<=limit<=50 or not 0<=offset<=1000000
+            or not isinstance(query,str) or len(query.encode())>512):
+        raise ValueError("invalid semantic review page")
+    rows=library.db.execute("""SELECT c.source_id,c.version_id,c.job_id,c.summary,v.metadata,
+        lc.date_key,r.mode,
+        (SELECT json_group_array(path) FROM (SELECT t.path AS path FROM semantic_topic_assignments a
+            JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
+            WHERE (a.collection,a.source_id)=(c.collection,c.source_id) ORDER BY t.path)) AS approved,
+        (SELECT json_group_array(path) FROM (SELECT t.path AS path FROM semantic_pending_assignments a
+            JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
+            WHERE (a.collection,a.source_id)=(c.collection,c.source_id) ORDER BY t.path)) AS pending
+        FROM semantic_classifications c JOIN sources s
+            ON (s.collection,s.id,s.current_version_id)=(c.collection,c.source_id,c.version_id)
+        JOIN versions v ON v.id=c.version_id
+        JOIN library_catalog lc ON lc.source_id=s.id AND lc.version_id=v.id
+        LEFT JOIN semantic_review_documents r ON (r.collection,r.source_id)=(c.collection,c.source_id)
+        WHERE c.collection=? AND s.visibility='active' AND (?=0 OR r.source_id IS NOT NULL)
+        AND (?='' OR instr(lower(v.metadata),lower(?))>0 OR instr(lower(c.summary),lower(?))>0 OR c.source_id=?)
+        ORDER BY v.accepted_at DESC,c.source_id LIMIT ? OFFSET ?""",
+        (collection,int(pending),query,query,query,query,limit+1,offset)).fetchall()
+    items=[]
+    for row in rows[:limit]:
+        meta=json.loads(row["metadata"])
+        items.append({**{k:row[k] for k in ("source_id","version_id","job_id","summary","date_key","mode")},
+                      "title":meta["title"],"authors":meta["authors"],"source_url":meta.get("source_url"),
+                      "approved":json.loads(row["approved"]),"pending":json.loads(row["pending"])})
+    return {"revision":revision,"items":items,"next_offset":offset+limit if len(rows)>limit else None,
+            **review_status(library.db,collection)}
+
+
+def _begin(library, actor: Actor, collection: str, revision: int) -> Taxonomy:
+    actor.require(collection,save=True)
+    if not actor.can_manage_identity:
+        raise CoreError("semantic review requires owner access")
+    library.recover()
+    library.require_promotion_fence(collection)
+    reg=SemanticRegistry(library.db)
+    reg._write(actor,collection)
+    current,taxonomy=reg.taxonomy(actor,collection,include_provisional=True)
+    if type(revision) is not int or revision!=current:
+        raise Conflict("taxonomy or review state changed; reload before editing")
+    if library.db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
+        raise Conflict("settle the running semantic job before editing; pause automatic indexing if necessary")
+    return taxonomy
+
+
+def _bump(db, collection: str, revision: int, changed_sources: set[str]) -> int:
+    """Advance the edit fence; keep byte-identical projections current."""
+    new=revision+1
+    db.execute("""INSERT INTO semantic_taxonomies(collection,revision) VALUES (?,?)
+        ON CONFLICT(collection) DO UPDATE SET revision=excluded.revision""",(collection,new))
+    db.execute("""UPDATE semantic_note_projections SET taxonomy_revision=?
+        WHERE collection=? AND taxonomy_revision=?
+        AND source_id NOT IN (SELECT value FROM json_each(?))""",
+        (new,collection,revision,json.dumps(sorted(changed_sources))))
+    return new
+
+
+def configure(library, actor: Actor, collection: str, revision: int, mode: str) -> dict:
+    _begin(library,actor,collection,revision)
+    if mode not in MODES:
+        raise ValueError("unknown semantic review mode")
+    if mode!=mode_for(library.db,collection):
+        with library.db:
+            library.db.execute("""INSERT INTO semantic_review_settings VALUES (?,?)
+                ON CONFLICT(collection) DO UPDATE SET mode=excluded.mode""",(collection,mode))
+            revision=_bump(library.db,collection,revision,set())
+    return {"revision":revision,**review_status(library.db,collection)}
+
+
+def _settle_empty(db,collection: str) -> None:
+    db.execute("""DELETE FROM semantic_review_documents WHERE collection=? AND mode='review-new'
+        AND NOT EXISTS (SELECT 1 FROM semantic_pending_assignments a
+            WHERE (a.collection,a.source_id)=(semantic_review_documents.collection,semantic_review_documents.source_id))""",(collection,))
+
+
+def _promote(db, collection: str, ids: set[str]) -> set[str]:
+    """Approve definitions globally; only review-new assignments follow automatically."""
+    if not ids:
+        return set()
+    encoded=json.dumps(sorted(ids))
+    changed={r[0] for r in db.execute("""SELECT DISTINCT a.source_id FROM semantic_pending_assignments a
+        JOIN semantic_review_documents r ON (r.collection,r.source_id)=(a.collection,a.source_id)
+        WHERE a.collection=? AND r.mode='review-new' AND a.topic_id IN (SELECT value FROM json_each(?))""",
+        (collection,encoded))}
+    db.execute("""DELETE FROM semantic_provisional_topics WHERE collection=? AND topic_id IN (SELECT value FROM json_each(?))""",
+               (collection,encoded))
+    db.execute("""INSERT OR IGNORE INTO semantic_topic_assignments
+        SELECT a.collection,a.source_id,a.topic_id FROM semantic_pending_assignments a
+        JOIN semantic_review_documents r ON (r.collection,r.source_id)=(a.collection,a.source_id)
+        WHERE a.collection=? AND r.mode='review-new' AND a.topic_id IN (SELECT value FROM json_each(?))""",
+        (collection,encoded))
+    db.execute("""DELETE FROM semantic_pending_assignments WHERE collection=?
+        AND topic_id IN (SELECT value FROM json_each(?)) AND source_id IN (
+            SELECT source_id FROM semantic_review_documents WHERE collection=? AND mode='review-new')""",
+        (collection,encoded,collection))
+    _settle_empty(db,collection)
+    return changed
+
+
+def _ensure_path(by_path: dict[str,Topic], path: str, added: list[Topic]) -> Topic:
+    """Explicit owner-created paths may introduce their missing parents."""
+    if not isinstance(path,str) or len(path)>240:
+        raise ValueError("invalid topic path")
+    # Validate even when the supplied path has an empty or invalid component.
+    parts=path.split("/")
+    for n in range(1,len(parts)+1):
+        key="/".join(parts[:n])
+        if key not in by_path:
+            label=parts[n-1].replace("-"," ").title()[:160]
+            topic=Topic(uuid4().hex,key,label,"Operator-defined topic: "+key)
+            by_path[key]=topic
+            added.append(topic)
+    if len(by_path)>MAX_TOPICS:
+        raise ValueError("taxonomy exceeds topic budget")
+    return by_path[path]
+
+
+def _ancestors(by_path: dict[str,Topic], path: str) -> set[str]:
+    parts=path.split("/")
+    return {by_path["/".join(parts[:n])].id for n in range(1,len(parts)+1)}
+
+
+def _insert(db,collection: str,topic: Topic) -> None:
+    db.execute("INSERT INTO semantic_topics VALUES (?,?,?,?,?,?)",
+               (collection,topic.id,topic.path,topic.label,topic.description,json.dumps(topic.aliases,ensure_ascii=False)))
+
+
+def _published(library,actor: Actor,collection: str,revision: int,changed: set[str]) -> dict:
+    from .semantic_pipeline import publish_pending
+    try:
+        publication=publish_pending(library,actor,collection,limit=min(1000,max(128,len(changed))))
+    except (CoreError,OSError,ValueError):
+        # The human decision has committed; publication can be retried without inference.
+        publication={"error_code":"publication_failed"}
+    return {"revision":revision,"changed_sources":len(changed),**review_status(library.db,collection),
+            "publication":publication}
+
+
+def resolve_topic(library,actor: Actor,collection: str,revision: int,topic_id: str,action: str,
+                  *,path: str|None=None,label: str|None=None,description: str|None=None,
+                  aliases: list[str]|None=None,target_id: str|None=None) -> dict:
+    """Resolve a provisional definition globally, without approving review-all documents."""
+    taxonomy=_begin(library,actor,collection,revision)
+    db=library.db
+    provisional=provisional_ids(db,collection)
+    if topic_id not in provisional:
+        raise Conflict("topic is no longer provisional")
+    source=taxonomy.by_id[topic_id]
+    descendants=[taxonomy.by_id[tid] for tid in taxonomy.descendants(topic_id) if tid!=topic_id]
+    if any(t.id not in provisional for t in descendants):
+        raise Conflict("provisional parent has an approved descendant")
+    added=[]
+    changed=set()
+    if action=="approve":
+        if target_id is not None:
+            raise ValueError("unexpected merge target")
+        new_path=source.path if path is None else path
+        new_topic=Topic(source.id,new_path,source.label if label is None else label,
+                        source.description if description is None else description,
+                        source.aliases if aliases is None else tuple(aliases))
+        if new_path!=source.path and new_path.startswith(source.path+"/"):
+            raise ValueError("cannot move a topic into its own subtree")
+        subtree={source.id,*[t.id for t in descendants]}
+        by_path={t.path:t for t in taxonomy.by_id.values() if t.id not in subtree}
+        if "/" in new_path:
+            _ensure_path(by_path,new_path.rsplit("/",1)[0],added)
+        replacement=[new_topic,*[Topic(t.id,new_path+t.path[len(source.path):],t.label,t.description,t.aliases)
+                                 for t in descendants]]
+        for t in replacement:
+            if t.path in by_path:
+                raise Conflict("topic path already exists; merge instead")
+            by_path[t.path]=t
+        if len(by_path)>MAX_TOPICS:
+            raise ValueError("taxonomy exceeds topic budget")
+        Taxonomy(tuple(by_path.values()))
+        approved=_ancestors(by_path,new_path)
+        with db:
+            for t in added:
+                _insert(db,collection,t)
+            # Stable IDs retain all document and section assignments during rename.
+            if new_path!=source.path:
+                db.executemany("UPDATE semantic_topics SET path=? WHERE collection=? AND id=?",
+                               (("__review_tmp__/"+t.id,collection,t.id) for t in replacement))
+            for t in replacement:
+                db.execute("""UPDATE semantic_topics SET path=?,label=?,description=?,aliases=?
+                    WHERE collection=? AND id=?""",
+                    (t.path,t.label,t.description,json.dumps(t.aliases,ensure_ascii=False),collection,t.id))
+            changed=_promote(db,collection,approved)
+            revision=_bump(db,collection,revision,changed)
+    elif action in {"merge","reject"}:
+        if any(v is not None for v in (path,label,description,aliases)):
+            raise ValueError("unexpected definition edit")
+        if descendants:
+            raise Conflict("resolve child topics first, or rename and approve the branch")
+        if action=="merge":
+            if target_id not in taxonomy.by_id or target_id==topic_id:
+                raise ValueError("invalid replacement topic")
+        elif target_id is not None:
+            raise ValueError("unexpected merge target")
+        with db:
+            if action=="merge":
+                db.execute("""INSERT OR IGNORE INTO semantic_pending_assignments
+                    SELECT collection,source_id,? FROM semantic_pending_assignments
+                    WHERE collection=? AND topic_id=?""",(target_id,collection,topic_id))
+                db.execute("""INSERT OR IGNORE INTO semantic_section_topics
+                    SELECT collection,job_id,? FROM semantic_section_topics
+                    WHERE collection=? AND topic_id=?""",(target_id,collection,topic_id))
+            db.execute("DELETE FROM semantic_topics WHERE collection=? AND id=?",(collection,topic_id))
+            if action=="merge" and target_id not in provisional:
+                changed=_promote(db,collection,{target_id})
+            _settle_empty(db,collection)
+            revision=_bump(db,collection,revision,changed)
+    else:
+        raise ValueError("unknown topic review action")
+    return _published(library,actor,collection,revision,changed)
+
+
+def save_documents(library,actor: Actor,collection: str,revision: int,edits: list[dict]) -> dict:
+    """Commit exact edited tag sets for one or more current source versions.
+
+    Selecting a provisional path explicitly approves its definition (and
+    ancestors) globally; review-all memberships on other documents stay pending.
+    Unselected proposals are dropped only from the edited documents.
+    """
+    taxonomy=_begin(library,actor,collection,revision)
+    db=library.db
+    if not isinstance(edits,list) or not 1<=len(edits)<=128:
+        raise ValueError("invalid document review batch")
+    by_path=dict(taxonomy.by_path)
+    added=[]
+    selected=[]
+    seen=set()
+    approve=set()
+    removed=set()
+    for edit in edits:
+        if not isinstance(edit,dict) or set(edit)!={"source_id","version_id","job_id","tags"}:
+            raise ValueError("invalid document review")
+        sid=edit["source_id"]
+        if sid in seen:
+            raise ValueError("duplicate document review")
+        seen.add(sid)
+        row=db.execute("""SELECT c.version_id,c.job_id FROM semantic_classifications c JOIN sources s
+            ON (s.collection,s.id,s.current_version_id)=(c.collection,c.source_id,c.version_id)
+            WHERE c.collection=? AND c.source_id=? AND s.visibility='active'""",(collection,sid)).fetchone()
+        if row is None or (row["version_id"],row["job_id"])!=(edit["version_id"],edit["job_id"]):
+            raise Conflict("classified source version changed; reload review")
+        tags=edit["tags"]
+        if (not isinstance(tags,list) or len(tags)>MAX_TOPICS or any(not isinstance(t,str) for t in tags)
+                or len(set(tags))!=len(tags)):
+            raise ValueError("invalid or duplicate edited tags")
+        ids=set()
+        for path in tags:
+            ids.add(_ensure_path(by_path,path,added).id)
+            approve.update(_ancestors(by_path,path))
+        old={r[0] for r in db.execute("SELECT topic_id FROM semantic_topic_assignments WHERE collection=? AND source_id=?",
+                                     (collection,sid))}
+        if old-ids:
+            removed.add(sid)
+        library.read_markdown(actor,sid,collection,version_id=row["version_id"])
+        selected.append((sid,ids))
+    Taxonomy(tuple(by_path.values()))
+    # A removed membership must not remain visible in old generated topic pages.
+    if removed:
+        from .author_views import invalidate
+        if len(removed)==1:
+            invalidate(library,collection,source_id=next(iter(removed)))
+        else:
+            invalidate(library,collection)
+    with db:
+        for t in added:
+            _insert(db,collection,t)
+        changed=_promote(db,collection,approve)
+        for sid,ids in selected:
+            db.execute("DELETE FROM semantic_topic_assignments WHERE collection=? AND source_id=?",(collection,sid))
+            db.executemany("INSERT INTO semantic_topic_assignments VALUES (?,?,?)",
+                           ((collection,sid,tid) for tid in sorted(ids)))
+            db.execute("DELETE FROM semantic_review_documents WHERE collection=? AND source_id=?",(collection,sid))
+            changed.add(sid)
+        revision=_bump(db,collection,revision,changed)
+    return _published(library,actor,collection,revision,changed)

@@ -92,6 +92,30 @@
 </section>
 </div>
 <h3>Author coverage</h3><div id="index-author-coverage" class="table-scroll"></div><button id="index-authors-next" type="button" hidden>Next authors</button>
+<h3>Semantic review</h3>
+<section class="card">
+<form id="semantic-review-mode-form" class="toolbar">
+<label>Review mode <select id="semantic-review-mode">
+<option value="automatic">Automatic — commit all</option>
+<option value="review-new">Review new topics</option>
+<option value="review-all">Review all assignments</option>
+</select></label><button type="submit">Save review mode</button>
+</form>
+<p id="semantic-review-status" class="muted"></p>
+<p class="muted">Changing mode affects future classifications. Existing unresolved proposals remain pending. No review operation calls a model.</p>
+<h4>Resolve provisional topics globally</h4>
+<div id="semantic-review-topic-picker"></div><div id="semantic-review-topic-detail" class="detail"></div>
+<h4>Document tag review</h4>
+<form id="semantic-review-filter" class="toolbar">
+<label>Show <select id="semantic-review-scope"><option value="1">Pending review</option><option value="0">All indexed documents</option></select></label>
+<label>Filter by title, author, summary or source ID <input id="semantic-review-query" maxlength="512"></label>
+<button type="submit">Refresh review queue</button>
+</form>
+<p class="muted">Select, remove or add semantic tags. Saving a selected provisional tag approves its definition globally; review-all documents still need individual approval. Original manual tags remain unchanged.</p>
+<div id="semantic-review-bulk" class="toolbar"></div>
+<div id="semantic-review-documents" class="rows"></div>
+<div class="toolbar"><button id="semantic-review-prev" type="button" hidden>Previous documents</button><button id="semantic-review-next" type="button" hidden>Next documents</button></div>
+</section>
 <h3>Taxonomy</h3>
 <div class="toolbar"><label>Filter topics <input id="index-topic-filter" maxlength="200"></label><button id="index-consolidate" type="button">Propose taxonomy merges</button></div>
 <div id="index-topics" class="rows topic-list"></div><div id="index-proposals" class="rows"></div>

@@ -77,6 +77,55 @@ provider cost; long-source section work can require additional calls.
 Do not use the full corpus until the sample taxonomy is useful. Reset only the
 disposable test state for comparisons after prompt changes.
 
+## Human-supervised semantic discovery
+
+Choose a collection review mode in Indexing & research → Semantic review:
+
+- **Automatic** (default): commit all newly discovered definitions and assignments.
+- **Review new**: commit assignments to approved topics immediately; keep new
+  definitions and their assignments provisional.
+- **Review all**: stage all document assignments, including matches to approved topics.
+
+Mode changes apply to future results only; outstanding proposals are not
+implicitly approved. Even automatic mode keeps matches to an unresolved
+provisional topic pending. Inference sees the full taxonomy including
+provisional definitions, so later batches reuse the same candidate path.
+A source with pending assignments is already classified (and has a summary);
+it is not selected again for paid indexing. Section topics remain local until
+the complete source is classified. Only committed assignments and approved
+definitions participate in published native tags, topic retrieval and views.
+
+The dashboard loads the bounded taxonomy into a collection-local client cache.
+Search by path, label or alias, choose from the filtered dropdown, or create a
+new path. Edit one or several document tag sets; previously committed
+assignments are editable too. Original accepted/manual tags are untouched.
+Saving a selected provisional path explicitly approves its definition and
+ancestors globally, committing matching review-new assignments across documents.
+Review-all assignments on other documents still need individual approval.
+Approve (optionally rename/edit the definition and its subtree), map a
+provisional leaf to an existing topic, or reject a provisional leaf globally.
+Resolve children before merging or rejecting a parent. Removing a proposal
+from just one document does not delete the definition for others. Approved
+parents remain ordinary taxonomy nodes; no duplicate ancestor assignment is required.
+Only approved memberships reach dossier evidence sets; edited assignments
+invalidate affected views and publication is retriable without new inference.
+
+The owner-only review endpoints use the shared writer, exact current
+source/version/job IDs and a taxonomy revision fence; stale edits are rejected.
+Pause automatic indexing if it prevents review between batches. Review state
+survives restart, checkpoint and same-schema collection transfer. Consolidation
+requires pending review decisions to be settled first. Inspection and mode
+configuration are also available locally:
+
+    doc index status
+    doc index review-mode review-new --revision REVISION
+    doc index topics
+    doc index reviews
+    doc index reviews --all
+
+Schema v15 adds durable review state. Fresh development installations are
+required; no schema migration or implicit reclassification is provided.
+
 ## Taxonomy consolidation
 
 After discovery, run a bounded taxonomy-only consolidation call. Review the

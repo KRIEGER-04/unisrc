@@ -24,6 +24,10 @@ to invent what an author says. Only return JSON with exactly these keys:
 {"new_topics":[{"path":"domain/topic","label":"Topic","description":"Short scope definition","aliases":["synonym"]}],
  "documents":[{"version_id":"exact supplied version ID","topics":["domain/topic"],"summary":"Short grounded summary"}]}
 Return exactly one result for each supplied document, even if topics is empty.
+A topic marked provisional is awaiting human review, but is already a known
+candidate path: reuse it when its scope fits, exactly as for an approved topic.
+Do not invent alternatives merely because a topic is provisional. Only the
+owner may approve it; classification never changes its approval state.
 Assign topics for the central arguments, themes and subjects actually developed
 by each source. Include every genuinely central, distinct topic; there is no
 target or cap on assignments per document. Do not tag passing mentions,
@@ -186,13 +190,16 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
     library.recover()
     library.require_promotion_fence(collection)
     reg = SemanticRegistry(library.db)
-    revision, taxonomy = reg.taxonomy(actor, collection)
+    from .semantic_review import provisional_ids
+    revision, taxonomy = reg.taxonomy(actor, collection, include_provisional=True)
+    provisional = provisional_ids(library.db,collection)
     if reg.status(actor, collection)["running_job"] is not None:
         raise Conflict("settle running semantic batch before starting another")
     catalog = Catalog(library)
     if catalog.missing_count(actor, collection):
         raise IntegrityError("reconcile missing catalog projections before indexing")
-    topics = [{"path": t.path, "label": t.label, "description": t.description, "aliases": list(t.aliases)}
+    topics = [{"path": t.path, "label": t.label, "description": t.description, "aliases": list(t.aliases),
+               "approval": "provisional" if t.id in provisional else "approved"}
               for t in sorted(taxonomy.by_id.values(), key=lambda t: t.path)]
     payload = {"topics": topics, "documents": []}
     base = _prompt_tokens(payload)
@@ -266,7 +273,7 @@ def complete(library, actor: Actor, collection: str, job_id: str, envelope: obje
     job = reg._running(collection, job_id)
     if job["kind"]!="classify":
         raise Conflict("job is not a source classification")
-    revision, taxonomy = reg.taxonomy(actor, collection)
+    revision, taxonomy = reg.taxonomy(actor, collection, include_provisional=True)
     if job["taxonomy_revision"] != revision:
         raise Conflict("taxonomy changed during semantic batch")
     versions = tuple(row[0] for row in library.db.execute("""SELECT version_id FROM semantic_job_items
@@ -280,7 +287,9 @@ def complete(library, actor: Actor, collection: str, job_id: str, envelope: obje
         return {"state": "failed", "job_id": job_id, "error_code": "invalid_response"}
     part = library.db.execute("SELECT mode,end_char,total_chars FROM semantic_sections WHERE collection=? AND job_id=?",
                               (collection,job_id)).fetchone()
+    from .semantic_review import review_status
     return {"state": "succeeded", "job_id": job_id, "indexed": count, "new_topics": len(additions),
+            **review_status(library.db,collection),
             **({"section":dict(part)} if part is not None else {})}
 
 

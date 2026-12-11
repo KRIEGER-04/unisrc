@@ -520,7 +520,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/v2/index/"):
             from . import semantic as index
             action=path.removeprefix("/api/v2/index/")
-            if parsed.query and (post or action not in {"authors","dossiers"}):
+            if parsed.query and (post or action not in {"authors","dossiers","reviews"}):
                 raise HttpError(404,"unknown indexing route")
             if not post:
                 if action=="status":
@@ -534,6 +534,16 @@ class Handler(BaseHTTPRequestHandler):
                     params={"limit":int(q.get("limit",["50"])[0]),"offset":int(q.get("offset",["0"])[0])}
                     value=(index.authors(lib,actor,collection,**params) if action=="authors"
                            else index.semantic_dossiers.status(lib,actor,collection,**params))
+                elif action=="reviews":
+                    q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=4)
+                    if set(q)-{"limit","offset","pending","query"} or any(len(v)!=1 for v in q.values()):
+                        raise ValueError("invalid review page")
+                    pending=q.get("pending",["1"])[0]
+                    if pending not in {"0","1"}:
+                        raise ValueError("invalid review filter")
+                    value=index.semantic_review.documents(lib,actor,collection,pending=pending=="1",
+                        query=q.get("query",[""])[0],limit=int(q.get("limit",["20"])[0]),
+                        offset=int(q.get("offset",["0"])[0]))
                 elif action=="proposals":
                     value=index.semantic_consolidation.proposals(lib,actor,collection)
                 elif re.fullmatch("dossiers/"+HEX,action):
@@ -555,6 +565,16 @@ class Handler(BaseHTTPRequestHandler):
                     m=self._model(index.ProposalInput)
                     value=index.semantic_consolidation.apply(lib,actor,collection,m.proposal_id,m.digest,
                         discard=m.action=="discard")
+                elif action=="review-mode":
+                    m=self._model(index.ReviewModeInput)
+                    value=index.semantic_review.configure(lib,actor,collection,m.revision,m.mode)
+                elif action=="review-topic":
+                    m=self._model(index.ReviewTopicInput)
+                    value=index.semantic_review.resolve_topic(lib,actor,collection,**m.model_dump())
+                elif action=="review-documents":
+                    m=self._model(index.ReviewDocumentsInput)
+                    value=index.semantic_review.save_documents(lib,actor,collection,m.revision,
+                        [edit.model_dump() for edit in m.edits])
                 elif action=="publish":
                     value=index.semantic_pipeline.publish_pending(lib,actor,collection,limit=self._model(index.PublishInput).limit)
                 elif action=="views":

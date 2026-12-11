@@ -85,6 +85,8 @@ def prepare(library, actor: Actor, collection: str, model: str, *, max_input_tok
     library.require_promotion_fence(collection)
     reg=SemanticRegistry(library.db)
     reg._write(actor,collection)
+    from .semantic_review import require_settled
+    require_settled(library.db,collection)
     revision,taxonomy=reg.taxonomy(actor,collection)
     info={"collection":collection,"installation_id":library.installation.id}
     if len(taxonomy.by_id)<2:

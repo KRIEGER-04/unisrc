@@ -1,0 +1,174 @@
+"""Owner review policy, provisional reuse, manual edits and publication fences."""
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import datetime,timezone
+from pathlib import Path
+import tempfile
+import unittest
+
+from docsrc.core import semantic_pipeline as pipeline, semantic_review as review, author_views
+from docsrc.core.catalog import Catalog,Selection
+from docsrc.core.collection_transfer import _check_tables
+from docsrc.core.commands import Actor,Conflict,CoreError,IntakeRequest,LOCAL_OWNER
+from docsrc.core.deletion import withdraw
+from docsrc.core.installation import initialize,open_installation
+from docsrc.core.library import Library
+from docsrc.core.models import AdmissionPolicy,Artifact,DocumentMetadata,DocumentPacket,Provenance,SourceIdentity
+from docsrc.core.semantic import Taxonomy,Topic
+from docsrc.core.semantic_provider import Inference
+from docsrc.core.semantic_registry import SemanticRegistry
+
+C="reference"
+
+
+def proposed(path):
+    return {"path":path,"label":path.split("/")[-1],"description":"Synthetic research scope","aliases":[]}
+
+
+class SemanticReviewTest(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root=Path(tmp.name)
+        self.state=root/"state"
+        self.vault=root/"vault"
+        initialize(self.state,self.vault)
+
+    def save(self,lib,key,body="Synthetic source text.",request=None):
+        packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=("HF",),tags=("manual",)),
+            body.encode(),(Artifact("original",key+".txt","text/plain",body.encode()),),
+            "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
+        return lib.save(LOCAL_OWNER,IntakeRequest(request or key,C,AdmissionPolicy.AUTO_SAVE,packet))
+
+    def revision(self,lib):
+        return SemanticRegistry(lib.db).taxonomy(LOCAL_OWNER,C)[0]
+
+    def mode(self,lib,mode):
+        return review.configure(lib,LOCAL_OWNER,C,self.revision(lib),mode)
+
+    def classify(self,lib,paths,additions=(),*,limit=1):
+        p=pipeline.prepare(lib,LOCAL_OWNER,C,Selection(),"codex",max_input_tokens=40000,max_documents=limit)
+        self.assertIsNotNone(p["batch"])
+        response={"new_topics":[proposed(path) for path in additions],
+                  "documents":[{"version_id":d["version_id"],"topics":paths,"summary":"Synthetic summary."}
+                               for d in p["payload"]["documents"]]}
+        out=pipeline.complete(lib,LOCAL_OWNER,C,p["batch"]["id"],asdict(Inference(response,10,10,None)))
+        self.assertEqual(out["state"],"succeeded")
+        self.assertEqual(pipeline.publish_pending(lib,LOCAL_OWNER,C)["failures"],[])
+        return p
+
+    def edit(self,lib,item,tags,revision=None):
+        return review.save_documents(lib,LOCAL_OWNER,C,self.revision(lib) if revision is None else revision,[
+            {**{key:item[key] for key in ("source_id","version_id","job_id")},"tags":tags}])
+
+    def test_review_new_cross_batch_approval_and_rename(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);reg=SemanticRegistry(db)
+            reg.replace_taxonomy(LOCAL_OWNER,C,0,Taxonomy((Topic("a"*32,"finance","Finance","Financial systems"),)))
+            self.mode(lib,"review-new")
+            a=self.save(lib,"a")
+            self.classify(lib,["finance","finance/liquidity"],["finance/liquidity"])
+            b=self.save(lib,"b")
+            p=self.classify(lib,["finance/liquidity"])
+            self.assertEqual(next(t for t in p["payload"]["topics"] if t["path"]=="finance/liquidity")["approval"],"provisional")
+            self.assertEqual(reg.status(LOCAL_OWNER,C)["indexed"],2)
+            self.assertEqual(reg.status(LOCAL_OWNER,C)["pending_review_documents"],2)
+            self.assertEqual(reg.classification(LOCAL_OWNER,C,a.source_id).topic_ids,("a"*32,))
+            self.assertEqual(reg.classification(LOCAL_OWNER,C,b.source_id).topic_ids,())
+            with self.assertRaises(CoreError):
+                Catalog(lib).rows(LOCAL_OWNER,Selection(topics=("finance/liquidity",)),C)
+            self.assertEqual(Catalog(lib).rows(LOCAL_OWNER,Selection(tags=("finance/liquidity",)),C),[])
+            self.assertNotIn(b'"finance/liquidity"',(self.vault/a.markdown_path).read_bytes())
+            self.assertIsNone(pipeline.prepare(lib,LOCAL_OWNER,C,Selection(),"codex",
+                max_input_tokens=40000)["batch"])
+            original=lib.read_markdown(LOCAL_OWNER,a.source_id,C)
+            topic=next(t for t in review.topics(lib,LOCAL_OWNER,C)["items"] if t["provisional"])
+            self.assertEqual(topic["pending_sources"],2)
+            revision=self.revision(lib)
+            with self.assertRaises(Conflict):
+                review.resolve_topic(lib,LOCAL_OWNER,C,revision-1,topic["id"],"approve")
+            out=review.resolve_topic(lib,LOCAL_OWNER,C,revision,topic["id"],"approve",
+                                     path="finance/dollar-liquidity",label="Dollar liquidity")
+            self.assertEqual(out["changed_sources"],2)
+            self.assertEqual(out["pending_review_documents"],0)
+            self.assertEqual(len(Catalog(lib).rows(LOCAL_OWNER,Selection(topics=("finance/dollar-liquidity",)),C)),2)
+            for receipt in (a,b):
+                note=(self.vault/receipt.markdown_path).read_bytes()
+                self.assertIn(b'"finance/dollar-liquidity"',note)
+                self.assertNotIn(b'"finance/liquidity"',note)
+                self.assertIn(b'"manual"',note)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,a.source_id,C),original)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT count(*) FROM semantic_jobs").fetchone()[0],2)
+            _check_tables(db)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_review_all_global_definition_approval_does_not_commit_other_documents(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);reg=SemanticRegistry(db)
+            self.mode(lib,"review-all")
+            a=self.save(lib,"a");b=self.save(lib,"b")
+            self.classify(lib,["markets/funding"],["markets","markets/funding"],limit=2)
+            topic=next(t for t in review.topics(lib,LOCAL_OWNER,C)["items"] if t["path"]=="markets/funding")
+            out=review.resolve_topic(lib,LOCAL_OWNER,C,self.revision(lib),topic["id"],"approve")
+            self.assertEqual(out["provisional_topics"],0)
+            self.assertEqual(out["changed_sources"],0)
+            self.assertEqual(out["pending_review_documents"],2)
+            self.assertEqual(Catalog(lib).rows(LOCAL_OWNER,Selection(tags=("markets",)),C),[])
+            items=review.documents(lib,LOCAL_OWNER,C)["items"]
+            item=next(x for x in items if x["source_id"]==a.source_id)
+            rev=self.revision(lib)
+            self.edit(lib,item,["markets/funding","economics/policy"])
+            self.assertEqual(reg.status(LOCAL_OWNER,C)["pending_review_documents"],1)
+            self.assertEqual(Catalog(lib).rows(LOCAL_OWNER,Selection(tags=("markets",)),C)[0]["source_id"],a.source_id)
+            self.assertIn(b'"economics/policy"',(self.vault/a.markdown_path).read_bytes())
+            self.assertEqual(reg.classification(LOCAL_OWNER,C,b.source_id).topic_ids,())
+            with self.assertRaises(Conflict):
+                self.edit(lib,item,[],revision=rev)
+            all_docs=review.documents(lib,LOCAL_OWNER,C,pending=False)["items"]
+            item=next(x for x in all_docs if x["source_id"]==a.source_id)
+            self.edit(lib,item,[])
+            self.assertEqual(reg.classification(LOCAL_OWNER,C,a.source_id).topic_ids,())
+            self.assertNotIn(b'"markets/funding"',(self.vault/a.markdown_path).read_bytes())
+            self.assertIn(b'"manual"',(self.vault/a.markdown_path).read_bytes())
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_global_merge_reject_and_mode_switch(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);reg=SemanticRegistry(db)
+            reg.replace_taxonomy(LOCAL_OWNER,C,0,Taxonomy((Topic("a"*32,"finance","Finance","Financial systems"),)))
+            self.mode(lib,"review-new")
+            a=self.save(lib,"a")
+            self.classify(lib,["finance/credit","finance/irrelevant"],["finance/credit","finance/irrelevant"])
+            self.mode(lib,"automatic")
+            b=self.save(lib,"b")
+            self.classify(lib,["finance/credit"])
+            topics={t["path"]:t for t in review.topics(lib,LOCAL_OWNER,C)["items"]}
+            review.resolve_topic(lib,LOCAL_OWNER,C,self.revision(lib),topics["finance/credit"]["id"],"merge",target_id="a"*32)
+            review.resolve_topic(lib,LOCAL_OWNER,C,self.revision(lib),topics["finance/irrelevant"]["id"],"reject")
+            self.assertEqual(review.review_status(db,C)["pending_review_documents"],0)
+            for receipt in (a,b):
+                self.assertEqual(reg.classification(LOCAL_OWNER,C,receipt.source_id).topic_ids,("a"*32,))
+            self.assertEqual(review.review_status(db,C)["provisional_topics"],0)
+
+    def test_revision_withdrawal_and_collection_scope(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.mode(lib,"review-new")
+            receipt=self.save(lib,"a")
+            self.classify(lib,["funding"],["funding"])
+            item=review.documents(lib,LOCAL_OWNER,C)["items"][0]
+            self.save(lib,"a","Revised text.",request="revision")
+            self.assertEqual(review.documents(lib,LOCAL_OWNER,C)["items"],[])
+            with self.assertRaises(Conflict):
+                self.edit(lib,item,["funding"])
+            self.classify(lib,["funding"])
+            item=review.documents(lib,LOCAL_OWNER,C)["items"][0]
+            withdraw(lib,LOCAL_OWNER,item["source_id"],item["version_id"],C)
+            self.assertEqual(review.documents(lib,LOCAL_OWNER,C)["items"],[])
+            with self.assertRaises(Conflict):
+                self.edit(lib,item,["funding"])
+            with self.assertRaises(CoreError):
+                review.topics(lib,Actor("reader",frozenset({C})),C)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])

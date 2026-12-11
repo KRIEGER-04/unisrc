@@ -51,6 +51,8 @@ DIRECT = (
     "semantic_taxonomy_proposals", "semantic_schedules", "semantic_dossier_runs",
     "semantic_classifications", "semantic_topic_assignments", "semantic_sections", "semantic_section_topics",
     "semantic_note_projections", "semantic_note_intents",
+    "semantic_review_settings", "semantic_provisional_topics",
+    "semantic_review_documents", "semantic_pending_assignments",
 )
 SCOPE = {
     "collections": "id=?",

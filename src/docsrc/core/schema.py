@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -274,6 +274,36 @@ CREATE TABLE IF NOT EXISTS semantic_topic_assignments (
     FOREIGN KEY (collection,topic_id) REFERENCES semantic_topics(collection,id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS semantic_topic_lookup ON semantic_topic_assignments(collection,topic_id,source_id);
+
+-- Provisional definitions are reusable by inference, not by research or publication.
+CREATE TABLE IF NOT EXISTS semantic_review_settings (
+    collection TEXT PRIMARY KEY REFERENCES collections(id),
+    mode TEXT NOT NULL CHECK (mode IN ('automatic','review-new','review-all'))
+);
+CREATE TABLE IF NOT EXISTS semantic_provisional_topics (
+    collection TEXT NOT NULL,
+    topic_id TEXT NOT NULL,
+    PRIMARY KEY (collection,topic_id),
+    FOREIGN KEY (collection,topic_id) REFERENCES semantic_topics(collection,id) ON DELETE CASCADE
+);
+-- Review-all also needs a queue entry for a document with zero proposed tags.
+CREATE TABLE IF NOT EXISTS semantic_review_documents (
+    collection TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('review-new','review-all')),
+    PRIMARY KEY (collection,source_id),
+    FOREIGN KEY (collection,source_id) REFERENCES semantic_classifications(collection,source_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS semantic_pending_assignments (
+    collection TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    topic_id TEXT NOT NULL,
+    PRIMARY KEY (collection,source_id,topic_id),
+    FOREIGN KEY (collection,source_id) REFERENCES semantic_review_documents(collection,source_id) ON DELETE CASCADE,
+    FOREIGN KEY (collection,topic_id) REFERENCES semantic_topics(collection,id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS semantic_pending_topic_lookup
+    ON semantic_pending_assignments(collection,topic_id,source_id);
 
 -- A projection owns the visible note; artifacts retain exact accepted bytes.
 CREATE TABLE IF NOT EXISTS semantic_note_projections (
