@@ -110,9 +110,15 @@ topic discovery. The existing 2 MiB HTTP JSON request budget and 240-character
 path validation still apply. These approved, unassigned definitions optionally
 seed the indexer's hierarchy; they are not a closed whitelist and never cause
 automatic document assignment. Imports are atomic; invalid paths and conflicts
-with provisional definitions report their input line. The full taxonomy is
-currently included in model requests: if it exceeds the selected input-token
-budget, increase the budget where possible or consolidate/narrow the taxonomy.
+with provisional definitions report their input line. The full taxonomy is currently included in classification requests, in a
+compact representation: path strings for approved topics without additional
+scope information, objects for meaningful metadata or provisional status.
+Mechanically generated labels/descriptions, redundant aliases and default
+approved status are omitted from the prompt only. Stored definitions, aliases,
+stable IDs, review state and assignments are unchanged. New-topic output
+still requires definitions and aliases. If the compact taxonomy exceeds the
+selected input-token budget, increase the budget where possible or consolidate
+the taxonomy.
 Existing provisional paths must be resolved before seeding beneath them.
 No model calls are made for these operations. Source review uses
 a read-only rendered CommonMark preview of the current verified accepted body

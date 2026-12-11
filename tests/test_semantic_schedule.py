@@ -49,7 +49,7 @@ class SchedulerTest(unittest.TestCase):
 
     def provider(self,model,system,payload,*,max_output_tokens):
         self.calls.append(payload)
-        new=[] if any(t["path"]=="funding" for t in payload["topics"]) else [
+        new=[] if any((t if isinstance(t,str) else t["path"])=="funding" for t in payload["topics"]) else [
             {"path":"funding","label":"Funding","description":"Funding markets","aliases":[]}]
         return Inference({"new_topics":new,"documents":[
             {"version_id":d["version_id"],"topics":["funding"],"summary":"Funding analysis."}

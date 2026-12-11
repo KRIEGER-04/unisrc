@@ -8,7 +8,7 @@ from uuid import uuid4
 from docsrc.export.corpus import clean_tweet_body, strip_markdown_frontmatter, sx_tokens
 from .catalog import Catalog, Selection
 from .commands import Actor, Conflict, CoreError, IntegrityError
-from .semantic import Taxonomy, Topic, validate_batch
+from .semantic import Taxonomy, Topic, _PATH, validate_batch
 from . import semantic_sections as sections
 from .semantic_registry import MAX_BATCH, SemanticRegistry
 from .semantic_provider import parse_model, validate_envelope
@@ -23,6 +23,12 @@ to invent what an author says. Only return JSON with exactly these keys:
 {"new_topics":[{"path":"domain/topic","label":"Topic","description":"Short scope definition","aliases":["synonym"]}],
  "documents":[{"version_id":"exact supplied version ID","topics":["domain/topic"],"summary":"Short grounded summary"}]}
 Return exactly one result for each supplied document, even if topics is empty.
+Existing topics are supplied as exact path strings or objects with a path and
+optional label, description, aliases and approval. A path string represents
+an approved topic. Objects are approved unless marked provisional. Missing
+metadata is intentional: use the meaning of the hierarchical path itself.
+Use the exact path, not a label or alias, in document assignments. The
+compact input format does not change the required new_topics output format.
 A topic marked provisional is awaiting human review, but is already a known
 candidate path: reuse it when its scope fits, exactly as for an approved topic.
 Do not invent alternatives merely because a topic is provisional. Only the
@@ -128,12 +134,41 @@ def discovery_response(response: object, expected: tuple[str, ...],
     return tuple(additions), output
 
 
+def compact_topics(taxonomy: Taxonomy, provisional: set[str]) -> list[str | dict]:
+    """Preserve every known path and meaningful metadata in a compact prompt.
+
+    Operator-created topics historically store a mechanically generated label
+    and an "Operator-defined topic: <path>" placeholder. Those fields contain
+    no independent scope information, even when the topic has since moved.
+    Keep meaningful definitions and aliases, including old paths retained as
+    aliases during consolidation. This affects inference input only.
+    """
+    entries: list[str | dict] = []
+    prefix = "Operator-defined topic: "
+    for t in sorted(taxonomy.by_id.values(), key=lambda topic: topic.path):
+        leaf = t.path.rsplit("/", 1)[-1].replace("-", " ")
+        entry: dict = {"path": t.path}
+        if t.label.casefold() not in {leaf.casefold(), leaf.title()[:160].casefold(), t.path.casefold()}:
+            entry["label"] = t.label
+        if not (t.description.startswith(prefix) and
+                _PATH.fullmatch(t.description[len(prefix):])):
+            entry["description"] = t.description
+        redundant = {t.path.casefold(), leaf.casefold(), t.label.casefold()}
+        aliases = [alias for alias in t.aliases if alias.casefold() not in redundant]
+        if aliases:
+            entry["aliases"] = aliases
+        if t.id in provisional:
+            entry["approval"] = "provisional"
+        entries.append(t.path if len(entry) == 1 else entry)
+    return entries
+
+
 def _prompt_tokens(payload: dict) -> int:
     return sx_tokens(SYSTEM) + sx_tokens(_json(payload)) + 256
 
 
 def _long_payload(db, collection: str, source_id: str, doc: dict,
-                  topics: list[dict], budget: int) -> tuple[dict | None, sections.Section | None, str | None]:
+                  topics: list[str | dict], budget: int) -> tuple[dict | None, sections.Section | None, str | None]:
     body = doc["text"]
     version = doc["version_id"]
     body_digest = sections.digest(body)
@@ -206,9 +241,7 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
     catalog = Catalog(library)
     if catalog.missing_count(actor, collection):
         raise IntegrityError("reconcile missing catalog projections before indexing")
-    topics = [{"path": t.path, "label": t.label, "description": t.description, "aliases": list(t.aliases),
-               "approval": "provisional" if t.id in provisional else "approved"}
-              for t in sorted(taxonomy.by_id.values(), key=lambda t: t.path)]
+    topics = compact_topics(taxonomy, provisional)
     payload = {"topics": topics, "documents": []}
     base = _prompt_tokens(payload)
     if base >= max_input_tokens:

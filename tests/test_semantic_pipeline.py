@@ -106,6 +106,56 @@ class SemanticPipelineTest(unittest.TestCase):
             self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.source_id),raw)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_compact_taxonomy_preserves_paths_definitions_aliases_and_approval(self):
+        from docsrc.core.semantic import Taxonomy, Topic
+        topics=(
+            Topic("1"*32,"finance","Finance","Operator-defined topic: finance"),
+            Topic("2"*32,"finance/liquidity","Liquidity","Availability of dollar funding",
+                  ("Liquidity","USD funding","finance/liquidity")),
+            Topic("3"*32,"finance/carry","Carry trades","Operator-defined topic: finance/carry"),
+            Topic("4"*32,"finance/markets","Markets","Operator-defined topic: economics/markets"),
+            Topic("5"*32,"finance/risk","Risk","Operator-defined topic: finance/risk"),
+            Topic("6"*32,"finance/credit","Credit","Operator-defined topic: finance/credit; excludes bank deposits"),
+            Topic("7"*32,"geopolitics","Geopolitics","Operator-defined topic: geopolitics",
+                  ("international relations",)),
+        )
+        compact=pipeline.compact_topics(Taxonomy(topics),{"5"*32})
+        self.assertEqual(compact,[
+            "finance",
+            {"path":"finance/carry","label":"Carry trades"},
+            {"path":"finance/credit","description":"Operator-defined topic: finance/credit; excludes bank deposits"},
+            {"path":"finance/liquidity","description":"Availability of dollar funding","aliases":["USD funding"]},
+            "finance/markets",
+            {"path":"finance/risk","approval":"provisional"},
+            {"path":"geopolitics","aliases":["international relations"]},
+        ])
+        self.assertEqual(topics[0].description,"Operator-defined topic: finance")
+        self.assertEqual(topics[1].aliases,("Liquidity","USD funding","finance/liquidity"))
+
+    def test_compact_seed_taxonomy_leaves_room_for_source_text(self):
+        from docsrc.core.semantic_review import seed_topics
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            paths=["finance",*[f"finance/research-topic-{n:03d}" for n in range(449)]]
+            reg=SemanticRegistry(db)
+            seed_topics(lib,LOCAL_OWNER,"reference",reg.taxonomy(LOCAL_OWNER,"reference")[0],paths)
+            receipt=self.save(lib,"compact","Dollar funding.")
+            prepared=self.prepare(lib,budget=10000)
+            self.assertEqual(prepared["payload"]["topics"],sorted(paths))
+            self.assertEqual([d["version_id"] for d in prepared["payload"]["documents"]],[receipt.version_id])
+            _,taxonomy=reg.taxonomy(LOCAL_OWNER,"reference")
+            full=[{"path":t.path,"label":t.label,"description":t.description,
+                   "aliases":list(t.aliases),"approval":"approved"} for t in taxonomy.by_id.values()]
+            from docsrc.export.corpus import sx_tokens
+            old_tokens=sx_tokens(pipeline._json(full))
+            new_tokens=sx_tokens(pipeline._json(prepared["payload"]["topics"]))
+            self.assertLess(new_tokens,old_tokens/3)
+            self.assertEqual(prepared["payload"]["topics"],sorted(taxonomy.by_path))
+            self.assertEqual(prepared["estimated_input_tokens"]<=10000,True)
+            self.assertEqual(self.finish(lib,prepared,result(prepared,path="finance/research-topic-000"))["indexed"],1)
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",receipt.source_id).topic_ids,
+                             (taxonomy.by_path["finance/research-topic-000"].id,))
+
     def test_discovery_can_add_more_than_32_topics(self):
         from docsrc.core.semantic import Taxonomy
         paths=[f"topic-{n}" for n in range(40)]
