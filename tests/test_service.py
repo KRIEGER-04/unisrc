@@ -171,6 +171,128 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(status["unindexed"],1)
         self.assertEqual(status["current_projections"],1)
 
+    def test_dashboard_semantic_jobs_and_research_controls(self):
+        from docsrc.core.models import Artifact,DocumentMetadata,DocumentPacket,Provenance,SourceIdentity
+        with open_installation(self.state) as (i,db):
+            body=b"Original funding analysis."
+            packet=DocumentPacket(SourceIdentity("file","funding"),DocumentMetadata("Fixture funding",authors=("HF",)),
+                body,(Artifact("original","funding.txt","text/plain",body),),"full_text",
+                Provenance("supplied-document",datetime.now(timezone.utc)))
+            first=Library(i,db).save(LOCAL_OWNER,IntakeRequest("first","reference",AdmissionPolicy.AUTO_SAVE,packet))
+            reader=Credentials(db).create("reader","research only")
+        launcher = """
+import os,sys,time
+from pathlib import Path
+from docsrc.core import semantic_schedule as schedules
+from docsrc.core.semantic_provider import Inference
+from docsrc.server.runtime import serve
+state=Path(sys.argv[1])
+os.environ["OPENAI_API_KEY"]="fixture-key"
+original=schedules.Scheduler
+def provider(model,system,payload,*,max_output_tokens):
+    if "documents" not in payload:
+        topics=payload["topics"]
+        return Inference({"merges":[{"source_id":topics[1]["id"],"target_id":topics[0]["id"],"reason":"Same funding scope."}]},25,10,None)
+    if "topic" in payload:
+        return Inference({"overview":[{"text":"<script>fixture_synthesis()</script> Funding pressure.",
+            "versions":[payload["documents"][0]["version_id"]]}],"arguments":[],"development":[],"contradictions":[]},200,50,0.02)
+    (state/"semantic-started").touch()
+    deadline=time.monotonic()+8
+    while not (state/"semantic-release").exists() and time.monotonic()<deadline:
+        time.sleep(.02)
+    new=[{"path":"funding","label":"Funding","description":"Dollar funding","aliases":[]},
+         {"path":"liquidity","label":"Liquidity","description":"Dollar funding","aliases":[]}] if not payload["topics"] else []
+    return Inference({"new_topics":new,"documents":[
+        {"version_id":d["version_id"],"topics":["funding","liquidity"] if new else ["funding"],
+         "summary":"Funding fixture."} for d in payload["documents"]]},100,20,0.01)
+class FixtureScheduler(original):
+    def __init__(self,library):
+        super().__init__(library,provider=provider)
+schedules.Scheduler=FixtureScheduler
+serve(state,0,authentication="required")
+"""
+        self.start(launcher=launcher)
+        auth=self.login()
+        base="/api/v2/collections/reference/index/"
+        for token in (self.bearer(),self.bearer(reader)):
+            self.assertEqual(self.http("GET",base+"status",headers=token)[0],403)
+            self.assertEqual(self.http("POST",base+"build",{},token)[0],403)
+        self.assertEqual(self.http("POST",base+"build",{},{"Cookie":self.cookie,"Origin":self.origin})[0],403)
+        initial=self.owner_call("GET",base+"status")
+        self.assertEqual(initial["indexed"],0)
+        self.assertEqual(initial["active_sources"],1)
+        self.assertIsNone(initial["schedule"])
+        options={"author":["HF"],"model":"openai:fixture","max_input_tokens":4000,"max_output_tokens":1024,"max_documents":4}
+        self.assertEqual(self.http("POST",base+"build",options,auth)[0],422)
+        cfg=self.owner_call("POST",base+"schedule",options|{"revision":0,"max_batches_per_day":1})
+        self.assertFalse(cfg["enabled"])
+        self.assertEqual(self.http("POST",base+"control",{"action":"resume","revision":1},auth)[0],422)
+        self.assertEqual(self.http("POST",base+"schedule",options|{"revision":0},auth)[0],409)
+        self.assertTrue(self.owner_call("POST",base+"views",{})["enabled"])
+        started=self.owner_call("POST",base+"build",options|{"allow_hosted":True})
+        self.assertEqual(started["state"],"running")
+        self.assertNotIn("payload",started)
+        release=self.state/"semantic-release"
+        self.addCleanup(release.touch)
+        def until(condition):
+            deadline=time.monotonic()+12
+            while time.monotonic()<deadline:
+                result=condition()
+                if result:return result
+                time.sleep(.1)
+            self.fail("semantic job did not reach expected state")
+        until(lambda:(self.state/"semantic-started").exists())
+        running=self.owner_call("GET",base+"status")
+        self.assertEqual(running["running_job"]["id"],started["job_id"])
+        self.assertEqual(self.http("POST",base+"build",options|{"allow_hosted":True},auth)[0],409)
+        second=self.root/"second.txt"
+        second.write_text("Captured while indexing.")
+        saved=self.cli("add",str(second))
+        self.assertEqual(saved.returncode,0,saved.stderr)
+        release.touch()
+        def settled():
+            status=self.owner_call("GET",base+"status")
+            return status if status["running_job"] is None else None
+        done=until(settled)
+        self.assertEqual(done["indexed"],1)
+        self.assertEqual(done["current_projections"],1)
+        self.assertEqual(done["unindexed"],1)
+        self.assertEqual(done["usage"]["input_tokens"],100)
+        self.assertAlmostEqual(done["usage"]["reported_cost"],0.01)
+        authors=self.owner_call("GET",base+"authors")["items"]
+        self.assertEqual(authors[0]["indexed"],1)
+        self.assertEqual(authors[0]["display"],"HF")
+        topics=self.owner_call("GET",base+"topics")["items"]
+        self.assertEqual([t["path"] for t in topics],["funding","liquidity"])
+        self.assertEqual(topics[0]["direct_sources"],1)
+        self.owner_call("POST",base+"consolidate",{"model":"openai:fixture","allow_hosted":True})
+        until(settled)
+        proposal=self.owner_call("GET",base+"proposals")["items"][0]
+        self.owner_call("POST",base+"proposal",{"proposal_id":proposal["proposal_id"],"digest":proposal["digest"],"action":"apply"})
+        self.owner_call("POST",base+"publish",{"limit":10})
+        self.assertEqual(len(self.owner_call("GET",base+"topics")["items"]),1)
+        research="/api/v2/collections/reference/research/"
+        result=self.owner_call("POST",research+"export",{"author":["HF"],"topics":["funding"],"tokens":4000})["result"]
+        self.assertIn("Original funding analysis.",result["markdown"])
+        self.assertNotIn("Captured while indexing",result["markdown"])
+        self.assertIn(first.version_id,result["markdown"])
+        dossier={"topic":"funding","author":"HF","model":"openai:fixture","allow_hosted":True}
+        self.assertEqual(self.owner_call("POST",base+"dossier",dossier)["state"],"running")
+        until(settled)
+        cached=self.owner_call("GET",base+"dossiers")["items"][0]
+        self.assertEqual(cached["state"],"fresh")
+        detail=self.owner_call("GET",base+"dossiers/"+cached["job_id"])
+        self.assertIn("fixture_synthesis()",detail["synthesis"]["overview"][0]["text"])
+        self.assertEqual(detail["sources"][0]["version_id"],first.version_id)
+        reused=self.owner_call("POST",base+"dossier",dossier)
+        self.assertEqual(reused["state"],"cached")
+        self.assertEqual(reused["cache"]["job_id"],cached["job_id"])
+        self.assertNotIn("payload",reused)
+        self.assertEqual(self.owner_call("GET",base+"status")["jobs"]["succeeded"],3)
+        self.owner_call("POST","/api/v2/collections/reference/library/"+first.source_id+"/withdraw",{"version_id":first.version_id})
+        self.assertEqual(self.owner_call("GET",base+"dossiers")["total"],0)
+        self.assertEqual(self.http("GET",base+"dossiers/"+cached["job_id"],headers=auth)[0],422)
+
     def test_consumer_http_independent_grants_and_acks(self):
         self.start(authentication="required")
         def cli_json(*args):

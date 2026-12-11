@@ -663,7 +663,9 @@ function signature(s) {
     s.running_job?.id,s.jobs,s.recent_jobs[0]?.id,s.recent_jobs[0]?.state]);
 }
 async function indexDashboard(load=false) {
-  const s=await indexStatus();indexSignature=signature(s);
+  const s=await indexStatus(),nextSignature=signature(s);
+  if(indexSignature!==nextSignature)field("dossier-detail").replaceChildren();
+  indexSignature=nextSignature;
   if(load)loadIndexConfig();
   await Promise.all([authorCoverage(),taxonomyPanel(),dossierPanel()]);
 }
