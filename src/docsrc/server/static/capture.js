@@ -334,6 +334,8 @@ field("obsidian-clear").onclick=report(()=>{
   localStorage.removeItem(obsidianKey());loadObsidianRouting();
 });
 async function settings() {
+  const controls=field("staging-limits").querySelectorAll("input,button");
+  for(const control of controls)control.disabled=true;
   const [data,index]=await Promise.all([call("/api/v2/settings"),call(indexEndpoint("status"))]);
   loadObsidianRouting();
   reviewSavedMode=null;updateReviewStatus(index);
@@ -343,6 +345,7 @@ async function settings() {
     ["Authentication",humanLabel(data.authentication)],["Private LAN HTTP",data.lan_http]]);
   field("max-items").value=String(data.staging.max_items);
   field("max-bytes").value=String(data.staging.max_bytes);
+  for(const control of controls)control.disabled=false;
   field("tag-vocabulary").replaceChildren();tagList(field("tag-vocabulary"),data.tag_vocabulary);
   const panel=field("credentials");panel.replaceChildren();
   for(const credential of data.credentials) {
@@ -369,7 +372,7 @@ field("tag-form").onsubmit=report(async()=>{
   field("tag-input").value="";await settings();field("status").textContent="Tag vocabulary updated.";
 });
 function switchCollection(value) {
-  if(pending) {
+  if(pending||captureBusy) {
     field("collection-select").value=selectedCollection||"";
     throw Error("Resolve the pending capture before switching collections.");
   }
@@ -378,7 +381,7 @@ function switchCollection(value) {
 }
 field("collection-select").onchange=report(()=>switchCollection(field("collection-select").value));
 field("collection-create").onsubmit=report(async()=>{
-  if(pending)throw Error("Resolve the pending capture before creating another collection.");
+  if(pending||captureBusy)throw Error("Resolve the pending capture before creating another collection.");
   const result=await call("/api/v2/collections",{id:field("collection-id").value});
   switchCollection(result.id);
 });
@@ -453,7 +456,7 @@ async function showPage(page) {
 }
 for(const b of document.querySelectorAll("[data-panel]"))b.onclick=report(()=>showPage(b.dataset.panel));
 field("overview-capture").onclick=report(()=>showPage("capture-page"));
-field("dismiss-status").onclick=()=>{field("status").textContent="";field("notice").classList.remove("error");};
+field("dismiss-status").onclick=()=>{field("status").textContent="";field("notice-progress").hidden=true;field("notice").classList.remove("error");};
 function applyTheme(value) {
   if(!["system","light","dark"].includes(value))value="system";
   document.documentElement.dataset.theme=value;field("theme-select").value=value;
@@ -633,16 +636,49 @@ function providerSettings(panel,kind,values) {
   return ()=>{throw Error("Unsupported provider settings editor.");};
 }
 
-function chooseInput() {
-  const kind=field("kind").value;
-  field("capture-content").hidden=kind==="image";
-  field("snapshot-locator").hidden=kind!=="snapshot";
-  field("image-input").hidden=kind!=="image";
-  field("capture-note").disabled=kind==="image";
-  field("confidence").disabled=kind==="image";
-  if(kind==="image")field("handling").value="stage";
+// Infer only an entire web URL; links embedded in prose remain text.
+function captureURL(value) {
+  const trimmed=value.trim();
+  if(!trimmed||/\s/.test(trimmed))return null;
+  const candidate=/^www\./i.test(trimmed)?"https://"+trimmed:trimmed;
+  if(!/^https?:\/\//i.test(candidate))return null;
+  try{
+    const url=new URL(candidate);
+    if(url.hostname&&!url.username&&!url.password)return candidate;
+  }catch{}
+  return null;
+}
+function captureInput(){
+  const value=field("content").value,mode=field("kind").value,file=field("image-file").files[0];
+  if(file)return {kind:"image",file,value};
+  if(mode==="snapshot")return {kind:"snapshot",value,locator:captureURL(field("snapshot-url").value)};
+  if(mode==="bookmark")return {kind:"bookmark",value,locator:captureURL(value)};
+  const locator=mode==="auto"?captureURL(value):null;
+  return locator?{kind:"url",locator,value}:{kind:"text",value};
+}
+let captureBusy=false,captureFeedback=null,captureHistoryPending=false,captureListBusy=false,captureRefreshQueued=false,captureOffset=0,captureSignature="";
+function chooseInput(){
+  const input=captureInput(),image=input.kind==="image";
+  field("snapshot-locator").hidden=input.kind!=="snapshot";
+  field("capture-note").disabled=image||captureBusy;
+  field("confidence").disabled=image||captureBusy;
+  field("kind").disabled=image||captureBusy;
+  field("snapshot-url").disabled=captureBusy||input.kind!=="snapshot";
+  field("input-detection").textContent={
+    image:input.value.trim()?"Remove the text or image to capture one input at a time.":"Image detected · extract text locally",
+    url:"URL detected · retrieve and store available source content",
+    text:input.value.trim()?"Text detected · store the supplied text without retrieval":"Paste a link or text, or select an image.",
+    bookmark:"Bookmark · store the link without downloading the page",
+    snapshot:"Pasted page text · store your supplied content with its original URL"
+  }[input.kind];
+  field("capture-submit").textContent=captureBusy?"Submitting…":
+    field("handling").value==="stage"?"Send to staging":"Save to library";
 }
 field("kind").onchange=chooseInput;
+field("content").oninput=chooseInput;
+field("snapshot-url").oninput=chooseInput;
+field("handling").onchange=chooseInput;
+field("image-file").onchange=()=>{if(field("image-file").files.length)field("handling").value="stage";chooseInput();};
 function encodeImage(file) {
   if(!file||file.size>8*1024*1024||!["image/png","image/jpeg"].includes(file.type))throw Error("Select one JPEG or PNG up to 8 MiB.");
   return new Promise((resolve,reject)=>{
@@ -652,228 +688,436 @@ function encodeImage(file) {
     reader.readAsDataURL(file);
   });
 }
-field("capture").onsubmit=report(async()=>{
-  const kind=field("kind").value,value=field("content").value;
-  let body,path="/api/v2/captures";
-  if(kind==="image") {
-    const file=field("image-file").files[0];
-    const data=await encodeImage(file);
-    path="/api/v2/images";
-    body={requested_destination:field("dest").value,sensitivity:field("sensitivity").value,
-          filename:file.name,media_type:file.type,content_base64:data,handling_intent:field("handling").value,profile:"image"};
-  } else {
-    if(!value.trim())throw Error("Enter content or a URL.");
-    const item={item_id:"entry",kind:"web_capture",handling_intent:field("handling").value,
-      user_assessment:{confidence:field("confidence").value}};
-    if(kind==="text")Object.assign(item,{text:value,capture_intent:"content_only",acquisition_policy:"none"});
-    else if(kind==="snapshot")Object.assign(item,{locator:field("snapshot-url").value,capture_intent:"page",acquisition_policy:"none",
-      snapshot:{scope:"article_extract",format:"text",content:value,extractor:"dashboard",extractor_version:"1",truncated:false,warnings:[]}});
-    else Object.assign(item,{locator:value,capture_intent:kind==="bookmark"?"bookmark":"url_only",
-      acquisition_policy:kind==="bookmark"?"none":"server_if_allowed"});
-    body={schema_version:2,requested_destination:field("dest").value,source_channel:"web",
-      sensitivity:field("sensitivity").value,context:{user_note:field("capture-note").value||null,tags:[]},items:[item]};
+function setCaptureBusy(busy){
+  captureBusy=busy;
+  for(const el of field("capture").querySelectorAll("input,select,textarea,button[type=submit]"))el.disabled=busy;
+  field("capture").setAttribute("aria-busy",String(busy));chooseInput();
+}
+function receiptPresentation(receipt){
+  const item=receipt.items[0],d=receipt.dashboard||{};
+  if(item.reference_state==="saved"&&item.native_commit_verified)return {
+    title:item.already_saved?"Already in library":"Saved to library",
+    detail:[d.title,item.coverage?"Coverage: "+humanLabel(item.coverage):null].filter(Boolean).join(" · "),
+    tone:"good",busy:false};
+  if(item.reference_state==="staged"){
+    if(d.stage_state==="filtered"||item.disposition==="filtered")return {title:"Set aside",detail:"Kept privately; not saved to the library.",tone:"neutral",busy:false};
+    if(["failed","uncertain"].includes(d.stage_retrieval)||item.retrieval_state==="failed")return {
+      title:d.stage_retrieval==="uncertain"?"Acquisition uncertain":"Acquisition failed",detail:"Open staging to inspect and retry explicitly.",tone:"danger",busy:false};
+    if(d.stage_state==="promoting"||d.stage_state==="promoted_cleanup")return {title:"Approving…",detail:"Library registration is pending.",tone:"warn",busy:true};
+    if(d.stage_retrieval==="acquiring"||item.retrieval_state==="requested")return {
+      title:d.stage_retrieval==="acquiring"?"Acquiring content…":"Retrieval queued…",
+      detail:"Content will be held in staging for approval.",tone:"warn",busy:true};
+    if(item.retrieval_state==="complete"||d.stage_retrieval==="ready")return {
+      title:"Ready for review",detail:"Acquired content is in staging, not yet saved to the library.",tone:"good",busy:false};
+    return {title:"In staging",detail:"Open staging to acquire or review the input.",tone:"neutral",busy:false};
   }
-  const binding=JSON.stringify(body);
-  // Preserve the exact same envelope/ID for uncertain retries.
-  if(!pending||pending.binding!==binding||pending.path!==path)pending={binding,path,id:requestId()};
-  const reply=await call(path,{...body,capture_id:pending.id});
-  pending=null;
-  field("status").textContent="Receipt "+reply.capture_id+" · "+reply.items[0].reference_state;
-  field("content").value="";field("capture-note").value="";field("image-file").value="";
-  await captures();
+  if(item.reference_state==="withdrawn")return {title:"Withdrawn",detail:"Normal library access was withdrawn.",tone:"neutral",busy:false};
+  if(item.processing_state==="dismissed")return {title:"Not saved",detail:humanLabel(item.reason_code||"unavailable"),tone:"neutral",busy:false};
+  return {title:"Capture not confirmed",detail:item.reason_code?humanLabel(item.reason_code):"Inspect the receipt before retrying.",tone:"danger",busy:false};
+}
+function captureReceiptActions(parent,receipt){
+  const item=receipt.items[0],d=receipt.dashboard||{};
+  if(item.reference_state==="saved"&&item.native_commit_verified){
+    if(d.source_id&&d.version_id){
+      button(parent,"Open in Library",()=>openCapturedSource(d.source_id,d.version_id),"primary");
+    }else button(parent,"View library",()=>showPage("library-page"),"primary");
+  }else if(item.reference_state==="staged"){
+    button(parent,"Open staging",()=>openCapturedCandidate(d.candidate_id,d.stage_state),"quiet");
+  }
+}
+function renderCaptureFeedback(notify=false){
+  const panel=field("capture-feedback");panel.replaceChildren();panel.hidden=!captureFeedback;
+  if(!captureFeedback)return;
+  const p=captureFeedback.receipt?receiptPresentation(captureFeedback.receipt):captureFeedback;
+  const head=append(panel,"div","");head.className="capture-feedback-heading";
+  append(head,"strong",p.title);
+  if(captureFeedback.label)quietText(panel,captureFeedback.label).classList.add("capture-feedback-source");
+  if(p.detail)quietText(panel,p.detail);
+  panel.dataset.tone=p.tone;
+  if(p.busy){const meter=append(panel,"progress","");meter.setAttribute("aria-label",p.title);}
+  if(captureFeedback.receipt){const actions=append(panel,"div","");actions.className="toolbar";captureReceiptActions(actions,captureFeedback.receipt);}
+  if(notify){
+    const notice=field("notice");
+    notice.classList.toggle("error",p.tone==="danger");
+    field("status").textContent=p.title+(p.detail?" · "+p.detail:"");
+    field("notice-progress").hidden=!p.busy;
+  }
+}
+function setCaptureReceipt(receipt,notify=true){
+  if(!captureFeedback)return;
+  const prior=captureFeedback.receipt?receiptPresentation(captureFeedback.receipt):null;
+  const value=receiptPresentation(receipt);
+  captureFeedback={...captureFeedback,receipt};
+  renderCaptureFeedback(notify&&(!prior||prior.title!==value.title||prior.detail!==value.detail));
+}
+// The normal notification is dismissible without cancelling a capture.
+// Hide its progress if another operation replaces its message.
+new MutationObserver(()=>{
+  const p=captureFeedback?.receipt?receiptPresentation(captureFeedback.receipt):captureFeedback;
+  field("notice-progress").hidden=!(p?.busy&&field("status").textContent.startsWith(p.title));
+}).observe(field("status"),{childList:true,characterData:true,subtree:true});
+
+field("capture").onsubmit=report(async()=>{
+  if(captureBusy)return;
+  const input=captureInput(),kind=input.kind,value=input.value,handling=field("handling").value;
+  if(kind==="image"&&value.trim())throw Error("Capture either the image or the text, not both.");
+  if(kind!=="image"&&!value.trim())throw Error("Enter a link or text, or select an image.");
+  if(["bookmark","snapshot"].includes(kind)&&!input.locator)throw Error("Enter one valid HTTP(S) URL.");
+  // A malformed single web URL is not silently saved as text.
+  if(kind==="text"&&field("kind").value==="auto"&&/^https?:\/\/\S+$/i.test(value.trim()))
+    throw Error("Enter a valid HTTP(S) URL without credentials, or choose Keep as text.");
+  const label=kind==="image"?input.file.name:kind==="url"||kind==="bookmark"?input.locator:
+    kind==="snapshot"?input.locator:value.trim().slice(0,160);
+  captureFeedback={label,title:kind==="url"?"Retrieving source…":kind==="image"?"Submitting image…":"Submitting capture…",
+    detail:handling==="stage"?"Destination: staging in "+selectedCollection:"Destination: library in "+selectedCollection,
+    tone:"warn",busy:true};
+  setCaptureBusy(true);renderCaptureFeedback(true);
+  let body,path="/api/v2/captures",reply;
+  try{
+    if(kind==="image"){
+      const data=await encodeImage(input.file);
+      path="/api/v2/images";
+      body={requested_destination:field("dest").value,sensitivity:field("sensitivity").value,
+        filename:input.file.name,media_type:input.file.type,content_base64:data,handling_intent:handling,profile:"image"};
+    }else{
+      const item={item_id:"entry",kind:"web_capture",handling_intent:handling,
+        user_assessment:{confidence:field("confidence").value}};
+      if(kind==="text")Object.assign(item,{text:value,capture_intent:"content_only",acquisition_policy:"none"});
+      else if(kind==="snapshot")Object.assign(item,{locator:input.locator,capture_intent:"page",acquisition_policy:"none",
+        snapshot:{scope:"article_extract",format:"text",content:value,extractor:"dashboard",extractor_version:"1",truncated:false,warnings:[]}});
+      else Object.assign(item,{locator:input.locator,capture_intent:kind==="bookmark"?"bookmark":"url_only",
+        acquisition_policy:kind==="bookmark"?"none":"server_if_allowed"});
+      body={schema_version:2,requested_destination:field("dest").value,source_channel:"web",
+        sensitivity:field("sensitivity").value,context:{user_note:field("capture-note").value||null,tags:[]},items:[item]};
+    }
+    const binding=JSON.stringify(body);
+    // Never duplicate an uncertain request when retrying the same input.
+    if(pending&&(pending.binding!==binding||pending.path!==path)){
+      if(!confirm("The previous capture was not confirmed. Start a different capture? The previous request may still complete.")){
+        captureFeedback={label,title:"Previous capture not confirmed",detail:"Restore the original inputs to retry the same request.",tone:"danger",busy:false};
+        renderCaptureFeedback(true);return;
+      }
+      pending=null;
+    }
+    if(!pending)pending={binding,path,id:requestId()};
+    reply=await call(path,{...body,capture_id:pending.id});
+    pending=null;
+    setCaptureReceipt(reply);
+    field("content").value="";field("capture-note").value="";field("image-file").value="";
+    field("kind").value="auto";field("snapshot-url").value="";
+  }catch(error){
+    captureFeedback={label,title:pending?"Capture not confirmed":"Capture could not be submitted",
+      detail:error.message+(pending?" Retry the same input to check the outcome without duplicating it.":""),
+      tone:"danger",busy:false};
+    renderCaptureFeedback(true);
+    return;
+  }finally{setCaptureBusy(false);}
+  // The verified submit response is already authoritative. A delayed
+  // history refresh must not turn a successful save into a reported failure.
+  try{await captures(0);}catch(error){quietText(field("capture-feedback"),"Receipt history could not refresh: "+error.message);}
 });
-async function captures(offset=0) {
-  const data=await call("/api/v2/captures?"+new URLSearchParams({limit:"25",offset:String(offset)}));
+async function captures(offset=0,refresh=false) {
+  if(captureListBusy){
+    if(!refresh)captureRefreshQueued=true;
+    return;
+  }
+  captureListBusy=true;
+  let data;
+  try{data=await call("/api/v2/captures?"+new URLSearchParams({limit:"25",offset:String(offset)}));}
+  finally{
+    captureListBusy=false;
+    // A submit can complete while a history read is already in flight.
+    // Ensure that its new receipt is fetched instead of dropping the refresh.
+    if(captureRefreshQueued){captureRefreshQueued=false;void captures(0).catch(()=>{});}
+  }
+  const last=captureFeedback?.receipt;
+  if(last){
+    const found=data.items.find(r=>r.capture_id===last.capture_id&&r.items[0].item_id===last.items[0].item_id);
+    if(found)setCaptureReceipt(found);
+  }
+  captureHistoryPending=data.items.some(r=>receiptPresentation(r).busy);
+  if(activePage!=="capture-page")return;
+  captureOffset=offset;
+  const signature=JSON.stringify(data.items);
+  if(refresh&&signature===captureSignature)return;
+  captureSignature=signature;
   const panel=field("capture-results");panel.replaceChildren();
   for(const capture of data.items) {
-    const item=capture.items[0],row=append(panel,"section","");
+    const item=capture.items[0],d=capture.dashboard||{},p=receiptPresentation(capture),row=append(panel,"section","");
+    row.className="capture-receipt";
     const head=append(row,"div","");head.className="row-heading";
-    append(head,"h3","Capture · "+shortDate(capture.received_at));badge(head,item.reference_state);
-    quietText(row,[item.processing_state,item.coverage,item.reason_code].filter(Boolean).map(humanLabel).join(" · "));
-    detailList(collapsible(row,"Receipt details"),[["Capture ID",capture.capture_id],["Received",shortDate(capture.received_at)]]);
+    append(head,"h3",d.title||"Capture · "+shortDate(capture.received_at));badge(head,p.title,p.tone);
+    quietText(row,[shortDate(capture.received_at),item.coverage?"Coverage: "+humanLabel(item.coverage):null].filter(Boolean).join(" · "));
+    if(p.detail&&item.reference_state!=="saved")quietText(row,p.detail);
+    if(p.busy){const meter=append(row,"progress","");meter.setAttribute("aria-label",p.title);}
+    const actions=append(row,"div","");actions.className="toolbar receipt-actions";captureReceiptActions(actions,capture);
+    if(item.reference_state==="saved"&&item.native_commit_verified&&d.source_id&&d.version_id){
+      const version="/api/v2/library/"+d.source_id+"/versions/"+d.version_id;
+      contentDisclosure(row,"Read saved content",version+"/preview");
+    }
+    detailList(collapsible(row,"Receipt details"),[["Capture ID",capture.capture_id],["Received",shortDate(capture.received_at)],
+      ["Processing",humanLabel(item.processing_state)],["Retrieval",humanLabel(item.retrieval_state)],["Scope",humanLabel(item.accepted_scope)]]);
   }
   if(!data.items.length)emptyState(panel,"No capture receipts.");
   captureNext=data.next_offset;field("capture-next").hidden=captureNext===null;
 }
 field("capture-next").onclick=report(()=>captures(captureNext));
-let stageOffset=0,stageSignature="",stagePending=false,stageGeneration=0,stageListBusy=false;
-let stageReviewId=null,stageReviewBusy=false,stageReviewGeneration=0,stageActionBusy=false;
-function awaitingAcquisition(item) {
-  return item.state==="inbox"&&(item.retrieval==="acquiring"||
-    (item.retrieval==="unacquired"&&item.auto_acquire));
+field("capture-refresh").onclick=report(()=>captures(0));
+setInterval(async()=>{
+  if(!selectedCollection||captureBusy||captureListBusy||document.hidden||sessionSuspended)return;
+  const currentPending=captureFeedback?.receipt&&receiptPresentation(captureFeedback.receipt).busy;
+  if(!currentPending&&!(activePage==="capture-page"&&captureHistoryPending))return;
+  try{await captures(activePage==="capture-page"?captureOffset:0,true);}catch{/* retain last confirmed receipt */}
+},1800);
+async function openCapturedSource(source,version){
+  const data=await call("/api/v2/library/"+source+"/versions");
+  const current=data.items.find(v=>v.is_current);
+  if(!current)throw Error("This source is no longer available.");
+  await showPage("library-page");
+  await libraryDetail({...current,source_id:source},version,data);
+  field("library-detail").scrollIntoView({block:"start"});
 }
-function stageStatus(panel,item) {
-  badge(panel,item.state);
-  const label=item.retrieval==="unacquired"?(item.auto_acquire&&item.state==="inbox"?"Awaiting acquisition":"Not acquired"):
-    item.retrieval==="ready"?"Ready for review":item.retrieval==="acquiring"?"Acquiring":
+async function openCapturedCandidate(id,state){
+  field("state").value=state==="filtered"?"filtered":"inbox";
+  await showPage("staging-page");
+  if(!id)return;
+  let card=stageCards.get(id);
+  if(!card){
+    // A receipt may refer to an item beyond the current page. Resolve its
+    // exact collection-scoped identity rather than opening a different card.
+    const item=await call("/api/v2/staging/"+id);
+    if(!["inbox","filtered"].includes(item.state))throw Error("This candidate has left the review queue. Refresh captures.");
+    card=stageCard(item);stageCards.set(id,card);field("results").prepend(card.row);
+    stagePending=stagePending||awaitingAcquisition(item);
+  }
+  await setStageOpen(card,true);
+  card.row.scrollIntoView({block:"start"});
+}
+
+let stageOffset=0,stageSignature="",stagePending=false,stageGeneration=0,stageListBusy=false,stageActionBusy=false;
+const stageCards=new Map();
+function awaitingAcquisition(item){
+  return item.state==="inbox"&&(item.retrieval==="acquiring"||(item.retrieval==="unacquired"&&item.auto_acquire));
+}
+function stageStatus(panel,item){
+  const stateLabel={inbox:"",filtered:"Set aside",promoting:"Approving",promoted_cleanup:"Approving",promoted:"Approved",discarded:"Discarded",discarding:"Discarding"}[item.state]||"";
+  if(stateLabel)badge(panel,stateLabel,item.state==="promoted"?"good":item.state==="filtered"?"neutral":"warn");
+  const label=item.retrieval==="unacquired"?(awaitingAcquisition(item)?"Retrieval queued":"Not acquired"):
+    item.retrieval==="ready"?(item.state==="filtered"?"Acquired":"Ready for review"):item.retrieval==="acquiring"?"Acquiring":
     item.retrieval==="failed"?"Acquisition failed":item.retrieval==="uncertain"?"Acquisition uncertain":null;
   if(label)badge(panel,label,awaitingAcquisition(item)?"warn":item.retrieval==="ready"?"good":
     ["failed","uncertain"].includes(item.retrieval)?"danger":"neutral");
   if(awaitingAcquisition(item)){
-    const progress=append(panel,"progress","");progress.className="stage-progress";
-    progress.setAttribute("aria-label",label);
+    const progress=append(panel,"progress","");progress.className="stage-progress";progress.setAttribute("aria-label",label);
   }
 }
-async function list(offset=0,refresh=false) {
+function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire]);}
+function stageCard(item){
+  const row=document.createElement("section");row.className="stage-card";row.dataset.candidate=item.candidate_id;
+  const head=append(row,"div","");head.className="stage-card-header";
+  if(["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)){
+    const selection=append(head,"label","");selection.className="stage-select";
+    const check=append(selection,"input","");check.type="checkbox";check.checked=selectedStage.has(item.candidate_id);
+    check.setAttribute("aria-label","Select "+item.candidate_id);
+    check.onchange=()=>{if(check.checked)selectedStage.set(item.candidate_id,item);else selectedStage.delete(item.candidate_id);updateBulk();};
+  }else head.classList.add("no-selection");
+  const main=append(head,"div","");main.className="stage-card-heading";
+  const title=item.outputs?.[0]?.metadata?.title||item.input?.locator||item.input?.file?.name||"Staged source";
+  append(main,"h3",title);
+  const states=append(main,"div","");states.className="stage-states";stageStatus(states,item);
+  const count=item.output_count>1?item.output_count+" documents":null;
+  const coverage=item.outputs?.[0]?.coverage;
+  if(count||coverage)quietText(main,[count,coverage?"Coverage: "+humanLabel(coverage):null].filter(Boolean).join(" · "));
+  if(item.retrieval==="unacquired"&&!awaitingAcquisition(item))quietText(main,"Open review to acquire content.");
+  if(["failed","uncertain"].includes(item.retrieval))quietText(main,"Open review to inspect or retry.");
+  const card={item,row,body:null,toggle:null,open:false,generation:0};
+  const toggle=button(head,"Review",()=>setStageOpen(card,!card.open),"stage-toggle");
+  toggle.setAttribute("aria-label","Review "+item.candidate_id);
+  toggle.setAttribute("aria-expanded","false");toggle.setAttribute("aria-controls","stage-body-"+item.candidate_id);
+  card.toggle=toggle;
+  const body=append(row,"div","");body.className="stage-card-body";body.id="stage-body-"+item.candidate_id;body.hidden=true;card.body=body;
+  return card;
+}
+async function list(offset=0,refresh=false){
   const generation=++stageGeneration;stageListBusy=true;
-  const priorReview=refresh?stageReviewId:null;
   if(!refresh){
-    stageReviewId=null;stageReviewBusy=false;stageReviewGeneration++;stagePending=false;
-    field("review").removeAttribute("aria-busy");field("staging-capacity").textContent="Loading staging…";
+    stagePending=false;field("staging-capacity").textContent="Loading staging…";
   }
   const query=new URLSearchParams({limit:"25",offset:String(offset),state:field("state").value});
   let data;
   try{data=await call("/api/v2/staging?"+query);}
-  catch(error){
-    if(!refresh&&generation===stageGeneration)field("staging-capacity").textContent="Could not load staging. Refresh to retry.";
-    throw error;
-  }finally{if(generation===stageGeneration)stageListBusy=false;}
+  catch(error){if(generation===stageGeneration)field("staging-capacity").textContent="Could not load staging. Refresh to retry.";throw error;}
+  finally{if(generation===stageGeneration)stageListBusy=false;}
   if(generation!==stageGeneration||activePage!=="staging-page")return;
   stageOffset=offset;stagePending=data.items.some(awaitingAcquisition);
-  const signature=JSON.stringify([data.items.map(i=>[i.candidate_id,i.state,i.retrieval,i.revision,i.auto_acquire]),data.capacity.items,data.capacity.bytes]);
+  const signature=JSON.stringify([data.items.map(stageKey),data.capacity.items,data.capacity.bytes]);
   if(refresh&&signature===stageSignature)return;
   stageSignature=signature;
-  const panel=field("results");panel.replaceChildren();selectedStage.clear();updateBulk();
-  field("review").replaceChildren();
   field("staging-capacity").textContent=formatNumber(data.capacity.items)+" / "+formatNumber(data.capacity.max_items)+" candidates · "+
     formatBytes(data.capacity.bytes)+" / "+formatBytes(data.capacity.max_bytes)+(data.capacity.backpressure?" · Capacity limit reached":"");
-  for(const item of data.items) {
-    const row=append(panel,"section","");
-    const title=item.outputs?.[0]?.metadata?.title||item.input?.locator||item.input?.file?.name||item.candidate_id;
-    append(row,"h3",title);
-    const states=append(row,"div","");states.className="toolbar";stageStatus(states,item);
-    quietText(states,"Revision "+item.revision);
-    if(item.retrieval==="unacquired"&&!awaitingAcquisition(item))quietText(row,"No acquired content yet. Open Review to acquire it.");
-    if(item.retrieval==="failed"||item.retrieval==="uncertain")quietText(row,"Open Review to inspect and retry explicitly.");
-    if(["inbox","filtered"].includes(item.state)) {
-      const check=document.createElement("input");check.type="checkbox";check.setAttribute("aria-label","Select "+item.candidate_id);
-      check.onchange=()=>{if(check.checked)selectedStage.set(item.candidate_id,item);else selectedStage.delete(item.candidate_id);updateBulk();};
-      row.append(check);
-    }
-    const open=button(row,"Review",()=>review(item.candidate_id),"primary");open.setAttribute("aria-label","Review "+item.candidate_id);
-    if(item.retrieval==="ready"&&["inbox","filtered"].includes(item.state)){
-      for(const [i,output] of (item.outputs||[]).entries()){
-        const selector={revision:String(item.revision),output:String(i+1)};
-        const base="/api/v2/staging/"+item.candidate_id;
-        const label=item.output_count===1?"Read acquired content":"Read acquired content: "+(output.metadata?.title||"Output "+(i+1));
-        contentDisclosure(row,label,base+"/preview?"+new URLSearchParams(selector));
-        link(row,"Download acquired Markdown",base+"/artifact?"+
-          new URLSearchParams({...selector,role:"markdown",name:"document.md"}),true);
-      }
-      if(item.output_count>(item.outputs||[]).length)quietText(row,"Open Review to inspect all "+item.output_count+" outputs.");
-    }
+  const previous=new Map(stageCards),panel=field("results"),rows=[],reopen=[];
+  stageCards.clear();
+  if(!refresh)selectedStage.clear();
+  const ids=new Set(data.items.map(i=>i.candidate_id));
+  for(const id of selectedStage.keys())if(!ids.has(id))selectedStage.delete(id);
+  for(const item of data.items){
+    const old=previous.get(item.candidate_id),same=old&&stageKey(old.item)===stageKey(item);
+    if(!same)selectedStage.delete(item.candidate_id); // never silently approve a changed revision
+    const card=refresh&&same?old:stageCard(item);
+    if(refresh&&old?.open&&!same)reopen.push(card);
+    stageCards.set(item.candidate_id,card);rows.push(card.row);
   }
-  if(!data.items.length)emptyState(panel,"No candidates in this view.");
+  panel.replaceChildren(...rows);
+  if(!rows.length)emptyState(panel,"No candidates in this view.");
+  updateBulk();
   next=data.next_offset;field("next").hidden=next===null;
-  if(priorReview&&data.items.some(i=>i.candidate_id===priorReview))await review(priorReview,false);
-  else stageReviewId=null;
+  for(const card of reopen)void setStageOpen(card,true).catch(error=>{quietText(card.body,error.message);});
 }
-async function reviewAction(item,action,approval=false,actionId=requestId()) {
+async function reviewAction(item,action,approval=false,actionId=requestId()){
   return call("/api/v2/staging/"+item.candidate_id+"/actions",
     {request_id:actionId,revision:item.revision,action,allow_hosted_vision:approval});
 }
-async function review(id,scroll=true) {
-  const generation=++stageReviewGeneration;
-  stageReviewId=id;stageReviewBusy=true;
-  const panel=field("review");panel.replaceChildren();
-  quietText(panel,"Loading candidate…");
-  panel.setAttribute("aria-busy","true");
-  if(scroll)panel.scrollIntoView({block:"start",behavior:"auto"});
-  let item;
-  try{item=await call("/api/v2/staging/"+id);}
-  catch(error){
-    if(generation===stageReviewGeneration){
-      panel.replaceChildren();quietText(panel,error.message+" Open Review to retry.");
+async function setStageOpen(card,open){
+  const generation=++card.generation;
+  card.open=open;card.body.hidden=!open;
+  card.toggle.textContent=open?"Close review":"Review";
+  card.toggle.setAttribute("aria-label",(open?"Close review ":"Review ")+card.item.candidate_id);
+  card.toggle.setAttribute("aria-expanded",String(open));
+  if(!open){card.body.replaceChildren();card.body.removeAttribute("aria-busy");return;}
+  const panel=card.body;panel.replaceChildren();
+  if(awaitingAcquisition(card.item)){
+    quietText(panel,"Acquisition is pending. The acquired text will appear here when ready.");
+    return;
+  }
+  panel.setAttribute("aria-busy","true");quietText(panel,"Loading review…");
+  const valid=()=>card.open&&card.generation===generation&&card.row.isConnected&&activePage==="staging-page";
+  try{
+    const item=await call("/api/v2/staging/"+card.item.candidate_id);
+    if(!valid())return;
+    if(stageKey(item)!==stageKey(card.item)){
+      await list(stageOffset,true);return;
     }
-    throw error;
-  }finally{if(generation===stageReviewGeneration){stageReviewBusy=false;panel.removeAttribute("aria-busy");}}
-  if(generation!==stageReviewGeneration||activePage!=="staging-page")return;
-  panel.replaceChildren();
-  append(panel,"h3","Source review");
-  stageStatus(panel,item);
-  if(awaitingAcquisition(item))quietText(panel,"The authorized retrieval is pending. Content will appear when acquisition completes.");
-  else if(item.retrieval==="unacquired")quietText(panel,"No content has been acquired. Select Acquire to retrieve and freeze the representation.");
-  else if(["failed","uncertain"].includes(item.retrieval))quietText(panel,"No verified prepared content. Inspect the candidate and retry acquisition explicitly.");
-  quietText(panel,"Revision "+item.revision+" · Candidate "+id);
-  for(const output of item.outputs||[]) {
-    append(panel,"h3",output.metadata?.title||output.source_id||"Output");
-    if(output.coverage)append(panel,"p","Coverage: "+output.coverage);
-    const outputNumber=String((item.outputs||[]).indexOf(output)+1);
-    const selector={revision:String(item.revision),output:outputNumber};
-    if(output.preview!==undefined){
-      renderSourceMarkdown(panel,output.preview_nodes);
-      if(output.preview_truncated)contentDisclosure(panel,"Read more acquired content","/api/v2/staging/"+id+"/preview?"+new URLSearchParams(selector));
-      link(panel,"Download acquired Markdown","/api/v2/staging/"+id+"/artifact?"+
-        new URLSearchParams({...selector,role:"markdown",name:"document.md"}),true);
-    }
-    for(const asset of output.artifacts||[])link(panel,"Download "+asset.name,"/api/v2/staging/"+id+"/artifact?"+
-      new URLSearchParams({...selector,role:asset.role,name:asset.name}),true);
-  }
-  if(item.input){
-    const input=item.input;
-    const details=append(panel,"section","");details.className="card";
-    append(details,"h3","Captured input");
-    detailList(details,[["Source",input.locator],["Profile",input.profile],["Language",input.language],
-      ["Vision model",Array.isArray(input.vision_model)?input.vision_model.join(", "):input.vision_model],
-      ["File",input.file?.name],["File size",input.file?.size==null?null:formatBytes(input.file.size)]]);
-    if(input.tags?.length)tagList(details,input.tags);
-    if(input.evidence?.length)tableRows(details,["Evidence","Role","Size"],input.evidence.map(a=>[a.name,a.role,a.size==null?"—":formatBytes(a.size)]));
-  }
-  for(const note of item.capture_annotations||[]) {
-    append(panel,"p","Human confidence: "+note.confidence);
-    if(note.note)append(panel,"pre",note.note);
-    if(note.rationale)append(panel,"pre",note.rationale);
-  }
-  for(const action of ["acquire","refresh","promote","filter","restore","discard"]) {
-    const allowed=action==="restore"?item.state==="filtered":action==="discard"?["inbox","filtered"].includes(item.state):
-      action==="filter"?item.state==="inbox":item.state==="inbox"&&(action==="acquire"?["unacquired","failed","uncertain"].includes(item.retrieval):item.retrieval==="ready");
-    if(!allowed)continue;
-    // Retain action ID in the button closure for uncertain-response replay.
-    const key=requestId();
-    button(panel,action[0].toUpperCase()+action.slice(1),async()=>{
-      if(action==="discard"&&!confirm("Permanently discard this private candidate?"))return;
-      const hosted=action==="acquire"&&!!item.input?.vision_model;
-      if(hosted&&!confirm("Authorize hosted vision for this candidate (one paid call per configured model, including fallbacks)?"))return;
-      if(stageActionBusy)return;
-      stageActionBusy=true;
-      const controls=[...panel.querySelectorAll("button")];
-      for(const control of controls)control.disabled=true;
-      const progress=append(panel,"progress","");progress.setAttribute("aria-label",humanLabel(action)+" in progress");
-      const message=quietText(panel,action==="acquire"?"Acquiring content…":humanLabel(action)+" in progress…");
-      message.setAttribute("role","status");
-      try{
-        await reviewAction(item,action,hosted,key);
-        await list(stageOffset);
-        if(["acquire","refresh","restore"].includes(action)&&activePage==="staging-page")await review(id,false);
-        field("status").textContent="Review action completed: "+action;
-      }catch(error){
-        message.textContent="Action not confirmed. Refresh to inspect the current state before retrying.";
-        throw error;
-      }finally{
-        stageActionBusy=false;progress.remove();
-        for(const control of controls)control.disabled=false;
+    panel.replaceChildren();
+    if(item.retrieval==="unacquired")quietText(panel,"No acquired content. Acquire it before approval.");
+    if(["failed","uncertain"].includes(item.retrieval))quietText(panel,"No verified prepared content. Retry acquisition explicitly if desired.");
+    const base="/api/v2/staging/"+item.candidate_id;
+    const artifacts=[];
+    for(const [i,output] of (item.outputs||[]).entries()){
+      if(!valid())return;
+      if(item.outputs.length>1)append(panel,"h4",output.metadata?.title||"Document "+(i+1));
+      if(output.preview!==undefined){
+        const section=append(panel,"div","");section.className="stage-document";
+        const selector={revision:String(item.revision),output:String(i+1)};
+        let nodes=output.preview_nodes,truncated=output.preview_truncated;
+        // Keep one reader per output. Expand the bounded initial summary
+        // automatically, with at most four 64 KiB previews per review.
+        if(truncated&&i<4){
+          quietText(section,"Loading acquired text…");
+          try{const full=await call(base+"/preview?"+new URLSearchParams(selector));nodes=full.nodes;truncated=full.truncated;}
+          catch(error){if(valid())quietText(section,"Could not load the longer preview: "+error.message);}
+          if(!valid())return;
+          section.replaceChildren();
+        }
+        renderSourceMarkdown(section,nodes);
+        if(truncated)quietText(section,"Preview limited; download the acquired Markdown for the rest.");
+        artifacts.push({label:item.outputs.length>1?"Document "+(i+1)+" Markdown":"Acquired Markdown",url:base+"/artifact?"+new URLSearchParams({...selector,role:"markdown",name:"document.md"})});
+        for(const asset of output.artifacts||[])artifacts.push({label:asset.name,url:base+"/artifact?"+new URLSearchParams({...selector,role:asset.role,name:asset.name,output:String(i+1)})});
       }
-    },action==="promote"?"primary":action==="discard"?"danger":"");
-  }
+    }
+    if(!valid())return;
+    if(item.retrieval==="ready")for(const a of artifacts.filter(a=>a.label==="Acquired Markdown"||/^Document \d+ Markdown$/.test(a.label))){
+      link(panel,"Download "+a.label,a.url,true);
+    }
+    const metadata=collapsible(panel,"Source details & evidence");metadata.classList.add("stage-details");
+    detailList(metadata,[["Candidate",item.candidate_id],["Revision",item.revision],["Captured",shortDate(item.created_at)]]);
+    if(item.input){
+      const input=item.input;
+      detailList(metadata,[["Source",input.locator],["Profile",input.profile],["Language",input.language],
+        ["Vision model",Array.isArray(input.vision_model)?input.vision_model.join(", "):input.vision_model],
+        ["File",input.file?.name],["File size",input.file?.size==null?null:formatBytes(input.file.size)]]);
+      if(input.tags?.length)tagList(metadata,input.tags);
+      if(input.evidence?.length)tableRows(metadata,["Evidence","Role","Size"],input.evidence.map(a=>[a.name,a.role,a.size==null?"—":formatBytes(a.size)]));
+    }
+    for(const note of item.capture_annotations||[]){
+      append(metadata,"p","Human confidence: "+note.confidence);
+      if(note.note)append(metadata,"pre",note.note);
+      if(note.rationale)append(metadata,"pre",note.rationale);
+    }
+    const raw=artifacts.filter(a=>a.label!=="Acquired Markdown"&&!/^Document \d+ Markdown$/.test(a.label));
+    if(raw.length){
+      append(metadata,"h4","Original evidence & attachments");
+      const links=append(metadata,"div","");links.className="stage-artifacts";
+      for(const a of raw)link(links,a.label,a.url,true);
+    }
+    const actions=append(panel,"div","");actions.className="stage-card-actions";
+    const labels={promote:"Approve",acquire:item.retrieval==="unacquired"?"Acquire content":"Retry acquisition",filter:"Set aside",restore:"Restore to inbox",discard:"Discard",refresh:"Recheck version"};
+    for(const action of ["promote","acquire","filter","restore","discard","refresh"]){
+      const allowed=action==="restore"?item.state==="filtered":action==="discard"?["inbox","filtered"].includes(item.state):
+        action==="filter"?item.state==="inbox":item.state==="inbox"&&(action==="acquire"?["unacquired","failed","uncertain"].includes(item.retrieval):item.retrieval==="ready");
+      if(!allowed)continue;
+      const key=requestId(),parent=action==="refresh"?metadata:actions;
+      const control=button(parent,labels[action],async()=>{
+        if(stageActionBusy)return;
+        if(action==="discard"&&!confirm("Permanently discard this private candidate?"))return;
+        const hosted=action==="acquire"&&!!item.input?.vision_model;
+        if(hosted&&!confirm("Authorize hosted vision for this candidate (one paid call per configured model, including fallbacks)?"))return;
+        stageActionBusy=true;
+        const controls=[...card.row.querySelectorAll("button,input")];
+        for(const c of controls)c.disabled=true;
+        const progress=append(panel,"progress","");progress.setAttribute("aria-label",labels[action]+" in progress");
+        const message=quietText(panel,action==="promote"?"Saving to library…":action==="acquire"?"Acquiring content…":labels[action]+" in progress…");
+        try{
+          await reviewAction(item,action,hosted,key);
+          field("status").textContent=action==="promote"?"Approved and saved to library.":action==="filter"?"Set aside. You can restore this item later.":labels[action]+" completed.";
+          if(activePage==="staging-page")await list(stageOffset,true);
+        }catch(error){
+          message.textContent="Action not confirmed. Refresh to inspect the current revision before retrying.";
+          throw error;
+        }finally{stageActionBusy=false;progress.remove();for(const c of controls)c.disabled=false;}
+      },action==="promote"||action==="acquire"?"primary":action==="discard"?"danger":"quiet");
+      if(action==="filter")control.title="Keep privately and remove from inbox; restore later.";
+      if(action==="refresh")control.title="Recheck the accepted-source baseline without downloading again.";
+    }
+  }catch(error){
+    if(valid()){panel.replaceChildren();quietText(panel,error.message+" Close and reopen review to retry.");}
+    throw error;
+  }finally{if(card.generation===generation)panel.removeAttribute("aria-busy");}
 }
-function updateBulk() {
+function updateBulk(){
   const box=field("bulk");box.replaceChildren();box.hidden=!selectedStage.size;
   if(!selectedStage.size)return;
   append(box,"strong",selectedStage.size+" selected");
-  for(const [label,action] of [["Promote selected","promote"],["Filter selected","filter"],["Discard selected","discard"]])button(box,label,async()=>{
-    if(action==="discard"&&!confirm(label+" ("+selectedStage.size+")?"))return;
-    let errors=0,completed=0;
-    for(const item of selectedStage.values()) {
-      try {await reviewAction(item,action);completed++;}catch{errors++;}
-    }
-    await list();field("status").textContent=completed+" completed"+(errors?" · "+errors+" require review":"");
-  });
+  const items=[...selectedStage.values()];
+  for(const [label,action,eligible] of [
+    ["Approve selected","promote",items.every(i=>i.state==="inbox"&&i.retrieval==="ready")],
+    ["Set aside selected","filter",items.every(i=>i.state==="inbox")],
+    ["Restore selected","restore",items.every(i=>i.state==="filtered")],
+    ["Discard selected","discard",true]]){
+    if(!eligible)continue;
+    button(box,label,async()=>{
+      if(stageActionBusy)return;
+      if(action==="discard"&&!confirm(label+" ("+items.length+")?"))return;
+      if(action==="promote"&&!confirm("Approve "+items.length+" selected candidates into the library?"))return;
+      stageActionBusy=true;
+      for(const c of box.querySelectorAll("button"))c.disabled=true;
+      const progress=append(box,"progress","");progress.max=items.length;progress.value=0;progress.setAttribute("aria-label",label);
+      let errors=0,completed=0;
+      try{
+        for(const item of items){
+          try{await reviewAction(item,action);completed++;}catch{errors++;}
+          progress.value=completed+errors;
+        }
+        if(activePage==="staging-page")await list();
+        field("status").textContent=completed+" completed"+(errors?" · "+errors+" require review":"");
+      }finally{stageActionBusy=false;progress.remove();}
+    },action==="promote"?"primary":action==="discard"?"danger":"quiet");
+  }
 }
 field("filters").onsubmit=report(()=>list());
+field("state").onchange=report(()=>list());
 field("next").onclick=report(()=>list(next));
 setInterval(async()=>{
-  if(activePage!=="staging-page"||!stagePending||stageListBusy||stageReviewBusy||stageActionBusy||
-      selectedStage.size||document.hidden||sessionSuspended)return;
+  if(activePage!=="staging-page"||!stagePending||stageListBusy||stageActionBusy||document.hidden||sessionSuspended)return;
   try{await list(stageOffset,true);}catch{/* Keep the last committed view; Refresh remains available. */}
 },1500);
 
@@ -933,9 +1177,9 @@ field("show-withdrawn").onclick=report(async()=>{
     button(row,"Plan permanent deletion",()=>deletionPlan("/api/v2/library/"+item.source_id,field("library-detail")));}
   if(!data.items.length)emptyState(panel,"No withdrawn sources.");
 });
-async function libraryDetail(record) {
+async function libraryDetail(record,selectedVersion=null,versions=null) {
   const base="/api/v2/library/"+record.source_id;
-  const data=await call(base+"/versions");
+  const data=versions||await call(base+"/versions");
   const panel=field("library-detail");panel.replaceChildren();
   append(panel,"h3",record.metadata.title);
   if(record.metadata.source_url) {
@@ -949,7 +1193,8 @@ async function libraryDetail(record) {
     quietText(row,shortDate(v.accepted_at)+" · "+v.version_id+" · Coverage: "+humanLabel(v.coverage));
     obsidianLink(row,v);
     const version=base+"/versions/"+v.version_id;
-    contentDisclosure(row,"Read saved content",version+"/preview");
+    const disclosure=contentDisclosure(row,"Read saved content",version+"/preview");
+    if(v.version_id===selectedVersion)disclosure.querySelector("button").click();
     link(row,"Download Markdown",version+"/markdown",true);
     button(row,"Artifacts",async()=>{
       const manifests=await call(version+"/artifacts");preview.replaceChildren();

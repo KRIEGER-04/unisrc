@@ -374,3 +374,64 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .manual-run-status .job-failure-detail>strong{font-size:13px}
 .manual-run-status .job-failure-detail>p:not(.muted){font-size:13px}
 #index-history td:last-child,#index-recent td:last-child{min-width:230px}
+
+/* Capture and staging: one reading surface, one action bar per candidate. */
+.notice-content{min-width:0;flex:1}
+#notice-progress{margin-top:8px}
+.capture-wide,.capture-form>.capture-wide{grid-column:1/-1}
+#capture-content{display:grid;gap:7px;min-width:0}
+#capture-content textarea{width:100%;min-height:128px;box-sizing:border-box}
+#capture-content p{margin:0}
+.capture-options-grid{margin-top:14px}
+.capture-form #capture-options{margin:0}
+.capture-form #image-input{display:grid;gap:5px;grid-template-columns:minmax(0,1fr);align-items:start}
+.capture-form #image-input input{width:100%}
+.capture-form .capture-feedback{border-top:1px solid var(--border);padding:14px 0 0;min-width:0}
+.capture-feedback-heading{display:flex;align-items:center;gap:10px}
+.capture-feedback[data-tone=good] strong{color:var(--good)}
+.capture-feedback[data-tone=danger] strong{color:var(--danger)}
+.capture-feedback-source{overflow-wrap:anywhere}
+.capture-feedback p{margin:6px 0}
+.capture-feedback progress,.capture-receipt progress{margin:10px 0}
+.capture-history-heading{margin:24px 0 0;align-items:center}
+.capture-history-heading h3{margin:0}
+.capture-receipt .disclosure{margin:8px 0 0}
+.receipt-actions:empty{display:none}
+.receipt-actions button{margin:0}
+.staging-toolbar{display:flex;align-items:center;gap:12px;margin:0 0 14px}
+#staging-capacity{margin-left:auto;min-width:0;overflow-wrap:anywhere}
+.staging-bulk{position:sticky;top:65px;z-index:2;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:10px}
+.staging-rows>.stage-card{padding:0;overflow:hidden}
+.stage-card-header{display:grid;grid-template-columns:26px minmax(0,1fr) auto;align-items:start;gap:12px;padding:16px 18px}
+.stage-card-header.no-selection{grid-template-columns:minmax(0,1fr) auto}
+.stage-select{padding-top:3px;justify-content:center;min-width:26px;cursor:pointer}
+.stage-select input{margin:0;width:18px;height:18px}
+.stage-card-heading{min-width:0}
+.stage-card-heading h3{margin:0 0 8px;font-size:16px;overflow-wrap:anywhere}
+.stage-card-heading p{margin:5px 0 0}
+.stage-states{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.stage-states .state-pill{margin:0}
+.stage-states .stage-progress{flex-basis:100%;max-width:210px;margin-top:3px}
+.stage-card-header .stage-toggle{margin:0;display:flex;align-items:center;gap:8px;align-self:start;white-space:nowrap}
+.stage-toggle::after{content:"";width:7px;height:7px;border-bottom:1.5px solid currentColor;border-right:1.5px solid currentColor;transform:rotate(45deg);margin:0 3px 3px}
+.stage-toggle[aria-expanded=true]::after{transform:rotate(225deg);margin:3px 3px 0}
+.stage-card-body{padding:16px 18px 18px;border-top:1px solid var(--border);min-width:0}
+.stage-document{min-width:0;margin-bottom:14px}
+.stage-card-body .stage-document+.stage-document{border-top:1px solid var(--border);padding-top:14px}
+.stage-card-body .stage-details{margin:12px 0;background:transparent}
+.stage-details pre{max-height:none;overflow:visible}
+.stage-artifacts{display:flex;flex-wrap:wrap;gap:7px 14px}
+.stage-card-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px;padding-top:12px;border-top:1px solid var(--border)}
+.stage-card-actions:empty{display:none}
+.stage-card-actions button{margin:0}
+.stage-card-actions .danger{margin-left:auto}
+@media(max-width:600px){
+  .stage-card-header{gap:9px;padding:13px;grid-template-columns:22px minmax(0,1fr) auto}
+  .stage-card-header.no-selection{grid-template-columns:minmax(0,1fr) auto}
+  .stage-card-header .stage-toggle{padding:7px 9px;font-size:12px}
+  .stage-select{min-width:22px}
+  .stage-card-body{padding:13px}
+  .stage-card-actions .danger{margin-left:0}
+  #staging-capacity{flex-basis:100%;margin-left:0}
+  .capture-options-grid{grid-template-columns:minmax(0,1fr)}
+}

@@ -619,8 +619,37 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("invalid capture page")
             rows=lib.db.execute("""SELECT actor,capture_id FROM capture_requests WHERE collection=?
                 ORDER BY received_at DESC,capture_id LIMIT ? OFFSET ?""",(collection,limit+1,offset)).fetchall()
-            self._json(200,{"items":[capture_status(lib,Actor(r["actor"],frozenset({collection})),r["capture_id"],collection) for r in rows[:limit]],
-                            "next_offset":offset+limit if len(rows)>limit else None})
+            receipts=[]
+            for r in rows[:limit]:
+                receipt=capture_status(lib,Actor(r["actor"],frozenset({collection})),r["capture_id"],collection)
+                if receipt is None:
+                    continue
+                # Owner-only receipt presentation. Do not change CaptureStatus/v2
+                # for native/extension clients or expose content through their grants.
+                item=receipt["items"][0]
+                display={}
+                if item["reference_state"]=="saved" and item["native_commit_verified"] and item["source_version_id"]:
+                    version=item["source_version_id"].replace("-","")
+                    source=lib.db.execute("""SELECT s.id,v.metadata FROM versions v JOIN sources s ON s.id=v.source_id
+                        WHERE s.collection=? AND s.visibility='active' AND v.id=?""",(collection,version)).fetchone()
+                    if source is not None:
+                        display.update(source_id=source["id"],version_id=version,title=json.loads(source["metadata"])["title"])
+                elif item["reference_state"]=="staged":
+                    candidate=lib.db.execute("""SELECT s.* FROM stage_candidates s JOIN stage_requests r ON
+                        (r.candidate_id,r.collection)=(s.id,s.collection) JOIN capture_requests c ON
+                        (c.actor,c.collection,c.core_id)=(r.actor,r.collection,r.id)
+                        WHERE c.actor=? AND c.collection=? AND c.capture_id=?""",
+                        (r["actor"],collection,r["capture_id"])).fetchone()
+                    if candidate is not None:
+                        display.update(candidate_id=candidate["id"],stage_state=candidate["state"],stage_retrieval=candidate["retrieval"])
+                        if item["payload_available"] and candidate["state"] in {"inbox","filtered"}:
+                            summary=Staging(lib)._summary(candidate)
+                            outputs=summary.get("outputs",[])
+                            supplied=summary.get("input",{})
+                            display["title"]=(outputs[0]["metadata"]["title"] if outputs else
+                                              supplied.get("locator") or (supplied.get("file") or {}).get("name"))
+                receipts.append({**receipt,"dashboard":display})
+            self._json(200,{"items":receipts,"next_offset":offset+limit if len(rows)>limit else None})
             return
         scheduler=Scheduler(lib)
         if path=="/api/v2/connectors" and not post:
