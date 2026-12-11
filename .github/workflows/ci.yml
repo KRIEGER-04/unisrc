@@ -203,6 +203,14 @@ jobs:
 
   codex-native:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '0.175.0'
+            sha256: '9ed2110b4f0a2792faa7ee5a6bec2c56c14204470affbdef0f03c4c184299c42'
+          - version: '0.177.1'
+            sha256: '0304e5c3ff83b47a2aa6ba64799b9c5fcbb94ade19c6129afa10b64900e154d5'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -213,15 +221,18 @@ jobs:
       - run: python -m pip install -e .
       - name: Verify pinned official Codex CLI against synthetic local provider
         shell: bash
+        env:
+          CODEX_VERSION: ${{ matrix.version }}
+          CODEX_SHA256: ${{ matrix.sha256 }}
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/codex-native"
-          curl -fsSL --retry 2 -o "$RUNNER_TEMP/codex-native.tar.gz" https://github.com/openai/codex/releases/download/rust-v0.177.1/codex-x86_64-unknown-linux-musl.tar.gz
-          echo "0304e5c3ff83b47a2aa6ba64799b9c5fcbb94ade19c6129afa10b64900e154d5  $RUNNER_TEMP/codex-native.tar.gz" | sha256sum -c -
+          curl -fsSL --retry 2 -o "$RUNNER_TEMP/codex-native.tar.gz" "https://github.com/openai/codex/releases/download/rust-v$CODEX_VERSION/codex-x86_64-unknown-linux-musl.tar.gz"
+          echo "$CODEX_SHA256  $RUNNER_TEMP/codex-native.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/codex-native.tar.gz" -C "$RUNNER_TEMP/codex-native"
           binary="$(find "$RUNNER_TEMP/codex-native" -type f \( -name codex -o -name codex-x86_64-unknown-linux-musl \) | head -n 1)"
           test -n "$binary"
           ln -s "$binary" "$RUNNER_TEMP/codex"
           export PATH="$RUNNER_TEMP:$PATH"
-          codex --version
+          codex --version | grep -Fx "codex-cli $CODEX_VERSION"
           python tests/check_codex_native.py

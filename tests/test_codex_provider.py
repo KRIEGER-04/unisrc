@@ -12,6 +12,24 @@ from docsrc.acquisition import codex_provider as cp
 from docsrc.core.semantic_provider import ProviderError, infer, key_for, parse_model
 
 
+class CodexVersionProbeTest(unittest.TestCase):
+    def test_probe_is_bounded_and_receives_no_auth_or_inference_input(self):
+        config = cp.CodexConfig("/fixture/bin/codex", (), {
+            "PATH": "/fixture/bin", "CODEX_HOME": "/private/home",
+            "OPENAI_API_KEY": "fixture-secret", "DOCSRC_CODEX_PROVIDER_TOKEN": "fixture-token",
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            with patch.object(cp.native_io, "bounded_stdout", return_value=b"codex-cli 0.175.0\n") as run:
+                self.assertEqual(cp._cli_version(config, scratch), "0.175.0")
+                run.assert_called_once_with(["/fixture/bin/codex", "--version"], timeout=5, limit=1024,
+                    cwd=scratch, env={"PATH": "/fixture/bin", "HOME": directory, "CODEX_HOME": directory})
+            with patch.object(cp.native_io, "bounded_stdout", return_value=b"codex-cli 0.175.0-alpha.1\n"):
+                self.assertIsNone(cp._cli_version(config, scratch))
+            with patch.object(cp.native_io, "bounded_stdout", side_effect=TimeoutError):
+                self.assertIsNone(cp._cli_version(config, scratch))
+
+
 class RestrictedCodexTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -37,6 +55,9 @@ class RestrictedCodexTest(unittest.TestCase):
         self.which = patch.object(cp.shutil, "which", return_value="/fixture/bin/codex")
         self.which.start()
         self.addCleanup(self.which.stop)
+        version = patch.object(cp, "_cli_version", return_value="0.177.1")
+        self.cli_version = version.start()
+        self.addCleanup(version.stop)
 
     @staticmethod
     def events(raw, *, output_tokens=17, extra=()):
@@ -77,8 +98,12 @@ class RestrictedCodexTest(unittest.TestCase):
             self.assertIn('permissions.docsrc_inference.network.enabled=false', argv)
             self.assertNotIn("secret-token-fixture", args)
             self.assertNotIn("secret-header-fixture", args)
-            for feature in ("shell_tool", "unified_exec", "view_image", "hooks", "apps", "plugins", "multi_agent"):
-                self.assertEqual(argv[argv.index(feature) - 1], "--disable")
+            disabled = tuple(argv[i + 1] for i, arg in enumerate(argv) if arg == "--disable")
+            expected = tuple(name for name in cp._DISABLED
+                             if not (name == "config_tools" and self.cli_version.return_value == "0.175.0"))
+            self.assertEqual(disabled, expected)
+            for policy in cp._POLICY:
+                self.assertIn(policy, argv)
             self.assertEqual(kwargs["env"]["CODEX_HOME"], str(self.home))
             self.assertEqual(kwargs["cwd"], kwargs["input_path"].parent)
             self.assertIn("untrusted text", kwargs["input_path"].read_text())
@@ -89,6 +114,16 @@ class RestrictedCodexTest(unittest.TestCase):
             self.assertEqual(result.response, {"documents": []})
             self.assertEqual((result.input_tokens, result.output_tokens, result.cost), (42, 17, None))
             self.assertEqual(cp.request_codex("untrusted text", "codex")[0], {"documents": []})
+            self.cli_version.return_value = "0.175.0"
+            self.assertEqual(cp.request_codex("untrusted text", "codex")[0], {"documents": []})
+
+    def test_feature_policy_only_omits_absent_config_tools_on_reviewed_versions(self):
+        for minor in range(166, 176):
+            self.assertEqual(cp._disabled_features(f"0.{minor}.0"),
+                             tuple(name for name in cp._DISABLED if name != "config_tools"))
+        for version in (None, "0.165.0", "0.175.1", "0.176.1", "0.177.1", "0.178.0", "0.175.0-alpha.1"):
+            self.assertEqual(cp._disabled_features(version), cp._DISABLED)
+
 
     def test_unexpected_tool_events_and_budget_fail(self):
         raw = b'{"documents":[]}'

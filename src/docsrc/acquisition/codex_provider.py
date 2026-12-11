@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import read_regular
+from . import native_io
 from .native_io import bounded_stdout, conversion_budget
 from .vision import decode_model_json, MAX_RESPONSE_BYTES
 
@@ -112,6 +113,13 @@ _DISABLED = (
     "request_permissions_tool", "config_tools", "sleep_tool",
     "unbounded_connection_retries",
 )
+# The official stable .0 releases in this range have every other flag
+# above, but no ConfigTools feature. It was introduced upstream in
+# openai/codex@64486281e3b6fc148ef02d663b259ba9099b145d and is present
+# in 0.176.1 and 0.177.1. Do not guess about forks, prereleases, or
+# unreviewed versions; keep the full policy for those builds.
+_CONFIG_TOOLS_ABSENT = frozenset(f"0.{minor}.0" for minor in range(166, 176))
+
 _POLICY = (
     'approval_policy="never"', 'approvals_reviewer="user"',
     'default_permissions="docsrc_inference"',
@@ -172,6 +180,25 @@ class CodexResult:
     raw: bytes
     input_tokens: int
     output_tokens: int
+
+
+def _cli_version(config: CodexConfig, scratch: Path) -> str | None:
+    """Inspect the installed binary without a prompt, user config or credentials."""
+    env = {key: config.env[key] for key in ("PATH",) if key in config.env}
+    env.update(HOME=str(scratch), CODEX_HOME=str(scratch))
+    try:
+        raw = native_io.bounded_stdout([config.executable, "--version"],
+                                       timeout=5, limit=1024, cwd=scratch, env=env)
+    except (OSError, CoreError, TimeoutError):
+        # No version-based exception to the full policy without a known version.
+        return None
+    match = re.fullmatch(rb"codex-cli (0\.[0-9]+\.[0-9]+)\s*", raw)
+    return match.group(1).decode("ascii") if match else None
+
+
+def _disabled_features(version: str | None) -> tuple[str, ...]:
+    return tuple(name for name in _DISABLED
+                 if not (name == "config_tools" and version in _CONFIG_TOOLS_ABSENT))
 
 
 def _read_config(path: Path) -> dict:
@@ -370,6 +397,10 @@ def run_codex(prompt: str, model: str, *, image: bytes | None = None,
         raise ValueError("invalid Codex inference request")
     with tempfile.TemporaryDirectory(prefix="docsrc-codex-") as directory, conversion_budget(300):
         scratch = Path(directory)
+        # Separate home for the metadata-only probe. Never expose inference
+        # input or native login during capability/version selection.
+        with tempfile.TemporaryDirectory(prefix="docsrc-codex-version-") as probe:
+            version = _cli_version(config, Path(probe))
         prompt_file = scratch / "prompt.txt"
         output = scratch / "last-message.json"
         stderr = scratch / "stderr.txt"
@@ -378,7 +409,7 @@ def run_codex(prompt: str, model: str, *, image: bytes | None = None,
             encoding="utf-8",
         )
         argv = [config.executable, "--ask-for-approval", "never", "--strict-config"]
-        for name in _DISABLED:
+        for name in _disabled_features(version):
             argv.extend(["--disable", name])
         for override in (*config.overrides, *_POLICY):
             argv.extend(["-c", override])
