@@ -66,7 +66,7 @@ def vault_rel(path: Path, root: Path) -> str:
 def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ARTIFACT_BYTES,
                    env: Mapping[str, str] | None = None, cwd: Path | None = None,
                    watch_directory: Path | None = None, file_budget: int = MAX_ARTIFACT_BYTES,
-                   input_path: Path | None = None) -> bytes:
+                   input_path: Path | None = None, stderr_path: Path | None = None) -> bytes:
     """Read at most limit bytes, enforce a wall-clock deadline, never invoke a shell."""
     deadline = min(time.monotonic() + timeout, _deadline.get())
 
@@ -83,14 +83,17 @@ def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ART
                     continue
                 if i > 64 or not stat.S_ISREG(status.st_mode):
                     raise CoreError("unexpected native conversion scratch output")
+                if stderr_path is not None and Path(entry.path) == stderr_path and status.st_size > 256 * 1024:
+                    raise CoreError("native diagnostic output exceeds byte budget")
                 total += status.st_size
                 if total > file_budget:
                     raise CoreError("native conversion scratch output exceeds byte budget")
 
     check_files()
     with (input_path.open("rb") if input_path is not None else nullcontext(subprocess.DEVNULL)) as stdin, \
+            (stderr_path.open("xb") if stderr_path is not None else nullcontext(subprocess.DEVNULL)) as stderr, \
             subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, start_new_session=True, env=env, cwd=cwd) as process:
+                             stderr=stderr, start_new_session=True, env=env, cwd=cwd) as process:
         try:
             assert process.stdout is not None
             output = bytearray()

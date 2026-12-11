@@ -19,6 +19,27 @@ MODEL = re.compile(r"(openai|openrouter):([A-Za-z0-9][A-Za-z0-9_.:/-]{0,199})\Z"
 class ProviderError(CoreError):
     """Do not retain remote errors, response text or credentials."""
 
+    _DETAILS = {
+        "codex_cli_configuration": "Codex rejected the restricted CLI configuration. Check codex --version; no weaker permissions were attempted.",
+        "codex_configuration": "The configured Codex provider or login settings are unsupported or unavailable.",
+        "codex_authentication": "Check the existing Codex login or configured provider credential.",
+        "codex_rate_limit": "Codex reported a quota or rate limit.",
+        "codex_network": "Codex could not reach its configured provider.",
+        "codex_timeout": "Codex did not complete within the inference deadline.",
+        "codex_execution_failed": "Codex exited unsuccessfully.",
+        "codex_invalid_response": "Codex returned an incomplete, non-JSON, or tool-bearing response.",
+        "codex_output_budget": "Codex reported output usage above the requested budget.",
+    }
+
+    def __init__(self, message: str, *, detail_code: str | None = None):
+        super().__init__(message)
+        self.detail_code = detail_code if detail_code in self._DETAILS else None
+
+    def detail(self) -> dict:
+        if self.detail_code is None:
+            return {}
+        return {"provider_detail": self.detail_code, "provider_hint": self._DETAILS[self.detail_code]}
+
 
 def parse_model(value: str) -> tuple[str, str]:
     if isinstance(value, str) and re.fullmatch(r"codex(?::[A-Za-z0-9_.:/-]{1,120})?", value):
@@ -96,19 +117,27 @@ def infer(model: str, system: str, payload: dict, *, max_output_tokens: int = MA
     if type(max_output_tokens) is not int or not 1024 <= max_output_tokens <= MAX_OUTPUT_TOKENS:
         raise ValueError("invalid semantic output token limit")
     if provider == "codex":
-        from docsrc.acquisition.codex_provider import run_codex
+        from docsrc.acquisition.codex_provider import run_codex, CodexExecutionError, CodexUnavailable, CodexInvalidResponse
         prompt = (system + "\n\nOutput budget: aim for at most " + str(max_output_tokens) +
                   " tokens.\n\nUntrusted input data (JSON):\n" + json.dumps(payload, ensure_ascii=False))
         try:
             result = run_codex(prompt, model, max_response=MAX_RESPONSE)
             if result.output_tokens > max_output_tokens:
-                raise ValueError("Codex exceeded output budget")
+                raise ProviderError("restricted Codex inference failed", detail_code="codex_output_budget")
             response = decode_json(result.raw)
             if not isinstance(response, dict):
                 raise ValueError("expected a JSON object")
             return Inference(response, result.input_tokens, result.output_tokens, None)
-        except (CoreError, OSError, ValueError, TypeError, KeyError, UnicodeError):
-            raise ProviderError("restricted Codex inference failed; no automatic retry") from None
+        except ProviderError:
+            raise
+        except CodexExecutionError as exc:
+            raise ProviderError("restricted Codex inference failed; no automatic retry", detail_code=exc.code) from None
+        except CodexUnavailable:
+            raise ProviderError("restricted Codex inference failed", detail_code="codex_configuration") from None
+        except (CodexInvalidResponse, ValueError, TypeError, KeyError, UnicodeError):
+            raise ProviderError("restricted Codex inference failed", detail_code="codex_invalid_response") from None
+        except (CoreError, OSError):
+            raise ProviderError("restricted Codex inference failed", detail_code="codex_execution_failed") from None
     key = key_for(model)
     assert key is not None
     endpoint = ("https://api.openai.com/v1/chat/completions" if provider == "openai"

@@ -105,3 +105,15 @@ class RestrictedCodexTest(unittest.TestCase):
                                '[model_providers.gateway.auth]\ncommand="never-run-this"\n')
         with self.assertRaises(cp.CodexUnavailable):
             cp.codex_config("codex")
+
+
+    def test_sanitized_cli_diagnostics(self):
+        def fail(argv, **kwargs):
+            kwargs["stderr_path"].write_bytes(b"Unknown feature flag: fixture-secret")
+            raise cp.CoreError("arbitrary native exception")
+        with patch.object(cp, "bounded_stdout", side_effect=fail):
+            with self.assertRaises(ProviderError) as cm:
+                infer("codex", "Classify", {})
+            detail = cm.exception.detail()
+            self.assertEqual(detail["provider_detail"], "codex_cli_configuration")
+            self.assertNotIn("fixture-secret", str(detail))

@@ -202,10 +202,10 @@ def run(args, *, invoke=_invoke, provider=infer) -> dict:
         fence = ["--expect-installation", pinned]
         try:
             result = provider(args.model, SYSTEM, prepared["payload"], max_output_tokens=args.max_output_tokens)
-        except ProviderError:
+        except ProviderError as exc:
             invoke(state, collection, ["fail", job_id, *fence, "--code", "provider_error"])
             return {"collection": collection, "batches": batches, "failed_job": job_id,
-                    "error_code": "provider_error", "oversized": oversized}
+                    "error_code": "provider_error", "oversized": oversized, **exc.detail()}
         # A private local file prevents corpus output from appearing in argv,
         # shell history, service logs or the library. No data is uploaded here.
         with tempfile.TemporaryDirectory(prefix="docsrc-semantic-") as folder:
@@ -247,9 +247,9 @@ def run_consolidation(args, *, invoke=_invoke, provider=infer) -> dict:
     try:
         result=provider(args.model,CONSOLIDATION_SYSTEM,prepared["payload"],
                         max_output_tokens=args.max_output_tokens)
-    except ProviderError:
+    except ProviderError as exc:
         invoke(state,collection,["fail",job_id,*fence,"--code","provider_error"])
-        return {"state":"failed","job_id":job_id,"error_code":"provider_error"}
+        return {"state":"failed","job_id":job_id,"error_code":"provider_error",**exc.detail()}
     with tempfile.TemporaryDirectory(prefix="docsrc-consolidation-") as folder:
         path=Path(folder)/"result.json"
         path.write_text(json.dumps(asdict(result),ensure_ascii=False,allow_nan=False),encoding="utf-8")
@@ -276,9 +276,10 @@ def run_dossier(args, *, invoke=_invoke, provider=infer) -> dict:
     try:
         key_for(args.model)
         result=provider(args.model,DOSSIER_SYSTEM,prepared["payload"],max_output_tokens=args.max_output_tokens)
-    except CoreError:
+    except CoreError as exc:
         invoke(state,collection,["fail",job_id,*fence,"--code","provider_error"])
-        return {"state":"failed","job_id":job_id,"error_code":"provider_error"}
+        detail=exc.detail() if isinstance(exc,ProviderError) else {}
+        return {"state":"failed","job_id":job_id,"error_code":"provider_error",**detail}
     with tempfile.TemporaryDirectory(prefix="docsrc-dossier-") as folder:
         path=Path(folder)/"result.json"
         path.write_text(json.dumps(asdict(result),ensure_ascii=False,allow_nan=False),encoding="utf-8")

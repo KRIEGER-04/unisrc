@@ -229,10 +229,16 @@ class LocalParityRestorationTest(unittest.TestCase):
     def test_codex_adapter_and_link_diagnostics(self):
         def fake(argv,**kwargs):
             self.assertIn("--ephemeral",argv)
-            self.assertIn("read-only",argv)
-            self.assertEqual(kwargs["input_path"].read_text(),"fixture prompt")
-            (kwargs["cwd"]/"last-message.json").write_bytes(b'{"author":"Alice"}')
-            return b""
+            self.assertIn('permissions.docsrc_inference.filesystem={":root"="deny"}',argv)
+            self.assertTrue(kwargs["input_path"].read_text().endswith("fixture prompt"))
+            raw=b'{"author":"Alice"}'
+            (kwargs["cwd"]/"last-message.json").write_bytes(raw)
+            return ("\n".join(json.dumps(x) for x in (
+                {"type":"thread.started","thread_id":"fixture"},
+                {"type":"turn.started"},
+                {"type":"item.completed","item":{"type":"agent_message","text":raw.decode()}},
+                {"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":10}},
+            ))+"\n").encode()
         with patch("docsrc.acquisition.codex_provider.shutil.which",return_value="/usr/bin/codex"), \
              patch("docsrc.acquisition.codex_provider.bounded_stdout",side_effect=fake):
             parsed,raw=request_codex("fixture prompt","codex")

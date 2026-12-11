@@ -29,6 +29,41 @@ class CodexInvalidResponse(CoreError):
     pass
 
 
+class CodexExecutionError(CoreError):
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+def _failure_code(data: bytes) -> str:
+    # Raw diagnostics can contain prompts, credentials and paths.
+    message = data.lower()
+    categories = {
+        "codex_cli_configuration": (b"unknown feature flag", b"unexpected argument", b"unknown field",
+            b"failed to parse config", b"error loading config", b"invalid configuration",
+            b"permission profile", b"invalid permission", b"unknown permission", b"unknown variant",
+            b"invalid type", b"unsupported sandbox"),
+        "codex_authentication": (b"401 unauthorized", b"403 forbidden", b"status code 401",
+            b"status code 403", b"not logged in", b"authentication failed", b"missing environment variable",
+            b"missing api key", b"login required", b"invalid_api_key", b"token expired", b"unauthorized"),
+        "codex_rate_limit": (b"rate limit", b"quota exceeded", b"usage limit", b"429 too many"),
+        "codex_network": (b"connection refused", b"connection reset", b"could not resolve",
+            b"dns error", b"certificate", b"error sending request", b"network error", b"connection timed out"),
+    }
+    for code, markers in categories.items():
+        if any(marker in message for marker in markers):
+            return code
+    return "codex_execution_failed"
+
+
+def _stderr_code(path: Path) -> str:
+    try:
+        with path.open("rb") as stream:
+            return _failure_code(stream.read(256 * 1024))
+    except OSError:
+        return "codex_execution_failed"
+
+
 _MODEL = re.compile(r"codex(?::[A-Za-z0-9_.:/-]{1,120})?\Z")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _PROVIDER_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
@@ -65,7 +100,7 @@ _DISABLED = (
     "code_mode_host", "code_mode", "code_mode_only", "multi_agent", "multi_agent_v2",
     "apps", "plugins", "remote_plugin", "browser_use", "computer_use",
     "image_generation", "goals", "memories", "external_agent_memory_import",
-    "host_skills_read", "skill_search", "skill_mcp_dependency_install",
+    "skill_search", "skill_mcp_dependency_install",
     "skill_env_var_dependency_prompt", "tool_suggest", "standalone_web_search",
     "request_permissions_tool", "config_tools", "sleep_tool",
     "unbounded_connection_retries",
@@ -297,6 +332,7 @@ def run_codex(prompt: str, model: str, *, image: bytes | None = None,
         scratch = Path(directory)
         prompt_file = scratch / "prompt.txt"
         output = scratch / "last-message.json"
+        stderr = scratch / "stderr.txt"
         prompt_file.write_text(
             "Return only the requested JSON. Do not use tools, inspect files, or take actions.\n\n" + prompt,
             encoding="utf-8",
@@ -316,15 +352,17 @@ def run_codex(prompt: str, model: str, *, image: bytes | None = None,
         try:
             events = bounded_stdout(argv, timeout=300, limit=_EVENT_LIMIT, cwd=scratch,
                                     env=config.env, input_path=prompt_file, watch_directory=scratch,
-                                    file_budget=len(image or b"") + prompt_file.stat().st_size + max_response)
+                                    stderr_path=stderr,
+                                    file_budget=len(image or b"") + prompt_file.stat().st_size + max_response + 256 * 1024)
             raw = read_regular(output, max_response)
             return _decode_events(events, raw)
         except CodexInvalidResponse:
             raise
+        except TimeoutError:
+            raise CodexExecutionError("codex_timeout") from None
         except (OSError, CoreError):
-            # No fallback to weaker permissions or another provider. A failed
-            # attempt may already have consumed quota.
-            raise CoreError("restricted Codex inference failed; check CLI version, configuration and login") from None
+            # Never retry with weaker permissions or another provider.
+            raise CodexExecutionError(_stderr_code(stderr)) from None
 
 
 def request_codex(prompt: str, model: str, *, image: bytes | None = None,
