@@ -180,6 +180,12 @@ const assert = require("node:assert/strict");
     await page.locator("#status").filter({hasText:"Review mode saved."}).waitFor();
     assert.equal(cli("index","status").review_mode,"review-new");
     await page.getByRole("button",{name:"Indexing & research",exact:true}).click();
+    const failedBatch=cli("index","prepare","--model","codex","--max-documents","1");
+    cli("index","fail",failedBatch.batch.id,"--expect-installation",failedBatch.installation_id,
+      "--code","provider_error","--diagnostic",JSON.stringify({provider_detail:"codex_rate_limit",provider_exit_status:1}));
+    await page.locator('[data-index-tab="index-history-view"]').click();
+    await page.locator("#index-history").filter({hasText:"Codex reported a quota or rate limit."}).waitFor();
+    assert.ok((await page.locator("#index-history").textContent()).includes(failedBatch.batch.id));
     await page.locator('[data-index-tab="index-review-view"]').click();
     const batch=cli("index","prepare","--model","codex","--max-documents","1");
     const responseFile=path.join(root,"semantic-fixture.json");
@@ -202,7 +208,15 @@ const assert = require("node:assert/strict");
     // Source bodies are expanded on arrival, rendered as safe DOM, and
     // do not contain generated metadata or fetch embedded media.
     const sourcePreview=reviewRow.locator(".review-source-preview .rendered-markdown");
-    await sourcePreview.filter({hasText:"A staged browser input"}).waitFor();
+    try{
+      await sourcePreview.filter({hasText:"A staged browser input"}).waitFor();
+    }catch(error){
+      // Only synthetic fixture data. Include inline error/status to distinguish
+      // a rendering failure from a stale review queue or authorization issue.
+      console.error("Review preview diagnostics:",await reviewRow.locator(".review-source-preview").textContent(),
+        "status:",await page.locator("#status").textContent());
+      throw error;
+    }
     assert.ok(!(await sourcePreview.textContent()).includes("docsrc_source_id"));
     assert.ok(!(await sourcePreview.textContent()).startsWith("---"));
     assert.equal(await sourcePreview.getAttribute("contenteditable"),null);

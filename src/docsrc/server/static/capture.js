@@ -928,6 +928,41 @@ function runReason(reason){
     prepare_failed:"Could not prepare the next batch. Check scope, credentials and taxonomy/input budget.",
     interrupted:"Job was interrupted."})[reason]||humanLabel(reason||"");
 }
+function failureSummary(value){
+  return value.provider_hint||value.diagnostic_hint||runReason(value.error_code||value.reason);
+}
+function renderJobFailure(parent,value,{showId=true}={}){
+  const code=value.provider_detail||value.diagnostic_code||value.error_code||value.reason;
+  if(!code)return;
+  const block=append(parent,"div","");block.className="job-failure-detail";
+  append(block,"strong",humanLabel(code));
+  append(block,"p",failureSummary(value));
+  const meta=[
+    value.provider_cli_issue&&humanLabel(value.provider_cli_issue),
+    value.provider_cli_setting&&"Setting: "+value.provider_cli_setting,
+    value.provider_response_issue&&"Response: "+humanLabel(value.provider_response_issue),
+    value.provider_http_status!=null&&"HTTP "+value.provider_http_status,
+    value.provider_exit_status!=null&&"Exit status "+value.provider_exit_status,
+    value.provider_output_tokens!=null&&formatNumber(value.provider_output_tokens)+" output tokens",
+    value.provider_output_budget!=null&&formatNumber(value.provider_output_budget)+" output budget",
+    value.source_count!=null&&formatNumber(value.source_count)+" selected sources"
+  ].filter(Boolean);
+  if(meta.length)quietText(block,meta.join(" · "));
+  if(!value.provider_hint&&!value.diagnostic_hint&&value.error_code==="provider_error")
+    quietText(block,"No further diagnostic was retained. Use a synthetic provider check before retrying.");
+  if(showId&&(value.id||value.job_id))quietText(block,"Job: "+(value.id||value.job_id)).classList.add("job-identifier");
+}
+function renderJobTable(panel,jobs){
+  const headers=["Kind","Model","State","Started","Input / output","Error details"];
+  const rows=jobs.map(j=>[j.kind,j.model,j.state,shortDate(j.created_at),
+    (j.input_tokens??"—")+" / "+(j.output_tokens??"—"),"—"]);
+  indexTable(panel,headers,rows);
+  panel.querySelectorAll("tbody tr").forEach((row,i)=>{
+    const job=jobs[i],cell=row.lastElementChild;
+    if(!job.error_code)return;
+    cell.replaceChildren();renderJobFailure(cell,job);
+  });
+}
 function renderManualRun(s){
   const panel=field("index-run-status");panel.replaceChildren();
   const run=s.manual_run,active=run&&["running","stopping"].includes(run.state);
@@ -947,7 +982,12 @@ function renderManualRun(s){
     quietText(panel,formatNumber(run.completed_batches)+" completed · "+formatNumber(run.attempted_batches)+" attempted batches"+
       (run.max_batches===null?"":" / "+run.max_batches)+
       (run.job_id?" · Processing current batch":run.state==="running"?" · Preparing next batch":""));
-    if(run.reason)append(panel,"p",runReason(run.reason));
+    if(run.reason){
+      const failedJob=run.last_job_id&&s.recent_jobs.find(j=>j.id===run.last_job_id&&j.state==="failed");
+      if(run.state==="failed"||run.state==="blocked")
+        renderJobFailure(panel,run.provider_hint||run.diagnostic_hint?{...failedJob,...run,id:run.last_job_id}:failedJob||run);
+      else append(panel,"p",runReason(run.reason));
+    }
     if(active)button(panel,run.stop_requested?"Stop requested":"Stop after current batch",async()=>{
       await call(indexEndpoint("stop-run"),{run_id:run.run_id});await indexDashboard(false);
     },"quiet").disabled=run.stop_requested;
@@ -1016,6 +1056,8 @@ async function indexStatus() {
       (q.selector.since?" · since "+q.selector.since:"")+(q.selector.until?" · until "+q.selector.until:""));
     append(config,"p",q.model+" · "+q.attempts_today+"/"+q.max_batches_per_day+" attempted batches on "+(q.usage_day||"no usage day"));
     if(q.due_at)append(config,"p","Next check: "+q.due_at);
+    const failedJob=!q.enabled&&s.recent_jobs.find(j=>j.id===q.last_job_id&&j.state==="failed");
+    if(failedJob)renderJobFailure(config,failedJob);
     if(!q.enabled)quietText(config,"Resuming authorizes recurring requests to "+q.model+"; provider charges may apply.");
     button(config,q.enabled?"Pause indexing":"Resume indexing",async()=>{
       await call(indexEndpoint("control"),{revision:q.revision,action:q.enabled?"pause":"resume",allow_hosted:!q.enabled});
@@ -1026,10 +1068,8 @@ async function indexStatus() {
     });
     field("index-schedule-config").querySelector("button[type=submit]").disabled=q.enabled;
   }else append(config,"p","No automatic schedule configured.");
-  const historyRows=s.recent_jobs.map(j=>[j.kind,j.model,j.state,shortDate(j.created_at),(j.input_tokens??"—")+" / "+(j.output_tokens??"—"),j.error_code||"—"]);
-  const historyHeaders=["Kind","Model","State","Started","Input / output","Error"];
-  indexTable(field("index-history"),historyHeaders,historyRows);
-  indexTable(field("index-recent"),historyHeaders,historyRows.slice(0,5));
+  renderJobTable(field("index-history"),s.recent_jobs);
+  renderJobTable(field("index-recent"),s.recent_jobs.slice(0,5));
   updateReviewStatus(s);
   return s;
 }
@@ -1629,7 +1669,8 @@ async function runIndex(all){
     await indexDashboard(false);
     field("status").textContent=result.state==="idle"?
       (result.reason==="no_matching_sources"?"No matching sources.":"All matching sources already indexed."):
-      result.state==="running"?"Indexing run started. You may reload or close this page.":runReason(result.reason);
+      result.state==="running"?"Indexing run started. You may reload or close this page.":failureSummary(result);
+    if(result.state==="failed")field("notice").classList.add("error");
   }finally{
     runSubmitting=false;
     if(indexState)renderManualRun(indexState);
@@ -1655,7 +1696,9 @@ field("dossier-form").onsubmit=report(async()=>{
   const result=await call(indexEndpoint("dossier"),{...body,allow_hosted:true});
   await indexDashboard(false);
   if(result.state==="cached"){await dossierDetail(result.cache.job_id);field("status").textContent="Dossier reused without inference.";}
-  else field("status").textContent="Dossier synthesis started.";
+  else if(result.state==="failed"){
+    field("status").textContent=failureSummary(result);field("notice").classList.add("error");
+  }else field("status").textContent="Dossier synthesis started.";
 });
 function researchFilters() {
   return {query:field("research-query").value.trim()||null,

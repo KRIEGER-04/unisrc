@@ -185,15 +185,29 @@ class SchedulerTest(unittest.TestCase):
             attempts=[]
             def fail(*args,**kwargs):
                 attempts.append(1)
-                raise ProviderError("fixture failure")
+                raise ProviderError("fixture-private-text",detail_code="codex_rate_limit",exit_status=1)
             worker=self.worker(lib,fail)
             worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",
                 max_input_tokens=40000,max_output_tokens=1024,max_documents=1,
                 selection=Selection(author=("HF",)),max_batches=None)
             self.finish(worker)
-            self.assertEqual(worker.manual_status(LOCAL_OWNER,"reference")["reason"],"provider_error")
+            report=worker.manual_status(LOCAL_OWNER,"reference")
+            self.assertEqual(report["reason"],"provider_error")
+            self.assertEqual(report["provider_detail"],"codex_rate_limit")
+            from docsrc.core.semantic_diagnostics import recent_jobs
+            job=recent_jobs(lib,LOCAL_OWNER,"reference")[0]
+            self.assertEqual(job["id"],report["last_job_id"])
+            self.assertEqual(job["provider_detail"],"codex_rate_limit")
+            self.assertEqual(job["provider_exit_status"],1)
+            self.assertEqual(job["source_count"],1)
             self.assertFalse(worker.tick())
             self.assertEqual(len(attempts),1)
+        with open_installation(self.state) as (i,db):
+            from docsrc.core.semantic_diagnostics import recent_jobs
+            job=recent_jobs(Library(i,db),LOCAL_OWNER,"reference")[0]
+            self.assertEqual(job["provider_detail"],"codex_rate_limit")
+            raw=(self.state/"semantic-diagnostics-reference.json").read_text()
+            self.assertNotIn("fixture-private-text",raw)
 
     def test_pause_fences_late_response_and_preserves_budget(self):
         with open_installation(self.state) as (i,db):
@@ -238,13 +252,17 @@ class SchedulerTest(unittest.TestCase):
             calls=[]
             def fail(*args,**kwargs):
                 calls.append(1)
-                raise ProviderError("fixture failure")
+                raise ProviderError("fixture failure",detail_code="provider_rate_limit",http_status=429)
             worker=self.worker(lib,fail)
             worker.tick()
             self.finish(worker)
             row=schedules.status(db,LOCAL_OWNER,"reference")
             self.assertFalse(row["enabled"])
             self.assertEqual(row["last_status"],"provider_error")
+            from docsrc.core.semantic_diagnostics import recent_jobs
+            job=recent_jobs(lib,LOCAL_OWNER,"reference")[0]
+            self.assertEqual(job["provider_detail"],"provider_rate_limit")
+            self.assertEqual(job["provider_http_status"],429)
             self.now+=timedelta(days=1)
             self.assertFalse(worker.tick())
             self.assertEqual(calls,[1])

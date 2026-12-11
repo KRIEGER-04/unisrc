@@ -225,7 +225,10 @@ class SemanticPipelineTest(unittest.TestCase):
                     response["documents"][0]["version_id"]="f"*32
                 else:
                     response["new_topics"].append(topic("unrelated","Unrelated"))
-                self.assertEqual(self.finish(lib,p,response)["state"],"failed")
+                failure=self.finish(lib,p,response)
+                self.assertEqual(failure["state"],"failed")
+                self.assertEqual(failure["diagnostic_code"],{"missing_parent":"missing_parent",
+                    "unknown_topic":"unknown_assignment","invented_version":"invalid_version","unused_topic":"unused_topic"}[invalid])
                 reg=SemanticRegistry(db)
                 self.assertEqual(reg.status(LOCAL_OWNER,"reference")["indexed"],0)
                 self.assertEqual(reg.status(LOCAL_OWNER,"reference")["topics"],0)
@@ -368,12 +371,18 @@ class SemanticPipelineTest(unittest.TestCase):
         calls=[]
         def fail(*args,**kwargs):
             calls.append(1)
-            raise ProviderError("fixture failure")
+            raise ProviderError("fixture-secret",detail_code="provider_rate_limit",http_status=429)
         with patch.dict("os.environ",{"OPENAI_API_KEY":"fixture-key"}):
             answer=run(args,provider=fail)
         self.assertEqual(len(calls),1)
         self.assertEqual(answer["error_code"],"provider_error")
+        self.assertEqual(answer["provider_detail"],"provider_rate_limit")
         with open_installation(self.state) as (i,db):
+            from docsrc.core.semantic_diagnostics import recent_jobs
+            job=recent_jobs(Library(i,db),LOCAL_OWNER,"reference")[0]
+            self.assertEqual(job["provider_detail"],"provider_rate_limit")
+            self.assertEqual(job["provider_http_status"],429)
+            self.assertNotIn("fixture-secret",(self.state/"semantic-diagnostics-reference.json").read_text())
             status=SemanticRegistry(db).status(LOCAL_OWNER,"reference")
             self.assertEqual(status["jobs"],{"failed":1})
             self.assertIsNone(status["running_job"])

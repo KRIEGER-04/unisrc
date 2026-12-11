@@ -336,6 +336,30 @@ serve(state,0,authentication="required")
         self.assertEqual(self.owner_call("GET",base+"dossiers")["total"],0)
         self.assertEqual(self.http("GET",base+"dossiers/"+cached["job_id"],headers=auth)[0],422)
 
+    def test_semantic_job_diagnostic_survives_restart_and_is_owner_only(self):
+        self.start(authentication="required")
+        auth=self.login()
+        self.capture_call(envelope())
+        prepared=self.cli("index","prepare","--model","codex","--max-documents","1")
+        self.assertEqual(prepared.returncode,0,prepared.stderr)
+        batch=json.loads(prepared.stdout)
+        job_id=batch["batch"]["id"]
+        result=self.cli("index","fail",job_id,"--expect-installation",batch["installation_id"],
+            "--code","provider_error","--diagnostic",json.dumps({
+                "provider_detail":"codex_cli_configuration","provider_cli_issue":"unknown_feature",
+                "provider_cli_setting":"fixture-secret","provider_hint":"fixture-secret"}))
+        self.assertEqual(result.returncode,0,result.stderr)
+        base="/api/v2/collections/reference/index/status"
+        before=self.owner_call("GET",base)["recent_jobs"][0]
+        self.assertEqual(before["id"],job_id)
+        self.assertEqual(before["provider_detail"],"codex_cli_configuration")
+        self.assertEqual(before["provider_cli_issue"],"unknown_feature")
+        self.assertNotIn("provider_cli_setting",before)
+        self.assertNotIn("fixture-secret",json.dumps(before))
+        self.assertEqual(self.http("GET",base,headers=self.bearer())[0],403)
+        self.stop();self.start(authentication="required");self.login()
+        self.assertEqual(self.owner_call("GET",base)["recent_jobs"][0],before)
+
     def test_bulk_seed_http_normalizes_and_reports_invalid_line(self):
         self.start(authentication="required")
         auth=self.login()

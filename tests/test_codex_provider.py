@@ -236,6 +236,26 @@ class RestrictedCodexTest(unittest.TestCase):
             cp._decode_events(self.events(raw, extra=extra), raw)
 
 
+    def test_nonzero_exit_diagnostic_extracts_only_error_categories(self):
+        from docsrc.acquisition.native_io import NativeProcessError
+        events=json.dumps({"type":"turn.failed","error":{"message":"429 Too Many Requests: fixture-secret"}}).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(cp,"run_codex",side_effect=cp._stderr_error(
+                    Path(directory)/"stderr",events=events,exit_status=1)):
+                with self.assertRaises(ProviderError) as cm:
+                    infer("codex","Classify",{})
+        detail=cm.exception.detail()
+        self.assertEqual(detail["provider_detail"],"codex_rate_limit")
+        self.assertEqual(detail["provider_exit_status"],1)
+        self.assertNotIn("fixture-secret",str(detail))
+        self.assertNotIn("fixture-secret",str(NativeProcessError("codex",1,events)))
+        sanitized=ProviderError.sanitize({"provider_detail":"codex_cli_configuration",
+            "provider_cli_issue":"unknown_feature","provider_cli_setting":"fixture-secret",
+            "provider_hint":"fixture-secret"})
+        self.assertNotIn("fixture-secret",str(sanitized))
+        self.assertEqual(sanitized["provider_cli_issue"],"unknown_feature")
+        self.assertNotIn("provider_cli_setting",sanitized)
+
     def test_synthetic_provider_check(self):
         from docsrc.cli import parser
         from docsrc.semantic_cli import run_check
