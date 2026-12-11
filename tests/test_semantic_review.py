@@ -152,6 +152,30 @@ class SemanticReviewTest(unittest.TestCase):
                 self.assertEqual(reg.classification(LOCAL_OWNER,C,receipt.source_id).topic_ids,("a"*32,))
             self.assertEqual(review.review_status(db,C)["provisional_topics"],0)
 
+    def test_pending_reviews_survive_checkpoint_and_remain_private(self):
+        from docsrc.core import checkpoint
+        from docsrc.core.collection_transfer import _row_manifest
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.mode(lib,"review-new")
+            receipt=self.save(lib,"a")
+            self.classify(lib,["funding"],["funding"])
+            state=review.documents(lib,LOCAL_OWNER,C)
+            manifest=_row_manifest(db,C)
+            self.assertEqual(manifest["semantic_review_documents"]["count"],1)
+            self.assertEqual(manifest["semantic_pending_assignments"]["count"],1)
+            self.assertEqual(manifest["semantic_provisional_topics"]["count"],1)
+            saved=checkpoint.create(lib)
+            self.assertTrue(saved["restore_ready"])
+            restored=self.state.parent/"restored"
+            checkpoint.restore(self.vault,restored,confirm=saved["digest"])
+            with open_installation(restored) as (ri,rdb):
+                rlib=Library(ri,rdb)
+                self.assertEqual(review.documents(rlib,LOCAL_OWNER,C),state)
+                self.assertEqual(review.review_status(rdb,C)["provisional_topics"],1)
+                self.assertEqual(Catalog(rlib).rows(LOCAL_OWNER,Selection(tags=("funding",)),C),[])
+                self.assertEqual(rdb.execute("PRAGMA foreign_key_check").fetchall(),[])
+
     def test_revision_withdrawal_and_collection_scope(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

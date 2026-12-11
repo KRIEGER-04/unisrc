@@ -114,6 +114,51 @@ const assert = require("node:assert/strict");
     const corpus=await corpusDownload;
     assert.ok(fs.readFileSync(await corpus.path(),"utf8").includes("A staged browser input"));
     assert.ok(!fs.readFileSync(await corpus.path(),"utf8").includes("private_marker"));
+    // Explicit review of a synthetic result through the same CLI/HTTP writer:
+    // no real provider calls or credentials.
+    await page.locator("#semantic-review-mode").selectOption("review-new");
+    await page.getByRole("button",{name:"Save review mode",exact:true}).click();
+    await page.locator("#status").filter({hasText:"Review mode saved."}).waitFor();
+    assert.equal(cli("index","status").review_mode,"review-new");
+    const batch=cli("index","prepare","--model","codex","--max-documents","1");
+    const responseFile=path.join(root,"semantic-fixture.json");
+    fs.writeFileSync(responseFile,JSON.stringify({response:{new_topics:[
+      {path:"funding",label:"Funding",description:"Funding scope",aliases:["USD funding"]},
+      {path:"obsolete",label:"Obsolete",description:"Redundant scope",aliases:[]}],
+      documents:batch.payload.documents.map(d=>({version_id:d.version_id,
+        topics:["funding","obsolete"],summary:"Synthetic funding summary."}))},
+      input_tokens:10,output_tokens:10,cost:null}));
+    assert.equal(cli("index","complete",batch.batch.id,"--expect-installation",batch.installation_id,
+      "--response",responseFile).state,"succeeded");
+    cli("index","publish");
+    await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
+    const reviewRow=page.locator("#semantic-review-documents > section").first();
+    await reviewRow.filter({hasText:"Synthetic funding summary."}).waitFor();
+    await reviewRow.getByRole("button",{name:"Read source",exact:true}).click();
+    await reviewRow.locator("pre").filter({hasText:"A staged browser input"}).waitFor();
+    await reviewRow.getByRole("button",{name:"Remove obsolete",exact:true}).click();
+    await reviewRow.getByRole("button",{name:"Remove funding",exact:true}).click();
+    // Alias filtering is entirely local; the canonical path is selected.
+    const tagInput=reviewRow.getByRole("searchbox",{name:"Search existing tags or type a new path…"});
+    await tagInput.fill("USD funding");
+    assert.equal(await reviewRow.getByRole("combobox",{name:"Select tag"}).locator('option[value="funding"]').count(),1);
+    await reviewRow.getByRole("button",{name:"Add / create tag",exact:true}).click();
+    await tagInput.fill("finance/research");
+    await reviewRow.getByRole("button",{name:"Add / create tag",exact:true}).click();
+    page.once("dialog",dialog=>dialog.accept());
+    await reviewRow.getByRole("button",{name:"Save / approve document tags",exact:true}).click();
+    await page.locator("#status").filter({hasText:"Review saved"}).waitFor();
+    assert.equal(cli("index","status").pending_review_documents,0);
+    const finalTags=cli("index","reviews","--all").items[0].approved;
+    assert.deepEqual(finalTags,["finance/research","funding"]);
+    // Removing a proposal from one source does not implicitly delete it globally.
+    await page.locator("#semantic-review-topic-picker").getByRole("searchbox").fill("obsolete");
+    await page.locator("#semantic-review-topic-picker").getByRole("button",{name:"Resolve topic",exact:true}).click();
+    await page.getByRole("button",{name:"Reject topic globally",exact:true}).waitFor();
+    page.once("dialog",dialog=>dialog.accept());
+    await page.getByRole("button",{name:"Reject topic globally",exact:true}).click();
+    await page.locator("#semantic-review-status").filter({hasText:"0 provisional topics"}).waitFor();
+    assert.equal(cli("index","status").jobs.succeeded,1);
     await page.getByRole("button",{name:"Enable / refresh topic views",exact:true}).click();
     await page.locator("#status").filter({hasText:"Generated author and topic views refreshed."}).waitFor();
     await page.getByRole("button",{name:"Library",exact:true}).click();

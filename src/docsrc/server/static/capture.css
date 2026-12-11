@@ -46,3 +46,12 @@ fieldset textarea { width: min(100%, 620px); }
 .topic-list { max-height: 460px; overflow: auto; }
 #index-page h3 { margin-top: 16px; }
 #index-page .card h3:first-child { margin-top: 0; }
+
+/* Review editors use a bounded dropdown over the in-memory taxonomy. */
+#semantic-review-documents .toolbar > input, #semantic-review-documents .toolbar > select,
+#semantic-review-topic-picker select, #semantic-review-topic-picker input,
+#semantic-review-topic-detail input, #semantic-review-topic-detail select,
+#semantic-review-topic-detail textarea { max-width:100%; min-width:0; }
+#semantic-review-documents .toolbar > select, #semantic-review-topic-picker select { max-width:min(100%,380px); }
+.semantic-tag-chip { display:inline-flex; align-items:center; gap:4px; flex-wrap:wrap; padding:2px 6px; border:1px solid var(--border); border-radius:6px; }
+.semantic-tag-chip button { font-size:.83rem; padding:2px 5px; margin:0; }

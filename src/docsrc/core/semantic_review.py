@@ -51,7 +51,9 @@ def topics(library, actor: Actor, collection: str) -> dict:
               UNION ALL SELECT a.topic_id,p.source_id FROM semantic_section_topics a
               JOIN semantic_sections p ON (p.collection,p.job_id)=(a.collection,a.job_id)
               WHERE a.collection=? AND EXISTS (SELECT 1 FROM semantic_provisional_topics q
-                  WHERE (q.collection,q.topic_id)=(a.collection,a.topic_id)))
+                  WHERE (q.collection,q.topic_id)=(a.collection,a.topic_id))
+              AND NOT EXISTS (SELECT 1 FROM semantic_classifications c WHERE
+                  (c.collection,c.source_id,c.version_id)=(p.collection,p.source_id,p.version_id)))
         GROUP BY topic_id""",(collection,collection))}
     return {"revision":revision,**review_status(library.db,collection),
             "items":[{**asdict(t),"provisional":t.id in provisional,
@@ -327,11 +329,8 @@ def save_documents(library,actor: Actor,collection: str,revision: int,edits: lis
     Taxonomy(tuple(by_path.values()))
     # A removed membership must not remain visible in old generated topic pages.
     if removed:
-        from .author_views import invalidate
-        if len(removed)==1:
-            invalidate(library,collection,source_id=next(iter(removed)))
-        else:
-            invalidate(library,collection)
+        from .author_views import invalidate_topic_memberships
+        invalidate_topic_memberships(library,collection,removed)
     with db:
         for t in added:
             _insert(db,collection,t)
@@ -340,6 +339,15 @@ def save_documents(library,actor: Actor,collection: str,revision: int,edits: lis
             db.execute("DELETE FROM semantic_topic_assignments WHERE collection=? AND source_id=?",(collection,sid))
             db.executemany("INSERT INTO semantic_topic_assignments VALUES (?,?,?)",
                            ((collection,sid,tid) for tid in sorted(ids)))
+            # A document edit is authoritative for membership, including
+            # removing prior section candidates. Do not invent section-level
+            # attributions for newly chosen document-level tags.
+            db.execute("""DELETE FROM semantic_section_topics WHERE collection=? AND job_id IN (
+                SELECT p.job_id FROM semantic_sections p JOIN semantic_classifications c
+                    ON (c.collection,c.source_id,c.version_id)=(p.collection,p.source_id,p.version_id)
+                WHERE p.collection=? AND p.source_id=?)
+                AND topic_id NOT IN (SELECT value FROM json_each(?))""",
+                (collection,collection,sid,json.dumps(sorted(ids))))
             db.execute("DELETE FROM semantic_review_documents WHERE collection=? AND source_id=?",(collection,sid))
             changed.add(sid)
         revision=_bump(db,collection,revision,changed)

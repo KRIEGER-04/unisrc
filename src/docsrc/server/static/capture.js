@@ -486,7 +486,7 @@ function metadataForm(record,base,panel) {
 // Owner-only semantic research dashboard. All model calls are prepared and
 // executed by the server's existing bounded worker, never in the browser.
 let indexState, indexFormRevision=0, indexTopics=[], indexSignature, indexPollBusy=false;
-let reviewRevision=null,reviewOffset=0,reviewNext=null,reviewLoaded=false;
+let indexTopicRevision=null,reviewRevision=null,reviewOffset=0,reviewNext=null,reviewLoaded=false;
 let reviewModeRevision=null,reviewSavedMode=null;
 const reviewSelected=new Map();
 let authorNext=null, dossierNext=null, researchNext=null, researchSelection=null;
@@ -611,7 +611,7 @@ function renderIndexTopics() {
   }
 }
 async function taxonomyPanel() {
-  const data=await call(indexEndpoint("topics"));indexTopics=data.items;renderIndexTopics();
+  const data=await call(indexEndpoint("topics"));indexTopics=data.items;indexTopicRevision=data.revision;renderIndexTopics();
   const proposals=await call(indexEndpoint("proposals"));
   const panel=field("index-proposals");panel.replaceChildren();
   const names=new Map(indexTopics.map(t=>[t.id,t.path]));
@@ -686,11 +686,11 @@ function topicPicker(parent,{allowNew=false,filter=()=>true,placeholder="Find a 
   const select=append(bar,"select","");select.setAttribute("aria-label",label);
   let matches=[];
   function options(){
-    const q=input.value.trim().toLowerCase();
+    const q=input.value.trim().replace(/^#/,"").toLowerCase();
     matches=indexTopics.filter(t=>filter(t)&&topicMatches(t,q));
     const prior=select.value;select.replaceChildren();
-    const first=append(select,"option",matches.length?matches.length+" matching tags":"No matching tags");first.value="";
-    for(const t of matches){
+    const first=append(select,"option",matches.length?matches.length+" matching tags"+(matches.length>100?" · first 100; type to narrow":""):"No matching tags");first.value="";
+    for(const t of matches.slice(0,100)){
       const opt=append(select,"option",t.path+(t.provisional?" (provisional)":""));opt.value=t.path;
     }
     if(matches.some(t=>t.path===prior))select.value=prior;
@@ -699,8 +699,10 @@ function topicPicker(parent,{allowNew=false,filter=()=>true,placeholder="Find a 
     const value=input.value.trim().replace(/^#/,"").toLowerCase();
     let tag=select.value;
     if(!tag&&value){
-      const exact=matches.filter(t=>[t.path,t.label,...t.aliases].some(s=>s.toLowerCase()===value));
-      if(exact.length===1)tag=exact[0].path;
+      const byPath=matches.find(t=>t.path===value);
+      const exact=matches.filter(t=>[t.label,...t.aliases].some(s=>s.toLowerCase()===value));
+      if(byPath)tag=byPath.path;
+      else if(exact.length===1)tag=exact[0].path;
       else if(exact.length>1)throw Error("Choose the exact tag from the dropdown.");
       else if(allowNew&&/^[a-z0-9]+(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)*$/.test(value))tag=value;
     }
@@ -781,10 +783,10 @@ async function reviewPanel(offset=0) {
   let data=await call(indexEndpoint("reviews")+"?"+params);
   // Keep the full taxonomy and the review list on one revision. An editor
   // holding an earlier revision is fenced even if a poll updates the cache.
-  if(indexState?.taxonomy_revision!==data.revision){
+  if(indexTopicRevision!==data.revision||indexState?.taxonomy_revision!==data.revision){
     await indexStatus();await taxonomyPanel();
     data=await call(indexEndpoint("reviews")+"?"+params);
-    if(indexState.taxonomy_revision!==data.revision)throw Error("Index changed during review load; refresh again.");
+    if(indexTopicRevision!==data.revision||indexState.taxonomy_revision!==data.revision)throw Error("Index changed during review load; refresh again.");
   }
   reviewRevision=data.revision;reviewOffset=offset;reviewNext=data.next_offset;reviewLoaded=true;
   updateReviewStatus({...indexState,...data,taxonomy_revision:data.revision});
@@ -798,7 +800,16 @@ async function reviewPanel(offset=0) {
     append(row,"h4",item.title);
     append(row,"p",[item.date_key,...item.authors,item.mode||"Committed"].filter(Boolean).join(" · "));
     append(row,"p",item.summary);
-    link(row,"Original accepted Markdown","/api/v2/library/"+item.source_id+"/versions/"+item.version_id+"/markdown",true);
+    const version="/api/v2/library/"+item.source_id+"/versions/"+item.version_id;
+    const preview=append(row,"div","");preview.hidden=true;
+    button(row,"Read source",async()=>{
+      if(!preview.hidden){preview.hidden=true;return;}
+      const value=await call(version+"/preview");
+      preview.replaceChildren();append(preview,"pre",value.text);
+      if(value.truncated)append(preview,"p","Preview limited to 64 KiB; download for full text.");
+      preview.hidden=false;
+    });
+    link(row,"Download accepted Markdown",version+"/markdown",true);
     const chosen=append(row,"div","");chosen.className="toolbar";
     function render(){
       chosen.replaceChildren();
@@ -806,7 +817,9 @@ async function reviewPanel(offset=0) {
         const t=indexTopics.find(x=>x.path===tag);
         const chip=append(chosen,"span",tag+(t?.provisional?" (provisional)":item.pending.includes(tag)?" (pending assignment)":
           !item.approved.includes(tag)?" (edited)":" (approved)")+" ");
+        chip.className="semantic-tag-chip";
         button(chip,"Remove",()=>{tags.delete(tag);render();});
+        chip.lastElementChild.setAttribute("aria-label","Remove "+tag);
       }
       if(!tags.size)append(chosen,"span","No semantic tags selected.");
     }

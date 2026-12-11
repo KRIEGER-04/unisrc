@@ -216,12 +216,18 @@ serve(state,0,authentication="required")
         base="/api/v2/collections/reference/index/"
         for token in (self.bearer(),self.bearer(reader)):
             self.assertEqual(self.http("GET",base+"status",headers=token)[0],403)
+            self.assertEqual(self.http("GET",base+"reviews",headers=token)[0],403)
+            self.assertEqual(self.http("POST",base+"review-documents",{},token)[0],403)
             self.assertEqual(self.http("POST",base+"build",{},token)[0],403)
         self.assertEqual(self.http("POST",base+"build",{},{"Cookie":self.cookie,"Origin":self.origin})[0],403)
         initial=self.owner_call("GET",base+"status")
         self.assertEqual(initial["indexed"],0)
         self.assertEqual(initial["active_sources"],1)
         self.assertIsNone(initial["schedule"])
+        self.assertEqual(initial["review_mode"],"automatic")
+        mode=self.owner_call("POST",base+"review-mode",{"revision":initial["taxonomy_revision"],"mode":"review-new"})
+        self.assertEqual(mode["review_mode"],"review-new")
+        self.assertEqual(self.http("POST",base+"review-mode",{"revision":0,"mode":"review-all"},auth)[0],409)
         options={"author":["HF"],"model":"openai:fixture","max_input_tokens":4000,"max_output_tokens":1024,"max_documents":4}
         self.assertEqual(self.http("POST",base+"build",options,auth)[0],422)
         cfg=self.owner_call("POST",base+"schedule",options|{"revision":0,"max_batches_per_day":1})
@@ -264,7 +270,28 @@ serve(state,0,authentication="required")
         self.assertEqual(authors[0]["display"],"HF")
         topics=self.owner_call("GET",base+"topics")["items"]
         self.assertEqual([t["path"] for t in topics],["funding","liquidity"])
-        self.assertEqual(topics[0]["direct_sources"],1)
+        self.assertEqual(topics[0]["direct_sources"],0)
+        self.assertTrue(all(t["provisional"] for t in topics))
+        self.assertEqual(done["pending_review_documents"],1)
+        self.assertEqual(self.http("POST",base+"consolidate",{"model":"openai:fixture","allow_hosted":True},auth)[0],409)
+        queue=self.owner_call("GET",base+"reviews?pending=1&limit=20&offset=0&query=HF")
+        self.assertEqual(queue["items"][0]["pending"],["funding","liquidity"])
+        self.assertEqual(queue["items"][0]["approved"],[])
+        approved=self.owner_call("POST",base+"review-topic",{"revision":queue["revision"],
+            "topic_id":topics[0]["id"],"action":"approve"})
+        self.assertEqual(approved["changed_sources"],1)
+        queue=self.owner_call("GET",base+"reviews")
+        item=queue["items"][0]
+        self.assertEqual(item["approved"],["funding"])
+        self.assertEqual(item["pending"],["liquidity"])
+        edit={k:item[k] for k in ("source_id","version_id","job_id")}
+        result=self.owner_call("POST",base+"review-documents",{"revision":queue["revision"],
+            "edits":[{**edit,"tags":["funding","liquidity"]}]})
+        self.assertEqual(result["pending_review_documents"],0)
+        self.assertEqual(result["provisional_topics"],0)
+        self.assertEqual(self.owner_call("GET",base+"reviews")["items"],[])
+        self.assertEqual(self.http("POST",base+"review-documents",{"revision":queue["revision"],
+            "edits":[{**edit,"tags":[]}]},auth)[0],409)
         self.owner_call("POST",base+"consolidate",{"model":"openai:fixture","allow_hosted":True})
         until(settled)
         proposal=self.owner_call("GET",base+"proposals")["items"][0]

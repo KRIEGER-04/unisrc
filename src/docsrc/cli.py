@@ -605,7 +605,7 @@ def metadata_read_command(args: argparse.Namespace) -> bool:
         or args.command=="connectors" and args.connector_action in {"list","catalogue","export"}
         or args.command=="review" and args.review_action=="capacity"
         or args.command=="search"
-        or args.command=="index" and args.index_action in {"status","topics","proposals","dossiers"}
+        or args.command=="index" and args.index_action in {"status","topics","proposals","dossiers","reviews"}
         or args.command=="library" and (args.action in {"list","withdrawn","authors","tags","versions"}
             or args.action=="tag-vocabulary" and not (args.add or args.remove))
     )

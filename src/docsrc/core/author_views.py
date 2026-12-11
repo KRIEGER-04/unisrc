@@ -142,6 +142,36 @@ def invalidate(library, collection: str, *, source_id: str | None = None) -> Non
     _publish_manifest(library, collection, {"complete": False, "files": retained})
 
 
+def invalidate_topic_memberships(library, collection: str, source_ids: set[str]) -> None:
+    """Remove affected generated topic pages, leaving annual views untouched."""
+    if not source_ids or inventory(library,collection) is None:
+        return
+    require_collection_writable(library.db,collection)
+    entries=check_inventory(library,collection)
+    from .topic_views import collection_root,is_topic_page,source_marker
+    markers=tuple(source_marker(sid) for sid in sorted(source_ids))
+    affected=set()
+    for entry in entries:
+        if not is_topic_page(collection,entry["path"]):
+            continue
+        path=managed_path(library.installation.library,entry["path"])
+        data=verify(path,entry["sha256"],entry["size"])
+        if any(marker in data for marker in markers):
+            affected.add(entry["path"])
+            affected.add(PurePosixPath(entry["path"]).with_name("index.md").as_posix())
+            affected.add((collection_root(collection)/"index.md").as_posix())
+    if not affected:
+        return
+    for entry in entries:
+        if entry["path"] in affected:
+            path=managed_path(library.installation.library,entry["path"])
+            verify(path,entry["sha256"],entry["size"])
+            path.unlink()
+            fsync_dir(path.parent)
+    _publish_manifest(library,collection,{"complete":False,
+        "files":[entry for entry in entries if entry["path"] not in affected]})
+
+
 def _slug(key: str) -> str:
     prefix = re.sub(r"[^a-z0-9_-]+", "-", key.lower()).strip("-")[:64] or "author"
     return prefix + "-" + hashlib.sha256(key.encode()).hexdigest()[:12]
