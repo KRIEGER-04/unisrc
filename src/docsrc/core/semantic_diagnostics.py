@@ -1,0 +1,173 @@
+"""Private, bounded operator diagnostics for settled semantic jobs.
+
+These logs are installation-local observability, not collection content.
+They are excluded from checkpoint/transfer. The registry remains the sole
+authority for job identity/state. Never retain raw provider or source text.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import tempfile
+
+from .collections import validate_collection_id, require_collection_writable
+from .commands import CoreError
+from .filesystem import read_regular, fsync_dir
+from .semantic_provider import ProviderError
+
+_LIMIT=256*1024
+_KEEP=100
+_ID=re.compile(r"[0-9a-f]{32}\Z")
+_FAILURES={"provider_error","invalid_response","budget_exceeded","interrupted","operator_cancelled","source_changed"}
+_LOCAL_HINTS={
+    "prepare_credentials":"Provider configuration or credentials are unavailable. Check the configured model and login.",
+    "prepare_context":"The compact taxonomy alone exceeds the configured input-token budget. Increase the budget or consolidate the taxonomy.",
+    "prepare_catalog":"Catalog projections need reconciliation before indexing.",
+    "prepare_failed":"The batch could not be prepared. Check the selection, taxonomy budget and managed-file integrity.",
+    "worker_start_failed":"The service could not launch the inference worker.",
+    "writer_interrupted":"The model returned but the result could not be safely committed. Inspect the installation before retrying.",
+    "invalid_envelope":"The inference response envelope or usage metadata was invalid.",
+    "invalid_discovery_shape":"The classifier returned an invalid result structure or the wrong document count.",
+    "invalid_new_topic":"A proposed topic had invalid fields, path, definition or aliases.",
+    "duplicate_topic":"The classifier proposed a path that already exists or was proposed twice.",
+    "missing_parent":"A proposed topic has a missing parent in the taxonomy.",
+    "unknown_assignment":"The classifier assigned an unknown topic path.",
+    "unused_topic":"The classifier proposed a topic not used by any supplied document or assigned descendant.",
+    "invalid_assignment":"The classifier returned invalid or duplicate assignments.",
+    "invalid_version":"The classifier returned an unexpected or duplicate source version.",
+    "invalid_summary":"A topic definition or source summary violated the single-line text or size contract.",
+    "invalid_classification":"The classification result failed validation.",
+    "invalid_consolidation":"The merge proposal failed taxonomy validation.",
+    "invalid_dossier":"The dossier response failed structure or source-citation validation.",
+    "publication_failed":"The classification committed, but publishing the managed note failed. Retry publication without reindexing.",
+}
+_DISCOVERY_MESSAGES={
+    "invalid semantic discovery response":"invalid_discovery_shape",
+    "invalid proposed topic":"invalid_new_topic",
+    "invalid topic ID":"invalid_new_topic",
+    "invalid topic path":"invalid_new_topic",
+    "invalid topic aliases":"invalid_new_topic",
+    "duplicate or existing proposed topic":"duplicate_topic",
+    "duplicate topic ID or path":"duplicate_topic",
+    "missing parent topic":"missing_parent",
+    "invalid semantic document topics":"unknown_assignment",
+    "unused proposed topic":"unused_topic",
+    "invalid classification batch":"invalid_discovery_shape",
+    "invalid classification result":"invalid_assignment",
+    "invalid or duplicate topic assignments":"invalid_assignment",
+    "unexpected or duplicate source version":"invalid_version",
+    "invalid source version ID":"invalid_version",
+    "unknown topic assignment":"unknown_assignment",
+    "invalid semantic text":"invalid_summary",
+    "semantic text must be a single line":"invalid_summary",
+}
+
+
+def local_detail(code: str) -> dict:
+    return {"diagnostic_code":code,"diagnostic_hint":_LOCAL_HINTS[code]} if code in _LOCAL_HINTS else {}
+
+
+def sanitize(value: object) -> dict:
+    if not isinstance(value,dict):
+        return {}
+    detail=ProviderError.sanitize(value)
+    code=value.get("diagnostic_code")
+    if isinstance(code,str):
+        detail.update(local_detail(code))
+    return detail
+
+
+def validation_detail(exc: Exception, stage: str) -> dict:
+    # Match exact constant messages from local validators, never copy arbitrary
+    # exception text. Other failures retain a safe stage-specific category.
+    if stage=="envelope":
+        return local_detail("invalid_envelope")
+    if stage=="consolidation":
+        return local_detail("invalid_consolidation")
+    if stage=="dossier":
+        return local_detail("invalid_dossier")
+    return local_detail(_DISCOVERY_MESSAGES.get(str(exc),"invalid_classification"))
+
+
+def prepare_detail(exc: Exception, stage: str) -> dict:
+    if stage=="credentials":
+        return local_detail("prepare_credentials")
+    if str(exc)=="taxonomy alone exceeds input budget; consolidate or increase budget":
+        return local_detail("prepare_context")
+    if str(exc)=="reconcile missing catalog projections before indexing":
+        return local_detail("prepare_catalog")
+    return local_detail("prepare_failed")
+
+
+def _path(library,collection: str) -> Path:
+    return library.installation.state/("semantic-diagnostics-"+validate_collection_id(collection)+".json")
+
+
+def _read(library,collection: str) -> dict:
+    path=_path(library,collection)
+    if not os.path.lexists(path):
+        return {}
+    try:
+        data=json.loads(read_regular(path,_LIMIT))
+        if not isinstance(data,dict):
+            return {}
+        return {job:{"error_code":entry["error_code"],"detail":sanitize(entry.get("detail"))}
+                for job,entry in data.items()
+                if _ID.fullmatch(job) and isinstance(entry,dict) and
+                   isinstance(entry.get("error_code"),str) and entry["error_code"] in _FAILURES}
+    except (CoreError,OSError,ValueError,TypeError):
+        return {}
+
+
+def record(library,collection: str,job_id: str,detail: object) -> None:
+    """Best-effort diagnostics, written only by the authorized registry writer."""
+    safe=sanitize(detail)
+    if not safe or not _ID.fullmatch(job_id):
+        return
+    require_collection_writable(library.db,collection)
+    row=library.db.execute("SELECT state,error_code FROM semantic_jobs WHERE collection=? AND id=?",
+                           (collection,job_id)).fetchone()
+    if not row or row["state"]!="failed" or row["error_code"] not in _FAILURES:
+        return
+    try:
+        values=_read(library,collection)
+        values.pop(job_id,None)
+        values[job_id]={"error_code":row["error_code"],"detail":safe}
+        values=dict(list(values.items())[-_KEEP:])
+        blob=json.dumps(values,ensure_ascii=True,separators=(",",":")).encode()
+        if len(blob)>_LIMIT:
+            raise ValueError("diagnostic budget")
+        path=_path(library,collection)
+        fd,name=tempfile.mkstemp(prefix=".semantic-diagnostics-",dir=path.parent)
+        temp=Path(name)
+        try:
+            with os.fdopen(fd,"wb") as stream:
+                stream.write(blob);stream.flush();os.fsync(stream.fileno())
+            os.replace(temp,path)
+            fsync_dir(path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
+    except (CoreError,OSError,ValueError,TypeError):
+        # A diagnostic write failure must not replay or unsettle a paid job.
+        logging.getLogger(__name__).warning("Could not retain semantic job diagnostics")
+
+
+def recent_jobs(library,actor,collection: str,*,limit: int=20) -> list[dict]:
+    actor.require(collection)
+    if not actor.can_manage_identity:
+        raise CoreError("semantic diagnostics require owner access")
+    details=_read(library,collection)
+    items=[]
+    for row in library.db.execute("""SELECT j.id,j.kind,j.model,j.state,j.created_at,j.finished_at,
+        j.input_tokens,j.output_tokens,j.cost,j.error_code,
+        (SELECT count(*) FROM semantic_job_items i WHERE i.collection=j.collection AND i.job_id=j.id) AS source_count
+        FROM semantic_jobs j WHERE j.collection=? ORDER BY j.created_at DESC,j.id LIMIT ?""",(collection,limit)):
+        value=dict(row)
+        extra=details.get(value["id"])
+        if extra and value["state"]=="failed" and extra["error_code"]==value["error_code"]:
+            value.update(extra["detail"])
+        items.append(value)
+    return items

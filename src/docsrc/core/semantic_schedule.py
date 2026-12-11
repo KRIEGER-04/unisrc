@@ -18,7 +18,8 @@ from .catalog import Catalog,Selection
 from .collections import local_collection_actor, require_collection_writable
 from .commands import Actor, Conflict, CoreError
 from . import semantic_pipeline as pipeline
-from .semantic_provider import infer, key_for, parse_model
+from .semantic_provider import infer, key_for, parse_model, ProviderError
+from . import semantic_diagnostics as diagnostics
 from .semantic_registry import SemanticRegistry
 
 
@@ -159,14 +160,21 @@ class ManualRun:
     stop_requested: bool = False
 
 
+@dataclass(frozen=True)
+class FailedInference:
+    detail: dict
+
+
 def _infer(future: Future, provider, model: str, payload: dict, max_output_tokens: int, system: str) -> None:
     # This is the only function run on the worker. No DB, file or service
     # access; no provider exceptions or untrusted output in logs.
     try:
         value = provider(model, system, payload, max_output_tokens=max_output_tokens)
         future.set_result(asdict(value))
+    except ProviderError as exc:
+        future.set_result(FailedInference(exc.detail() or ProviderError("inference failed",detail_code="provider_internal_error").detail()))
     except Exception:
-        future.set_result(None)
+        future.set_result(FailedInference(ProviderError("inference failed",detail_code="provider_internal_error").detail()))
 
 
 class Scheduler:
@@ -186,12 +194,12 @@ class Scheduler:
         report=self._manual_reports.get(collection)
         return dict(report) if report is not None else None
 
-    def _report_manual(self, run: ManualRun, state: str, reason: str | None=None) -> dict:
+    def _report_manual(self, run: ManualRun, state: str, reason: str | None=None, *, detail: dict | None=None) -> dict:
         report={"run_id":run.id,"state":state,"reason":reason,"model":run.model,
                 "selected":run.selected,"indexed":run.indexed,"attempted_batches":run.attempted,
                 "completed_batches":run.completed,"max_batches":run.max_batches,
                 "max_documents":run.max_documents,"job_id":run.job_id,"last_job_id":run.last_job_id,
-                "stop_requested":run.stop_requested}
+                "stop_requested":run.stop_requested,**diagnostics.sanitize(detail)}
         self._manual_reports[run.collection]=report
         if state not in {"running","stopping"}:
             self.manual_run=None
@@ -215,18 +223,17 @@ class Scheduler:
         if not run.versions:
             return self._report_manual(run,"completed","scope_exhausted")
         prepared=None
+        stage="credentials"
         try:
             # Credentials and the actual source version are rechecked for each
             # call. New captures or revisions are excluded by the snapshot.
             key_for(run.model)
+            stage="prepare"
             prepared=pipeline.prepare(self.library,actor,run.collection,run.selection,run.model,
                 max_input_tokens=run.max_input_tokens,max_documents=run.max_documents,
                 version_ids=tuple(sorted(run.versions)))
-        except (CoreError,ValueError,OSError):
-            self._report_manual(run,"failed","prepare_failed")
-            if not run.attempted:
-                raise
-            return self.manual_status(actor,run.collection)
+        except (CoreError,ValueError,OSError) as exc:
+            return self._report_manual(run,"failed","prepare_failed",detail=diagnostics.prepare_detail(exc,stage))
         if prepared["batch"] is None:
             blocked=bool(prepared["oversized"] or prepared["scan_limited"])
             state="blocked" if blocked else "completed"
@@ -251,7 +258,7 @@ class Scheduler:
             Thread(target=_infer,args=(future,self.provider,model,payload,max_output_tokens,system),
                    daemon=True,name="docsrc-semantic-inference").start()
         except RuntimeError:
-            future.set_result(None)
+            future.set_result(FailedInference(diagnostics.local_detail("worker_start_failed")))
 
     def start_manual(self, actor: Actor, collection: str, kind: str, model: str, *,
                      max_input_tokens: int, max_output_tokens: int, max_documents: int=64,
@@ -310,7 +317,9 @@ class Scheduler:
                 key_for(model)
             except CoreError:
                 SemanticRegistry(self.db).fail(actor,collection,job_id,"provider_error")
-                raise
+                detail=ProviderError("configuration unavailable",detail_code="provider_configuration").detail()
+                diagnostics.record(self.library,collection,job_id,detail)
+                return {"state":"failed","job_id":job_id,"error_code":"provider_error",**detail}
         else:
             raise ValueError("unknown manual semantic job kind")
         self._launch(collection,None,job_id,kind,model,prepared["payload"],system,max_output_tokens,max_documents)
@@ -332,13 +341,16 @@ class Scheduler:
             return
         require_collection_writable(self.db,flight.collection)
         actor=local_collection_actor(self.db,flight.collection)
-        code="provider_error" if flight.result.result() is None else "interrupted"
+        value=flight.result.result()
+        failure=isinstance(value,FailedInference)
+        code="provider_error" if failure else "interrupted"
+        detail=value.detail if failure else diagnostics.local_detail("writer_interrupted")
         publication_failed=False
         indexed=0
         try:
-            if flight.result.result() is not None:
+            if not failure:
                 if flight.kind=="classify":
-                    answer=pipeline.complete(self.library,actor,flight.collection,flight.job_id,flight.result.result())
+                    answer=pipeline.complete(self.library,actor,flight.collection,flight.job_id,value)
                     if answer["state"]=="succeeded":
                         indexed=answer["indexed"]
                         if indexed:
@@ -346,17 +358,19 @@ class Scheduler:
                             publication_failed=bool(publication["failures"])
                 elif flight.kind=="consolidate":
                     from .semantic_consolidation import complete
-                    complete(self.library,actor,flight.collection,flight.job_id,flight.result.result())
+                    complete(self.library,actor,flight.collection,flight.job_id,value)
                 elif flight.kind=="dossier":
                     from .semantic_dossiers import complete
-                    complete(self.library,actor,flight.collection,flight.job_id,flight.result.result())
+                    complete(self.library,actor,flight.collection,flight.job_id,value)
         except (CoreError,OSError,ValueError):
             # Never repeat a paid request after a writer or publication failure.
             publication_failed=True
         with self.db:
-            self.db.execute("""UPDATE semantic_jobs SET state='failed',error_code=?,finished_at=?
+            failed=self.db.execute("""UPDATE semantic_jobs SET state='failed',error_code=?,finished_at=?
                 WHERE collection=? AND id=? AND state='running'""",
-                (code,_stamp(self.clock()),flight.collection,flight.job_id))
+                (code,_stamp(self.clock()),flight.collection,flight.job_id)).rowcount
+        if failed:
+            diagnostics.record(self.library,flight.collection,flight.job_id,detail)
         self.flight=None
         if run is None:
             return
@@ -364,7 +378,8 @@ class Scheduler:
         settled=self.db.execute("SELECT state,error_code FROM semantic_jobs WHERE collection=? AND id=?",
                                (flight.collection,flight.job_id)).fetchone()
         if settled is None or settled["state"]!="succeeded":
-            self._report_manual(run,"failed",settled["error_code"] if settled else "interrupted")
+            self._report_manual(run,"failed",settled["error_code"] if settled else "interrupted",
+                                detail=detail if failed else None)
             return
         run.completed+=1
         run.indexed+=indexed
@@ -375,7 +390,7 @@ class Scheduler:
                 WHERE collection=? AND job_id=?""",(flight.collection,flight.job_id))}
             run.versions.difference_update(committed)
         if publication_failed:
-            self._report_manual(run,"failed","publication_failed")
+            self._report_manual(run,"failed","publication_failed",detail=diagnostics.local_detail("publication_failed"))
         elif run.stop_requested:
             self._report_manual(run,"stopped","operator_stop")
         elif not run.versions:
@@ -398,14 +413,16 @@ class Scheduler:
                 (0 if pause else 1,None if pause else _stamp(due),code,int(pause),
                  row["collection"],row["revision"]))
 
-    def _settle_failure(self, row, job_id: str, code: str) -> None:
+    def _settle_failure(self, row, job_id: str, code: str, *, detail: dict|None=None) -> None:
         # Even if note publication/recovery is fenced, stopping paid work
         # must remain possible. Do not disturb an already settled job.
         require_collection_writable(self.db,row["collection"])
         with self.db:
-            self.db.execute("""UPDATE semantic_jobs SET state='failed',error_code=?,finished_at=?
+            failed=self.db.execute("""UPDATE semantic_jobs SET state='failed',error_code=?,finished_at=?
                 WHERE collection=? AND id=? AND state='running'""",
-                (code,_stamp(self.clock()),row["collection"],job_id))
+                (code,_stamp(self.clock()),row["collection"],job_id)).rowcount
+        if failed and detail:
+            diagnostics.record(self.library,row["collection"],job_id,detail)
         self._advance(row,code,pause=True)
 
     def _finish(self) -> None:
@@ -435,8 +452,8 @@ class Scheduler:
         elif job["state"]=="failed":
             code="budget_exhausted" if job["error_code"]=="budget_exceeded" else job["error_code"]
             self._advance(row,code,pause=True)
-        elif flight.result.result() is None:
-            self._settle_failure(row,flight.job_id,"provider_error")
+        elif isinstance(flight.result.result(),FailedInference):
+            self._settle_failure(row,flight.job_id,"provider_error",detail=flight.result.result().detail)
         else:
             try:
                 if job["state"]=="running":
@@ -456,7 +473,7 @@ class Scheduler:
                 state=self.db.execute("SELECT state FROM semantic_jobs WHERE collection=? AND id=?",
                                       (flight.collection,flight.job_id)).fetchone()
                 if state and state[0]=="running":
-                    self._settle_failure(row,flight.job_id,"interrupted")
+                    self._settle_failure(row,flight.job_id,"interrupted",detail=diagnostics.local_detail("writer_interrupted"))
                 else:
                     self._advance(row,"publication_failed",pause=True)
         self.flight=None

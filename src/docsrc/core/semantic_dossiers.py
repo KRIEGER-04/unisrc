@@ -226,12 +226,17 @@ def complete(library,actor: Actor,collection: str,job_id: str,envelope: object) 
         WHERE collection=? AND job_id=?""",(collection,job_id))}
     if claimed!=expected:
         raise IntegrityError("dossier provenance differs from claim")
+    stage="envelope"
     try:
         raw,usage=validate_envelope(envelope)
+        stage="dossier"
         result=validate_result(raw,expected)
-    except (ValueError,TypeError):
+    except (ValueError,TypeError) as exc:
+        from . import semantic_diagnostics as diagnostics
         reg.fail(actor,collection,job_id,"invalid_response")
-        return {"state":"failed","job_id":job_id,"error_code":"invalid_response"}
+        detail=diagnostics.validation_detail(exc,stage)
+        diagnostics.record(library,collection,job_id,detail)
+        return {"state":"failed","job_id":job_id,"error_code":"invalid_response",**detail}
     # Re-verify exact inputs before accepting the output. No previous
     # synthesis is ever part of an inference payload.
     for r in rows:

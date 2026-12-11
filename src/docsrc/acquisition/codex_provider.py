@@ -33,10 +33,12 @@ class CodexInvalidResponse(CoreError):
 
 
 class CodexExecutionError(CoreError):
-    def __init__(self, code: str, *, cli_issue: str | None = None, cli_setting: str | None = None):
+    def __init__(self, code: str, *, cli_issue: str | None = None, cli_setting: str | None = None,
+                 exit_status: int | None = None):
         self.code = code
         self.cli_issue = cli_issue
         self.cli_setting = cli_setting
+        self.exit_status = exit_status
         super().__init__(code)
 
 
@@ -51,7 +53,9 @@ def _failure_code(data: bytes) -> str:
         "codex_authentication": (b"401 unauthorized", b"403 forbidden", b"status code 401",
             b"status code 403", b"not logged in", b"authentication failed", b"missing environment variable",
             b"missing api key", b"login required", b"invalid_api_key", b"token expired", b"unauthorized"),
-        "codex_rate_limit": (b"rate limit", b"quota exceeded", b"usage limit", b"429 too many"),
+        "codex_rate_limit": (b"rate limit", b"quota exceeded", b"usage limit", b"429 too many", b"insufficient_quota"),
+        "codex_context_limit": (b"context_length_exceeded", b"maximum context length", b"context window exceeded",
+            b"exceeds the context window", b"prompt is too long", b"input is too long"),
         "codex_network": (b"connection refused", b"connection reset", b"could not resolve",
             b"dns error", b"certificate", b"error sending request", b"network error", b"connection timed out"),
     }
@@ -61,17 +65,43 @@ def _failure_code(data: bytes) -> str:
     return "codex_execution_failed"
 
 
-def _stderr_error(path: Path) -> CodexExecutionError:
+def _stderr_error(path: Path, *, events: bytes = b"", exit_status: int | None = None) -> CodexExecutionError:
     try:
         with path.open("rb") as stream:
             data = stream.read(256 * 1024)
     except OSError:
-        return CodexExecutionError("codex_execution_failed")
+        data = b""
     code = _failure_code(data)
+    # Some Codex versions emit the provider error only in their JSONL stream
+    # before exiting nonzero. Inspect error events in memory; never keep them.
+    if code=="codex_execution_failed":
+        messages=[]
+        for line in events.splitlines():
+            try:
+                event=json.loads(line)
+                if not isinstance(event,dict):
+                    continue
+                kind=event.get("type")
+                if kind=="error":
+                    value=event.get("message")
+                elif kind=="turn.failed" and isinstance(event.get("error"),dict):
+                    value=event["error"].get("message")
+                elif kind=="item.completed" and isinstance(event.get("item"),dict) and event["item"].get("type")=="error":
+                    value=event["item"].get("message")
+                else:
+                    continue
+                if isinstance(value,str):
+                    messages.append(value[:8192])
+                if len(messages)>=32:
+                    break
+            except (ValueError,TypeError,UnicodeError):
+                continue
+        data="\n".join(messages).encode("utf-8","replace")
+        code=_failure_code(data)
     if code != "codex_cli_configuration":
-        return CodexExecutionError(code)
+        return CodexExecutionError(code,exit_status=exit_status)
     issue, setting = _configuration_issue(data)
-    return CodexExecutionError(code, cli_issue=issue, cli_setting=setting)
+    return CodexExecutionError(code, cli_issue=issue, cli_setting=setting,exit_status=exit_status)
 
 
 _MODEL = re.compile(r"codex(?::[A-Za-z0-9_.:/-]{1,120})?\Z")
@@ -139,6 +169,24 @@ _POLICY = (
     # Suppress that specific advisory at the source, not arbitrary error events.
     'suppress_unstable_features_warning=true',
 )
+
+
+def safe_configuration_detail(issue: object, setting: object) -> tuple[str | None,str | None]:
+    """Validate diagnostic names even when reloaded from a local log."""
+    if not isinstance(issue,str) or issue not in {"unknown_feature","unexpected_argument","unknown_field",
+            "permission_profile","invalid_config_value","config_parse"}:
+        return None,None
+    if issue=="unknown_feature":
+        allowed=set(_DISABLED)|{"skip_host_skill_discovery","omit_skill_descriptions"}
+    elif issue=="unexpected_argument":
+        allowed={"--ask-for-approval","--strict-config","--disable","--ignore-user-config","--ignore-rules",
+                 "--skip-git-repo-check","--ephemeral","--json","--output-last-message","--image","-c"}
+    elif issue=="unknown_field":
+        allowed=set(_TOP_LEVEL)|_PROVIDER_FIELDS|set(_DISABLED)|{
+            part for policy in _POLICY for part in policy.split("=",1)[0].split(".")}
+    else:
+        allowed=set()
+    return issue,setting if isinstance(setting,str) and setting in allowed else None
 
 
 def _configuration_issue(data: bytes) -> tuple[str, str | None]:
@@ -462,14 +510,22 @@ def run_codex(prompt: str, model: str, *, image: bytes | None = None,
                                     env=config.env, input_path=prompt_file, watch_directory=scratch,
                                     stderr_path=stderr,
                                     file_budget=len(image or b"") + prompt_file.stat().st_size + max_response + 256 * 1024)
-            raw = read_regular(output, max_response)
+            try:
+                raw = read_regular(output, max_response)
+            except CoreError:
+                raise CodexInvalidResponse("Codex final output missing or exceeds byte budget",issue="missing_output") from None
             return _decode_events(events, raw)
         except CodexInvalidResponse:
             raise
         except TimeoutError:
             raise CodexExecutionError("codex_timeout") from None
-        except (OSError, CoreError):
+        except native_io.NativeProcessError as exc:
+            raise _stderr_error(stderr,events=exc.diagnostic_stdout,exit_status=exc.exit_status) from None
+        except (OSError, CoreError) as exc:
             # Never retry with weaker permissions or another provider.
+            if str(exc) in {"native diagnostic output exceeds byte budget","native conversion scratch output exceeds byte budget",
+                            "extraction output exceeds byte budget"}:
+                raise CodexExecutionError("codex_native_output_budget") from None
             raise _stderr_error(stderr) from None
 
 

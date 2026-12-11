@@ -63,6 +63,14 @@ def vault_rel(path: Path, root: Path) -> str:
     return path.resolve().relative_to(root.resolve()).as_posix()
 
 
+class NativeProcessError(CoreError):
+    """Bounded stdout is transient diagnostics, never part of the message."""
+    def __init__(self,executable: str,exit_status: int,diagnostic_stdout: bytes = b""):
+        super().__init__(f"{executable}: extraction tool failed (exit status {exit_status})")
+        self.exit_status=exit_status
+        self.diagnostic_stdout=diagnostic_stdout
+
+
 def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ARTIFACT_BYTES,
                    env: Mapping[str, str] | None = None, cwd: Path | None = None,
                    watch_directory: Path | None = None, file_budget: int = MAX_ARTIFACT_BYTES,
@@ -118,7 +126,7 @@ def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ART
             except subprocess.TimeoutExpired as exc:
                 raise TimeoutError("extraction tool timed out") from exc
             if status != 0:
-                raise CoreError(f"{Path(argv[0]).name}: extraction tool failed (exit status {status})")
+                raise NativeProcessError(Path(argv[0]).name,status,bytes(output) if stderr_path is not None else b"")
             check_files()
             return bytes(output)
         finally:

@@ -142,9 +142,8 @@ def body_preview(data: bytes) -> dict:
 
 def status(library,actor,collection: str,worker=None) -> dict:
     value=SemanticRegistry(library.db).status(actor,collection)
-    recent=[dict(r) for r in library.db.execute("""SELECT id,kind,model,state,created_at,finished_at,
-        input_tokens,output_tokens,cost,error_code FROM semantic_jobs
-        WHERE collection=? ORDER BY created_at DESC,id LIMIT 20""",(collection,))]
+    from docsrc.core.semantic_diagnostics import recent_jobs
+    recent=recent_jobs(library,actor,collection)
     inventory=author_views.inventory(library,collection)
     return {**value,"collection":collection,"recent_jobs":recent,
             "manual_run":worker.manual_status(actor,collection) if worker is not None else None,

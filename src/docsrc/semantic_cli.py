@@ -96,6 +96,7 @@ def configure(parser, filters) -> None:
         p.add_argument("--expect-installation", required=True)
     finish.add_argument("--response", type=Path, required=True)
     fail.add_argument("--code", choices=("provider_error", "invalid_response", "budget_exceeded", "interrupted"), required=True)
+    fail.add_argument("--diagnostic",help="allowlisted local diagnostic JSON; no raw provider output")
     pub = actions.add_parser("publish", help="publish or retry already indexed native Obsidian metadata")
     pub.add_argument("--limit", type=int, default=128)
     pub.add_argument("--expect-installation")
@@ -107,7 +108,9 @@ def execute(library, actor, args, selection):
     reg = SemanticRegistry(library.db)
     action = args.index_action
     if action == "status":
-        return {"installation_id": library.installation.id, "collection": collection, **reg.status(actor, collection)}
+        from .core.semantic_diagnostics import recent_jobs
+        return {"installation_id": library.installation.id, "collection": collection, **reg.status(actor, collection),
+                "recent_jobs":recent_jobs(library,actor,collection)}
     from .core import semantic_review as review
     if action == "topics":
         return review.topics(library,actor,collection)
@@ -152,8 +155,11 @@ def execute(library, actor, args, selection):
             return consolidation.complete(library,actor,collection,args.job_id,envelope)
         return pipeline.complete(library, actor, collection, args.job_id, envelope)
     if action == "fail":
+        from .core import semantic_diagnostics as diagnostics
+        detail=diagnostics.sanitize(decode_json(args.diagnostic)) if args.diagnostic else {}
         reg.fail(actor, collection, args.job_id, args.code)
-        return {"state": "failed", "job_id": args.job_id}
+        diagnostics.record(library,collection,args.job_id,detail)
+        return {"state": "failed", "job_id": args.job_id,"error_code":args.code,**detail}
     if action == "cancel":
         reg.cancel(actor, collection, args.job_id)
         return {"state": "cancelled", "job_id": args.job_id}
@@ -219,9 +225,10 @@ def run(args, *, invoke=_invoke, provider=infer) -> dict:
         try:
             result = provider(args.model, SYSTEM, prepared["payload"], max_output_tokens=args.max_output_tokens)
         except ProviderError as exc:
-            invoke(state, collection, ["fail", job_id, *fence, "--code", "provider_error"])
+            detail=exc.detail() or ProviderError("inference failed",detail_code="provider_internal_error").detail()
+            invoke(state, collection, ["fail", job_id, *fence, "--code", "provider_error","--diagnostic",json.dumps(detail)])
             return {"collection": collection, "batches": batches, "failed_job": job_id,
-                    "error_code": "provider_error", "oversized": oversized, **exc.detail()}
+                    "error_code": "provider_error", "oversized": oversized, **detail}
         # A private local file prevents corpus output from appearing in argv,
         # shell history, service logs or the library. No data is uploaded here.
         with tempfile.TemporaryDirectory(prefix="docsrc-semantic-") as folder:
@@ -232,7 +239,8 @@ def run(args, *, invoke=_invoke, provider=infer) -> dict:
         batches.append(completion)
         if completion["state"] != "succeeded":
             return {"collection": collection, "batches": batches, "failed_job": job_id,
-                    "error_code": completion["error_code"], "oversized": oversized}
+                    "error_code": completion["error_code"], "oversized": oversized,
+                    **{k:v for k,v in completion.items() if k.startswith("diagnostic_")}}
         if completion["indexed"] == 0:
             # A section is not a completed source. Never publish partial tags.
             continue
@@ -264,8 +272,9 @@ def run_consolidation(args, *, invoke=_invoke, provider=infer) -> dict:
         result=provider(args.model,CONSOLIDATION_SYSTEM,prepared["payload"],
                         max_output_tokens=args.max_output_tokens)
     except ProviderError as exc:
-        invoke(state,collection,["fail",job_id,*fence,"--code","provider_error"])
-        return {"state":"failed","job_id":job_id,"error_code":"provider_error",**exc.detail()}
+        detail=exc.detail() or ProviderError("inference failed",detail_code="provider_internal_error").detail()
+        invoke(state,collection,["fail",job_id,*fence,"--code","provider_error","--diagnostic",json.dumps(detail)])
+        return {"state":"failed","job_id":job_id,"error_code":"provider_error",**detail}
     with tempfile.TemporaryDirectory(prefix="docsrc-consolidation-") as folder:
         path=Path(folder)/"result.json"
         path.write_text(json.dumps(asdict(result),ensure_ascii=False,allow_nan=False),encoding="utf-8")
@@ -293,8 +302,8 @@ def run_dossier(args, *, invoke=_invoke, provider=infer) -> dict:
         key_for(args.model)
         result=provider(args.model,DOSSIER_SYSTEM,prepared["payload"],max_output_tokens=args.max_output_tokens)
     except CoreError as exc:
-        invoke(state,collection,["fail",job_id,*fence,"--code","provider_error"])
-        detail=exc.detail() if isinstance(exc,ProviderError) else {}
+        detail=exc.detail() if isinstance(exc,ProviderError) else ProviderError("configuration unavailable",detail_code="provider_configuration").detail()
+        invoke(state,collection,["fail",job_id,*fence,"--code","provider_error","--diagnostic",json.dumps(detail)])
         return {"state":"failed","job_id":job_id,"error_code":"provider_error",**detail}
     with tempfile.TemporaryDirectory(prefix="docsrc-dossier-") as folder:
         path=Path(folder)/"result.json"

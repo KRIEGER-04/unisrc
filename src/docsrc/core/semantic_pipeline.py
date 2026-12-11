@@ -319,13 +319,18 @@ def complete(library, actor: Actor, collection: str, job_id: str, envelope: obje
         raise Conflict("taxonomy changed during semantic batch")
     versions = tuple(row[0] for row in library.db.execute("""SELECT version_id FROM semantic_job_items
         WHERE collection=? AND job_id=? ORDER BY ordinal""", (collection, job_id)))
+    stage="envelope"
     try:
         raw,usage=validate_envelope(envelope)
+        stage="classification"
         additions, response = discovery_response(raw, versions, taxonomy)
         count = reg.complete(actor, collection, job_id, response, additions=additions,usage=usage)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError) as exc:
+        from . import semantic_diagnostics as diagnostics
         reg.fail(actor, collection, job_id, "invalid_response")
-        return {"state": "failed", "job_id": job_id, "error_code": "invalid_response"}
+        detail=diagnostics.validation_detail(exc,stage)
+        diagnostics.record(library,collection,job_id,detail)
+        return {"state": "failed", "job_id": job_id, "error_code": "invalid_response",**detail}
     part = library.db.execute("SELECT mode,end_char,total_chars FROM semantic_sections WHERE collection=? AND job_id=?",
                               (collection,job_id)).fetchone()
     from .semantic_review import review_status

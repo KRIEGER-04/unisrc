@@ -124,12 +124,17 @@ def complete(library, actor: Actor, collection: str, job_id: str, envelope: obje
     revision,taxonomy=reg.taxonomy(actor,collection)
     if revision!=job["taxonomy_revision"]:
         raise Conflict("taxonomy changed during consolidation")
+    stage="envelope"
     try:
         response,usage=validate_envelope(envelope)
+        stage="consolidation"
         _,_,merges=merge_plan(taxonomy,response)
-    except (ValueError,TypeError):
+    except (ValueError,TypeError) as exc:
+        from . import semantic_diagnostics as diagnostics
         reg.fail(actor,collection,job_id,"invalid_response")
-        return {"state":"failed","job_id":job_id,"error_code":"invalid_response"}
+        detail=diagnostics.validation_detail(exc,stage)
+        diagnostics.record(library,collection,job_id,detail)
+        return {"state":"failed","job_id":job_id,"error_code":"invalid_response",**detail}
     plan={"collection":collection,"job_id":job_id,"taxonomy_revision":revision,"merges":merges}
     digest=fingerprint(plan)
     with library.db:
