@@ -260,12 +260,14 @@ class CatalogExportTest(unittest.TestCase):
             import re
             legacy={key:(re.sub(r"[^a-z0-9_-]+","-",key.lower()).strip("-")[:64] or "author")
                 +"-"+hashlib.sha256(key.encode()).hexdigest()[:12] for key in keys}
-            with patch("docsrc.core.author_views.author_folders",return_value=legacy),patch(
+            with patch("docsrc.core.author_views._prefix",return_value=Path("reference/authors")),patch(
+                    "docsrc.core.author_views.author_folders",return_value=legacy),patch(
                     "docsrc.core.author_aliases.repair_tweet_author_projections",return_value=0):
                 author_views.refresh(lib,"reference",enable=True)
-            root=i.library/"reference"/"authors"
-            old_dirs={root/name for name in legacy.values()}
-            personal=root/legacy["display name"]/"Personal.md"
+            old_root=i.library/"reference"/"authors"
+            root=i.library/"reference"/"views"/"authors"
+            old_dirs={old_root/name for name in legacy.values()}
+            personal=old_root/legacy["display name"]/"Personal.md"
             personal.write_text("Personal Obsidian note")
             original=lib.read_markdown(LOCAL_OWNER,first.source_id)
             result=author_views.refresh(lib,"reference",enable=True)
@@ -298,7 +300,7 @@ class CatalogExportTest(unittest.TestCase):
             before=annual.stat().st_mtime_ns
             publish_pending(lib,LOCAL_OWNER,"reference")
             self.assertTrue((root/"@fixture"/"topics"/topic_views._name(topic)).exists())
-            self.assertIn(b"authors/@fixture/topics/index.md",
+            self.assertIn(b"../authors/@fixture/topics/index.md",
                           (i.library/topic_views.collection_root("reference")/"index.md").read_bytes())
             self.assertEqual(annual.stat().st_mtime_ns,before)
 
@@ -353,7 +355,7 @@ class CatalogExportTest(unittest.TestCase):
             self.assertEqual(group["candidate_count"],2)
             from docsrc.core.author_views import refresh
             refresh(lib,"reference",enable=True)
-            author_root=i.library/"reference"/"authors"
+            author_root=i.library/"reference"/"views"/"authors"
             self.assertTrue((author_root/"Display Name"/"2026.md").exists())
             chosen=resolve(lib,LOCAL_OWNER,"reference",alias=group["alias"],digest=group["digest"],handle="@diff_handle")
             self.assertEqual(chosen["updated"],2)

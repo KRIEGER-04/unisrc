@@ -76,7 +76,7 @@ class CleanupTest(unittest.TestCase):
                     author_views.refresh(lib,"reference",enable=True)
                 previous_views=author_views.inventory(lib,"reference")["files"]
                 author_views.refresh(lib,"reference",enable=True)
-                self.assertTrue(all(e["path"].startswith("reference/authors/") for e in author_views.inventory(lib,"reference")["files"]))
+                self.assertTrue(all(e["path"].startswith("reference/views/authors/") for e in author_views.inventory(lib,"reference")["files"]))
                 self.assertTrue(all(not (vault/e["path"]).exists() for e in previous_views))
                 # The old DB is preserved outside the vault before cleanup.
                 dbpath.parent.rename(root/"old-ingest")

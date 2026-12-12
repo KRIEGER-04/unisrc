@@ -33,7 +33,26 @@ def _manifest_path(library, collection: str) -> Path:
 
 
 def _prefix(collection: str) -> PurePosixPath:
-    return PurePosixPath(collection) / "authors"
+    return PurePosixPath(collection) / "views" / "authors"
+
+
+def _author_roots(collection: str) -> tuple[PurePosixPath, ...]:
+    # Retain recognition of old manifested locations for verified cleanup,
+    # checkpoint restoration and invalidation. Only _prefix is written.
+    base = PurePosixPath(collection)
+    return (base / "views" / "authors", base / "authors", base / "_authors")
+
+
+def author_view_root(collection: str, path: PurePosixPath) -> PurePosixPath | None:
+    return next((root for root in _author_roots(collection) if root in path.parents), None)
+
+
+def author_directory(collection: str, path: PurePosixPath) -> PurePosixPath | None:
+    root = author_view_root(collection, path)
+    if root is None:
+        return None
+    relative = path.relative_to(root)
+    return root / relative.parts[0] if len(relative.parts) >= 2 else None
 
 
 def inventory(library, collection: str) -> dict | None:
@@ -50,8 +69,7 @@ def inventory(library, collection: str) -> dict | None:
         if not isinstance(item, dict) or set(item) != {"path", "sha256", "size"}:
             raise IntegrityError("invalid author-view entry")
         p = PurePosixPath(item["path"])
-        if (not (is_topic_page(collection,item["path"]) or any(base in p.parents for base in
-                (_prefix(collection), PurePosixPath(collection) / "_authors"))) or p.as_posix() != item["path"]
+        if (not (is_topic_page(collection,item["path"]) or author_view_root(collection,p) is not None) or p.as_posix() != item["path"]
                 or ".." in p.parts or "\\" in item["path"] or p.suffix != ".md"
                 or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
                 or type(item["size"]) is not int or item["size"] < 0 or item["path"] in seen):
@@ -132,7 +150,8 @@ def invalidate(library, collection: str, *, source_id: str | None = None) -> Non
             p=PurePosixPath(rel)
             data=verify(managed_path(library.installation.library,rel),entry["sha256"],entry["size"])
             contains=source_marker(source_id) in data
-            if p.parts[:2] in {(collection,"authors"),(collection,"_authors")} and len(p.parts)>=4:
+            author_dir=author_directory(collection,p)
+            if author_dir is not None:
                 if not contains and not is_topic_page(collection,rel):
                     for target in targets:
                         link=relative_wikilink(target,rel)[:-2].encode()
@@ -140,7 +159,7 @@ def invalidate(library, collection: str, *, source_id: str | None = None) -> Non
                             contains=True
                             break
                 if contains or _view_key(data) in keys:
-                    folders.add(p.parts[:3])
+                    folders.add(author_dir)
             if is_topic_page(collection,rel) and contains:
                 affected.add(rel)
                 affected.add(p.with_name("index.md").as_posix())
@@ -149,7 +168,7 @@ def invalidate(library, collection: str, *, source_id: str | None = None) -> Non
     removed=[]
     for entry in entries:
         if (folders is not None and entry["path"] not in affected
-                and PurePosixPath(entry["path"]).parts[:3] not in folders):
+                and author_directory(collection,PurePosixPath(entry["path"])) not in folders):
             retained.append(entry)
             continue
         path = managed_path(library.installation.library, entry["path"])
@@ -242,10 +261,11 @@ def author_folders(library, collection: str, prior: dict[str,dict] | None = None
         prior={e["path"]:e for e in check_inventory(library,collection)}
     for path,entry in prior.items():
         p=PurePosixPath(path)
-        if len(p.parts)==4 and p.parts[:2]==(collection,"authors") and p.name=="index.md":
+        directory=author_directory(collection,p)
+        if directory is not None and p.parent==directory and p.name=="index.md":
             key=_view_key(verify(managed_path(library.installation.library,path),entry["sha256"],entry["size"]))
-            if key is not None:
-                previous[key]=p.parts[2]
+            if key is not None and (key not in previous or directory.parent==_prefix(collection)):
+                previous[key]=directory.name
     names={}
     for key,label in labels.items():
         if key in handles:
@@ -283,11 +303,11 @@ def author_folders(library, collection: str, prior: dict[str,dict] | None = None
 def _prune_empty_author_dirs(library, collection: str, removed: list[str]) -> None:
     # Only directories that contained manifested generated files qualify.
     # Never recursively delete, adopt, or rename an untracked Obsidian note.
-    roots={PurePosixPath(collection)/"authors",PurePosixPath(collection)/"_authors"}
+    roots=set(_author_roots(collection))
     candidates=set()
     for path in removed:
         for parent in PurePosixPath(path).parents:
-            if any(base in parent.parents for base in roots):
+            if parent in roots or any(base in parent.parents for base in roots):
                 candidates.add(parent)
     root=library.installation.library
     for parent in sorted(candidates,key=lambda p:(-len(p.parts),p.as_posix())):
@@ -445,7 +465,7 @@ def refresh_topics(library, collection: str) -> dict:
     keep={path:entry for path,entry in prior.items() if not is_topic_page(collection,path)}
     actual_indexes={path for path in keep if PurePosixPath(path).name=="index.md"}
     # Never put topics into a new tree while annual pages remain in the old
-    # hashed tree. A layout transition needs one full verified regeneration.
+    # author tree. A layout transition needs one full verified regeneration.
     if actual_indexes!=expected_indexes:
         return refresh(library,collection,enable=True)
     return _publish_pages(library,collection,render(library,collection,folders),prior,keep=keep)
@@ -485,8 +505,8 @@ def conflict_copy(library, collection: str, relative: str, owned: dict) -> dict 
     author/year frontmatter qualify. Unrelated Markdown remains untracked.
     """
     p=PurePosixPath(relative)
-    if (len(p.parts)!=4 or p.parts[:2] not in {(collection,"authors"),(collection,"_authors")}
-            or p.as_posix()!=relative):
+    if (author_directory(collection,p)!=p.parent or p.as_posix()!=relative
+            or p.is_absolute() or ".." in p.parts or "\\" in relative):
         return None
     match=re.fullmatch(r"(index|unknown|[0-9]{4}) ([2-9][0-9]*|1[0-9]+)\.md",p.name)
     if not match:

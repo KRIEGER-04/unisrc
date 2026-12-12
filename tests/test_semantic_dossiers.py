@@ -70,7 +70,7 @@ class DossierTest(unittest.TestCase):
 
     def page(self,author="hf"):
         folder=(topic_views.collection_root("reference") if author is None else
-                Path("reference")/"authors"/{"hf":"HF","other":"Other"}[author]/"topics")
+                Path("reference")/"views"/"authors"/{"hf":"HF","other":"Other"}[author]/"topics")
         return self.vault/folder/topic_views._name(self.topic)
 
     def test_cache_hit_stale_addition_and_exact_original_evidence(self):

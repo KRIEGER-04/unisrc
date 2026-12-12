@@ -67,8 +67,8 @@ class LocalParityRestorationTest(unittest.TestCase):
             self.save(lib,"bob","Bob original",namespace="tweet_status",identity="124",author="Bob")
             refresh(lib,"reference",enable=True)
             entries=inventory(lib,"reference")["files"]
-            alice=self.notes/"reference"/"authors"/"Alice"/"2024.md"
-            bob=self.notes/"reference"/"authors"/"Bob"/"2024.md"
+            alice=self.notes/"reference"/"views"/"authors"/"Alice"/"2024.md"
+            bob=self.notes/"reference"/"views"/"authors"/"Bob"/"2024.md"
             self.assertEqual({p.name for p in alice.parent.parent.iterdir()},{"Alice","Bob"})
             old=alice.read_bytes()
             before=bob.stat()
@@ -128,7 +128,7 @@ class LocalParityRestorationTest(unittest.TestCase):
             view_copy=view.with_name(view.stem+" 2.md")
             view_copy.write_bytes(view.read_bytes())
             legacy=self.notes/"reference/views/authors/alice.md"
-            legacy.parent.mkdir(parents=True)
+            legacy.parent.mkdir(parents=True,exist_ok=True)
             legacy_data=b"# Old generated index\n"
             legacy.write_bytes(legacy_data)
             (self.state/"legacy-adoption-reference.json").write_text(json.dumps({
@@ -162,7 +162,7 @@ class LocalParityRestorationTest(unittest.TestCase):
             lib=Library(i,db)
             r=self.save(lib,"tweet",body,(asset,),namespace="tweet_status",identity="123")
             self.assertTrue(refresh(lib,"reference",enable=True)["enabled"])
-            annual=next((self.notes/"reference"/"authors").rglob("2024.md"))
+            annual=next((self.notes/"reference"/"views"/"authors").rglob("2024.md"))
             self.assertIn("Unique annual tweet body.",annual.read_text())
             target=next(a["path"] for a in lib._artifacts(r.version_id) if a["role"]=="media")
             self.assertIn(posixpath.relpath(self.notes/target,annual.parent),annual.read_text())

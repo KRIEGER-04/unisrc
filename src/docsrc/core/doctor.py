@@ -136,7 +136,7 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
             value = (value[0], value[1], value[2] or previous[2], value[3] or previous[3])
         owned[path] = value
 
-    from .author_views import inventory, conflict_copy
+    from .author_views import inventory, conflict_copy, author_view_root
     generated = set()
     view_entries = {}
     view_conflicts = Counter()
@@ -220,7 +220,7 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
                     if reason is not None:
                         ignored[reason] += 1
                         continue
-                    if stat.S_ISREG(info.st_mode) and PurePosixPath(path).parts[:2] in {(collection,"authors"),(collection,"_authors")}:
+                    if stat.S_ISREG(info.st_mode) and author_view_root(collection,PurePosixPath(path)) is not None:
                         try:
                             copy=conflict_copy(library,collection,path,view_entries)
                         except (CoreError,OSError,ValueError):

@@ -53,7 +53,7 @@ class TopicViewsTest(unittest.TestCase):
 
     def page(self,topic,author=None,collection="reference"):
         folder=topic_views.collection_root(collection) if author is None else (
-            Path(collection)/"authors"/{"hf":"HF","other":"Other"}[author]/"topics")
+            Path(collection)/"views"/"authors"/{"hf":"HF","other":"Other"}[author]/"topics")
         return self.vault/folder/topic_views._name(topic)
 
     def test_topic_views_use_current_versions_and_update_without_rebuilding_author_pages(self):
@@ -63,7 +63,7 @@ class TopicViewsTest(unittest.TestCase):
             second=self.save(lib,"second","Original trade body.","Other")
             raw=lib.read_markdown(LOCAL_OWNER,first.source_id)
             author_views.refresh(lib,"reference",enable=True)
-            author_index=self.vault/"reference"/"authors"/"HF"/"index.md"
+            author_index=self.vault/"reference"/"views"/"authors"/"HF"/"index.md"
             initial_mtime=author_index.stat().st_mtime_ns
             create_collection(db,"private",library=i.library)
             secret=self.save(lib,"secret","Private source.","HF",collection="private")
@@ -87,7 +87,7 @@ class TopicViewsTest(unittest.TestCase):
             self.assertIn(topic_views.source_marker(second.source_id),self.page(self.other,"other").read_bytes())
             root=self.vault/topic_views.collection_root("reference")/"index.md"
             self.assertIn(b"Author topics",root.read_bytes())
-            self.assertIn(b"authors/HF/topics/index.md",root.read_bytes())
+            self.assertIn(b"../authors/HF/topics/index.md",root.read_bytes())
             old_time=self.page(self.child).stat().st_mtime_ns
             self.assertEqual(author_views.refresh_topics(lib,"reference")["written"],0)
             self.assertEqual(self.page(self.child).stat().st_mtime_ns,old_time)
@@ -136,6 +136,66 @@ class TopicViewsTest(unittest.TestCase):
             self.assertFalse(self.page(self.other,"other").exists())
             self.assertTrue(author_views.inventory(lib,"reference")["complete"])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_move_legacy_author_tree_on_topic_refresh_without_touching_personal_notes(self):
+        from docsrc.core.links import relative_wikilink
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            first=self.save(lib,"first","Source body.")
+            second=self.save(lib,"second","Other body.","Other")
+            self.classify(lib,[(first,[self.child],"Indexed summary."),
+                              (second,[self.child],"Other summary.")])
+            # Simulate the previous generated layout with real manifest
+            # ownership and links calculated relative to the old paths.
+            old_root=Path("reference/authors")
+            with patch("docsrc.core.author_views._prefix",return_value=old_root):
+                author_views.refresh(lib,"reference",enable=True)
+            old_paths={e["path"] for e in author_views.inventory(lib,"reference")["files"]
+                       if e["path"].startswith("reference/authors/")}
+            self.assertTrue(old_paths)
+            old_topic=(old_root/"HF"/"topics"/topic_views._name(self.child)).as_posix()
+            self.assertIn(old_topic,old_paths)
+            self.assertTrue(topic_views.is_topic_page("reference",old_topic))
+            self.assertTrue(topic_views.is_topic_page("reference",old_topic.replace("/authors/","/_authors/")))
+            self.assertTrue(checkpoint.create(lib)["restore_ready"])
+            personal=self.vault/old_root/"HF"/"Personal.md"
+            personal.write_text("Personal Obsidian note")
+            new_root=self.vault/"reference"/"views"/"authors"
+            occupied=new_root/"HF"/"index.md"
+            occupied.parent.mkdir(parents=True)
+            occupied.write_text("Untracked destination")
+            # An untracked target blocks the transition before any old
+            # generated page is removed.
+            with self.assertRaises(IntegrityError):
+                author_views.refresh_topics(lib,"reference")
+            self.assertEqual(occupied.read_text(),"Untracked destination")
+            self.assertTrue(all((self.vault/path).is_file() for path in old_paths))
+            occupied.unlink()
+            result=author_views.refresh_topics(lib,"reference")
+            self.assertTrue(result["enabled"])
+            self.assertTrue(all(not (self.vault/path).exists() for path in old_paths))
+            self.assertEqual(personal.read_text(),"Personal Obsidian note")
+            self.assertFalse((self.vault/old_root/"Other").exists())
+            manifest=author_views.inventory(lib,"reference")
+            self.assertTrue(manifest["complete"])
+            self.assertTrue(all(e["path"].startswith("reference/views/") for e in manifest["files"]))
+            page=self.page(self.child,"hf")
+            self.assertTrue(page.is_file())
+            self.assertTrue(topic_views.is_topic_page("reference",page.relative_to(self.vault).as_posix()))
+            self.assertIn(relative_wikilink(first.markdown_path,page.relative_to(self.vault).as_posix(),"Original source"),
+                          page.read_text())
+            index=new_root/"HF"/"index.md"
+            self.assertIn(relative_wikilink(first.markdown_path,index.relative_to(self.vault).as_posix(),"first"),
+                          index.read_text())
+            self.assertIn("[[../authors/HF/topics/index.md|HF]]",
+                          (self.vault/topic_views.collection_root("reference")/"index.md").read_text())
+            self.assertEqual(author_views.refresh(lib,"reference")["written"],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],2)
+            self.assertTrue(checkpoint.create(lib)["restore_ready"])
+            withdraw(lib,LOCAL_OWNER,first.source_id,first.version_id)
+            self.assertFalse(page.exists())
+            self.assertTrue(self.page(self.child,"other").exists())
+            self.assertEqual(personal.read_text(),"Personal Obsidian note")
 
     def test_checkpoint_preserves_generated_topic_ownership(self):
         with open_installation(self.state) as (i,db):

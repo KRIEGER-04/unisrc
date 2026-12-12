@@ -28,12 +28,13 @@ def collection_root(collection: str) -> PurePosixPath:
 
 
 def is_topic_page(collection: str, value: str) -> bool:
+    from .author_views import author_directory
     p = PurePosixPath(value)
+    directory = author_directory(collection,p)
     return (p.as_posix() == value and not p.is_absolute() and ".." not in p.parts
             and "\\" not in value and p.suffix == ".md"
-            and ((len(p.parts) == 4 and p.parent == collection_root(collection))
-                 or (len(p.parts) == 5 and p.parts[:2] == (collection, "authors")
-                     and p.parts[3] == "topics")))
+            and (p.parent == collection_root(collection)
+                 or (directory is not None and p.parent == directory / "topics")))
 
 
 def source_marker(source_id: str) -> bytes:
@@ -63,7 +64,7 @@ def render(library, collection: str, folders: dict[str,str] | None = None) -> di
     only once in each dossier. Both collection and exact-author views use the
     registry's current author/catalog projection and canonical visible path.
     """
-    from .author_views import author_folders
+    from .author_views import author_folders, _prefix
     folders=author_folders(library,collection) if folders is None else folders
     actor = local_collection_actor(library.db, collection)
     revision, taxonomy = SemanticRegistry(library.db).taxonomy(actor, collection)
@@ -145,7 +146,7 @@ def render(library, collection: str, folders: dict[str,str] | None = None) -> di
 
     def folder(key: str | None) -> PurePosixPath:
         return (collection_root(collection) if key is None else
-                PurePosixPath(collection)/"authors"/folders[key]/"topics")
+                _prefix(collection)/folders[key]/"topics")
 
     from .semantic_dossiers import cache_rows,render_cached,topic_digest
     caches=cache_rows(library.db,collection)

@@ -138,6 +138,7 @@ def _assert_owned(entries: dict, files: list[dict]) -> None:
 
 
 def _assert_views(entries: dict, views: dict) -> None:
+    from .author_views import author_view_root
     from .topic_views import is_topic_page
     for name,value in views.items():
         validate_collection_id(name)
@@ -148,7 +149,7 @@ def _assert_views(entries: dict, views: dict) -> None:
         for item in value["files"]:
             p=PurePosixPath(item["path"])
             if (p.is_absolute() or p.as_posix()!=item["path"] or ".." in p.parts
-                    or (p.parts[:2] not in {(name,"authors"),(name,"_authors")} and not is_topic_page(name,item["path"]))
+                    or (author_view_root(name,p) is None and not is_topic_page(name,item["path"]))
                     or p.suffix!=".md" or item["path"] in seen):
                 raise IntegrityError("invalid author view checkpoint path")
             seen.add(item["path"])
