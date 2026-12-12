@@ -61,6 +61,36 @@ const assert = require("node:assert/strict");
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
     await page.setViewportSize({width:1280,height:900});
     assert.equal(await page.locator("#collection-picker").isVisible(),false);
+    // Force the client past its renewal deadline, then check renewal with
+    // an existing cookie. No actual long sleeps or persistent owner token.
+    const csrfBefore=await page.evaluate(()=>csrf);
+    await page.evaluate(()=>{browserSession.expiresAt=Date.now()-1;});
+    await page.getByRole("button",{name:"Settings",exact:true}).click();
+    await page.locator("#settings h3").filter({hasText:"Installation"}).waitFor();
+    assert.equal(await page.evaluate(()=>csrf),csrfBefore);
+    assert.equal(await page.locator("#connect").isVisible(),false);
+    assert.equal(await page.locator("#reconnect-card").isVisible(),false);
+    // A temporary server failure during session refresh is not a sign-out.
+    const sessionPattern="**/api/v2/session";
+    await page.route(sessionPattern,route=>route.fulfill({status:503,contentType:"application/json",body:'{"detail":"fixture service unavailable"}'}));
+    try{
+      await page.evaluate(async()=>{browserSession.expiresAt=Date.now()-1;await checkBrowserSession(true);});
+      assert.equal(await page.locator("#dashboard").isVisible(),true);
+      assert.equal(await page.locator("#connect").isVisible(),false);
+    }finally{await page.unroute(sessionPattern);}
+    await page.evaluate(()=>checkBrowserSession(true));
+    if(trusted){
+      // Cookie expiry after idling used to call a scoped /access endpoint
+      // and incorrectly display the owner-token form.
+      await page.context().clearCookies();
+      await page.evaluate(()=>{browserSession.expiresAt=Date.now()-1;});
+      const renewedOverview=page.waitForResponse(r=>r.url().endsWith("/overview")&&r.status()===200);
+      await page.getByRole("button",{name:"Overview",exact:true}).click();
+      await renewedOverview;
+      await page.waitForFunction(previous=>csrf!==previous&&!sessionSuspended,csrfBefore);
+      assert.equal(await page.locator("#connect").isVisible(),false);
+      assert.equal(await page.locator("#reconnect-card").isVisible(),false);
+    }
     await page.getByRole("button",{name:"Settings",exact:true}).click();
     await page.locator("#settings h3").filter({hasText:"Installation"}).waitFor();
     await page.locator("#max-items").fill("23");

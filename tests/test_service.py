@@ -898,6 +898,54 @@ serve(state,0,authentication="required")
             row=db.execute("SELECT token_digest FROM service_credentials WHERE id=?",(self.owner["credential_id"],)).fetchone()
             self.assertNotEqual(row["token_digest"],self.owner["token"])
 
+    def test_owner_session_renews_cookie_and_rejects_changed_installation(self):
+        from docsrc.server.auth import SESSION_SECONDS
+        self.start()
+        auth=self.login()
+        code,headers,raw=self.http("GET","/api/v2/session",headers=auth)
+        self.assertEqual(code,200,raw)
+        session=json.loads(raw)
+        self.assertEqual(session["session_mode"],"credential")
+        self.assertEqual(session["csrf"],self.csrf)
+        self.assertEqual(headers["Set-Cookie"].split(";",1)[0],self.cookie)
+        self.assertIn("Max-Age="+str(SESSION_SECONDS),headers["Set-Cookie"])
+        self.assertGreater(session["expires_in"],SESSION_SECONDS-10)
+        self.assertEqual(self.http("GET","/api/v2/session",
+            headers=auth|{"X-Docsrc-Installation":"f"*32})[0],409)
+        self.assertEqual(self.http("POST","/api/v2/session",{},
+            headers=auth|{"Authorization":"Bearer "+self.owner["token"],"X-Docsrc-Installation":"f"*32})[0],409)
+        # A refreshed cookie is not a new credential or a new CSRF token.
+        self.assertEqual(self.http("GET","/api/v2/overview",headers=auth)[0],200)
+        code,headers,raw=self.http("POST","/api/v2/session/logout",{},auth)
+        self.assertEqual(code,200,raw)
+        self.assertIn("Max-Age=0",headers["Set-Cookie"])
+        self.assertEqual(self.http("GET","/api/v2/session",headers=auth)[0],401)
+
+    def test_trusted_owner_can_reconnect_after_cookie_loss_but_not_across_installations(self):
+        self.start(authentication="trusted")
+        origin={"Origin":self.origin}
+        code,headers,raw=self.http("POST","/api/v2/session",{},origin)
+        self.assertEqual(code,200,raw)
+        session=json.loads(raw)
+        self.assertEqual(session["session_mode"],"trusted")
+        self.assertEqual(self.http("GET","/api/v2/session")[0],401)
+        self.assertEqual(json.loads(self.http("GET","/api/v2/access")[2]),{"authentication":"trusted"})
+        self.assertEqual(self.http("POST","/api/v2/session",{},origin|{"X-Docsrc-Installation":"f"*32})[0],409)
+        code,headers,raw=self.http("POST","/api/v2/session",{},
+            origin|{"X-Docsrc-Installation":session["installation_id"]})
+        self.assertEqual(code,200,raw)
+        self.assertEqual(json.loads(raw)["session_mode"],"trusted")
+        self.assertEqual(self.http("GET","/api/v2/collections/reference/overview",
+            headers={"Cookie":headers["Set-Cookie"].split(";",1)[0]})[0],200)
+        # An explicit credential session on a trusted listener is still
+        # credential-backed; its revocation does not authorize renewal.
+        auth=self.login()
+        code,_,raw=self.http("GET","/api/v2/session",headers=auth)
+        self.assertEqual(code,200,raw)
+        self.assertEqual(json.loads(raw)["session_mode"],"credential")
+        self.assertEqual(self.cli("auth","revoke",self.owner["credential_id"]).returncode,0)
+        self.assertEqual(self.http("GET","/api/v2/session",headers=auth)[0],401)
+
     def test_author_review_endpoint_requires_owner(self):
         self.start()
         self.assertEqual(self.http("GET","/api/v2/index/author-review",headers=self.bearer())[0],403)
@@ -1210,20 +1258,38 @@ class CaptureCoreTest(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT count(*) FROM observation_artifacts WHERE role='capture_observation'").fetchone()[0],2)
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
-    def test_sessions_expire_without_persistent_token(self):
+    def test_sessions_renew_without_persistent_token_and_expire_after_inactivity(self):
+        from docsrc.server.auth import SESSION_SECONDS
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);state=root/"state";notes=root/"notes"
             initialize(state,notes)
             with open_installation(state) as (_,db):
                 creds=Credentials(db)
-                principal=creds.authenticate(creds.create("owner","fixture")["token"])
+                credential=creds.create("owner","fixture")
+                principal=creds.authenticate(credential["token"])
                 sessions=Sessions(creds)
                 with patch("docsrc.server.auth.time.monotonic",return_value=100):
                     token,session=sessions.start(principal)
                     self.assertEqual(sessions.authenticate(token)[0],principal)
+                # Previously the same valid session expired at fifteen minutes.
                 with patch("docsrc.server.auth.time.monotonic",return_value=100+901):
+                    renewed_principal,renewed=sessions.authenticate(token,renew=True)
+                    self.assertEqual(renewed_principal,principal)
+                    self.assertEqual(renewed.csrf,session.csrf)
+                    self.assertEqual(renewed.expires,100+901+SESSION_SECONDS)
+                with patch("docsrc.server.auth.time.monotonic",return_value=100+SESSION_SECONDS+1):
+                    self.assertEqual(sessions.authenticate(token)[0],principal)
+                with patch("docsrc.server.auth.time.monotonic",return_value=renewed.expires+1):
                     with self.assertRaises(AuthenticationError):
-                        sessions.authenticate(token)
+                        sessions.authenticate(token,renew=True)
+                    expired,_=sessions.start(principal)
+                    sessions.logout(expired)
+                    with self.assertRaises(AuthenticationError):
+                        sessions.authenticate(expired,renew=True)
+                    revoked,_=sessions.start(principal)
+                    creds.revoke(credential["credential_id"])
+                    with self.assertRaises(AuthenticationError):
+                        sessions.authenticate(revoked,renew=True)
 
 
 if __name__=="__main__":

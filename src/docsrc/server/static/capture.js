@@ -1,6 +1,7 @@
 const field = id => document.getElementById(id);
 let pending, csrf, next, selectedCollection;
-let browserSession=null,sessionRenewal=null,sessionSuspended=false;
+let browserSession=null,sessionRenewal=null,sessionSuspended=false,dashboardStarting=false;
+const SESSION_CHECK_MS=5*60*1000;
 let activePage = "overview-page", activeIndexTab="index-build-view", libraryNext, captureNext;
 const selectedStage = new Map();
 // randomUUID requires a secure context; getRandomValues is also available on
@@ -14,7 +15,7 @@ function requestId() {
 field("lan-warning").hidden=location.protocol!=="http:"||["127.0.0.1","localhost"].includes(location.hostname);
 function scopedPath(path) {
   if(selectedCollection && path.startsWith("/api/v2/") &&
-     !path.startsWith("/api/v2/session") && path!=="/api/v2/collections" &&
+     !path.startsWith("/api/v2/session") && path!=="/api/v2/access" && path!=="/api/v2/collections" &&
      !path.startsWith("/api/v2/collections/")) {
     return "/api/v2/collections/"+selectedCollection+path.slice("/api/v2".length);
   }
@@ -22,73 +23,116 @@ function scopedPath(path) {
 }
 function sessionDetails(session) {
   csrf=session.csrf;
-  browserSession={authentication:session.authentication,installation:session.installation_id,
+  browserSession={authentication:session.authentication,mode:session.session_mode,
+    installation:session.installation_id,checkedAt:Date.now(),
     expiresAt:Date.now()+Math.max(0,session.expires_in)*1000};
+  field("logout").hidden=session.session_mode==="trusted";
+  field("session-label").textContent=session.session_mode==="trusted"?"Trusted local access":"Owner session";
+  field("trusted-warning").hidden=session.authentication!=="trusted"||["127.0.0.1","localhost"].includes(location.hostname);
 }
-function requireSignIn(message="Your session expired. Sign in again to continue.") {
+function requireSignIn(message="Your session is no longer valid. Sign in again to continue.") {
   sessionSuspended=true;
-  field("dashboard").hidden=true;field("login-brand").hidden=false;field("connect").hidden=false;
+  field("dashboard").hidden=true;field("login-brand").hidden=false;
+  field("reconnect-card").hidden=true;field("connect").hidden=false;
   field("notice").classList.remove("error");
   field("status").textContent=message;
+}
+function requireReconnect(message,reload=false) {
+  sessionSuspended=true;
+  field("dashboard").hidden=true;field("login-brand").hidden=false;field("connect").hidden=true;
+  field("reconnect-card").hidden=false;field("reconnect-message").textContent=message;
+  field("reconnect").textContent=reload?"Reload workspace":"Retry connection";
+  field("reconnect").onclick=reload?()=>location.reload():()=>{void startDashboard();};
 }
 async function request(path,body,authorization) {
   const headers={"Content-Type":"application/json"};
   if(authorization)headers.Authorization="Bearer "+authorization;
   if(csrf&&body!==undefined)headers["X-CSRF-Token"]=csrf;
-  if(browserSession&&!path.startsWith("/api/v2/session"))
+  if(browserSession&&path!=="/api/v2/access")
     headers["X-Docsrc-Installation"]=browserSession.installation;
   return fetch(scopedPath(path),{method:body===undefined?"GET":"POST",
     cache:"no-store",credentials:"same-origin",redirect:"error",headers,
     body:body===undefined?undefined:JSON.stringify(body)});
 }
-async function renewTrustedSession() {
-  if(browserSession?.authentication!=="trusted")throw Error("Sign in again to continue.");
+async function sessionResponse(response) {
+  if(response.status===409&&browserSession){
+    requireReconnect("The workspace has changed. Reload before continuing.",true);
+    throw Error("Workspace changed. Reload before continuing.");
+  }
+  if(!response.ok)throw Error("Could not contact this workspace. Retry when the service is available.");
+  return response.json();
+}
+async function refreshBrowserSession() {
+  if(!browserSession||sessionSuspended)throw Error("Reconnect to your workspace first.");
   if(!sessionRenewal){
-    const installation=browserSession.installation,collection=selectedCollection;
+    const previous=browserSession,collection=selectedCollection;
     sessionRenewal=(async()=>{
-      // This is the same automatic owner-session establishment used on
-      // initial load of an explicitly trusted listener. Never downgrade a
-      // required-auth session, or retarget a pending operation.
-      const access=await (await request("/api/v2/access")).json();
-      if(access.authentication!=="trusted"){
-        requireSignIn("This listener now requires an owner token. Sign in again.");
-        throw Error("Sign in again to continue.");
-      }
-      // Another tab may already have renewed the cookie.
+      // Valid sessions renew without changing the opaque cookie or CSRF.
+      // This also picks up a new cookie established in another browser tab.
       let response=await request("/api/v2/session");
-      if(response.status===401)response=await request("/api/v2/session",{});
-      if(!response.ok)throw Error("Could not reconnect to this workspace. Reload to reconnect.");
-      const session=await response.json();
-      if(session.authentication!=="trusted"||session.installation_id!==installation||
+      if(response.status===401){
+        if(previous.mode!=="trusted"){
+          requireSignIn();
+          throw Error("Your session is no longer valid. Sign in again to continue.");
+        }
+        // Only an explicitly trusted session may reconnect without a token.
+        // Access discovery is installation-level and must never be scoped.
+        const access=await sessionResponse(await request("/api/v2/access"));
+        if(access.authentication==="required"){
+          requireSignIn("This listener now requires an owner token. Sign in again.");
+          throw Error("Sign in again to continue.");
+        }
+        if(access.authentication!=="trusted")throw Error("Could not verify listener access policy.");
+        response=await request("/api/v2/session",{});
+      }
+      const session=await sessionResponse(response);
+      if(session.installation_id!==previous.installation||
           (collection&&!session.collections.includes(collection))){
-        requireSignIn("Workspace or access changed. Reload before continuing.");
+        requireReconnect("Workspace or collection access changed. Reload before continuing.",true);
         throw Error("Workspace changed. Reload before continuing.");
       }
+      if(previous.mode==="credential"&&session.session_mode!=="credential"){
+        requireSignIn("Owner credential access changed. Sign in again.");
+        throw Error("Sign in again to continue.");
+      }
+      if(!["trusted","credential"].includes(session.session_mode))throw Error("Could not verify owner session.");
       sessionDetails(session);
     })().finally(()=>{sessionRenewal=null;});
   }
-  await sessionRenewal;
+  return sessionRenewal;
+}
+function sessionCheckDue(){
+  return browserSession&&(Date.now()-browserSession.checkedAt>=SESSION_CHECK_MS||
+    Date.now()>=browserSession.expiresAt-SESSION_CHECK_MS);
+}
+async function checkBrowserSession(force=false){
+  if(!browserSession||sessionSuspended||dashboardStarting)return;
+  if(!force&&!sessionCheckDue())return;
+  try{await refreshBrowserSession();}
+  catch(error){
+    // An unavailable service or a laptop waking from sleep is not proof of
+    // lost authentication. Preserve the current page and retry on the next
+    // heartbeat, focus or action; only confirmed credential rejection signs out.
+    if(!sessionSuspended)field("status").textContent=error.message;
+  }
 }
 async function call(path, body, authorization) {
   const sessionRoute=path.startsWith("/api/v2/session")||path==="/api/v2/access";
-  // Renew trusted sessions before a write would expire. Never resend an
-  // uncertain mutation or store an owner bearer token in browser storage.
-  if(!sessionRoute&&browserSession?.authentication==="trusted"&&Date.now()>=browserSession.expiresAt-15000)
-    await renewTrustedSession();
+  const target=scopedPath(path);
+  if(!sessionRoute&&sessionSuspended)throw Error("Reconnect to your workspace first.");
+  if(!sessionRoute&&browserSession&&(sessionRenewal||sessionCheckDue()))
+    await refreshBrowserSession();
   const issuedCsrf=csrf;
-  let response=await request(path,body,authorization);
-  if(response.status===401&&!sessionRoute&&browserSession){
-    if(issuedCsrf!==csrf&&!sessionSuspended){
-      if(body===undefined)response=await request(path);
-      else throw Error("Session renewed. Retry the action.");
-    }else if(browserSession.authentication==="trusted"){
-      if(issuedCsrf===csrf)await renewTrustedSession();
-      if(body===undefined)response=await request(path);
-      else throw Error("Session renewed. Retry the action.");
-    }else{
-      requireSignIn();
-      throw Error("Your session expired. Sign in again to continue.");
-    }
+  let response=await request(target,body,authorization);
+  let staleCsrf=false;
+  if(!sessionRoute&&body!==undefined&&response.status===403&&browserSession){
+    try{staleCsrf=(await response.clone().json()).detail==="invalid CSRF token";}catch{}
+  }
+  if(!sessionRoute&&browserSession&&(response.status===401||staleCsrf)){
+    if(sessionSuspended)throw Error("Reconnect to your workspace first.");
+    if(issuedCsrf===csrf||sessionRenewal)await refreshBrowserSession();
+    if(body===undefined)response=await request(target);
+    else throw Error("Session renewed. Retry the action.");
   }
   const result=await response.json();
   if(!response.ok)throw new Error(typeof result.detail==="string"?result.detail:"Request failed ("+response.status+")");
@@ -391,11 +435,9 @@ async function connected(session) {
   const resume=sessionSuspended&&browserSession?.installation===session.installation_id&&
     selectedCollection&&session.collections.includes(selectedCollection);
   sessionDetails(session);sessionSuspended=false;
-  field("logout").hidden=session.authentication==="trusted";
-  field("session-label").textContent=session.authentication==="trusted"?"Trusted local access":"Owner session";
   document.body.classList.add("connected");
   field("login-brand").hidden=true;
-  field("trusted-warning").hidden=session.authentication!=="trusted"||["127.0.0.1","localhost"].includes(location.hostname);
+  field("reconnect-card").hidden=true;
   field("token").value="";field("connect").hidden=true;field("dashboard").hidden=false;
   if(resume){
     field("status").textContent="Signed in. Your unsaved edits are unchanged.";
@@ -2336,14 +2378,37 @@ setInterval(async()=>{
 
 chooseInput();
 async function startDashboard() {
-  try { await connected(await call("/api/v2/session")); return; } catch {}
+  if(dashboardStarting)return;
+  dashboardStarting=true;
+  let session;
   try {
-    const access=await call("/api/v2/access");
-    if(access.authentication==="trusted") await connected(await call("/api/v2/session",{}));
-    else field("connect").hidden=false;
+    let response=await request("/api/v2/session");
+    if(response.status===401){
+      const access=await sessionResponse(await request("/api/v2/access"));
+      if(access.authentication==="required"){
+        requireSignIn("Enter your owner access token to connect.");
+        return;
+      }
+      if(access.authentication!=="trusted")throw Error("Could not verify listener access policy.");
+      response=await request("/api/v2/session",{});
+    }
+    session=await sessionResponse(response);
   } catch(error) {
-    field("status").textContent=error.message;
-    field("connect").hidden=false;
-  }
+    if(field("reconnect").textContent!=="Reload workspace")requireReconnect(error.message);
+    return;
+  } finally{dashboardStarting=false;}
+  // A page-rendering or data-read failure after successful login is not
+  // an authentication failure. Keep the established dashboard session.
+  try{await connected(session);}
+  catch(error){field("status").textContent=error.message;}
 }
+setInterval(()=>{void checkBrowserSession();},SESSION_CHECK_MS);
+document.addEventListener("visibilitychange",()=>{
+  if(!document.hidden&&(!browserSession||Date.now()-browserSession.checkedAt>15000))
+    void checkBrowserSession(true);
+});
+window.addEventListener("focus",()=>{
+  if(browserSession&&Date.now()-browserSession.checkedAt>15000)void checkBrowserSession(true);
+});
+window.addEventListener("online",()=>{void checkBrowserSession(true);});
 void startDashboard();

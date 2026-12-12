@@ -27,7 +27,7 @@ from docsrc.core import delivery
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
 from docsrc.connectors.base import ScheduleDefinition
-from .auth import AuthenticationError,AuthorizationError,Credentials,SESSION_SECONDS
+from .auth import AuthenticationError,AuthorizationError,Credentials,SESSION_SECONDS,TRUSTED_OWNER
 from .capture import MAX_REQUEST,MAX_IMAGE_REQUEST,capabilities,capture_status,submit,capture_acquisition_requested
 from .address import allowed_peer,authority,listener_address
 
@@ -324,7 +324,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._same_origin()
                 csrf=self.headers.get_all("X-CSRF-Token") or []
                 if len(csrf)!=1 or not secrets.compare_digest(csrf[0],session.csrf):
-                    raise AuthorizationError("invalid CSRF token")
+                    raise HttpError(403,"invalid CSRF token")
         else:
             principal=self._trusted_client()
         if owner and principal.role!="owner":
@@ -410,6 +410,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,{"authentication":app.authentication})
             return
         if path=="/api/v2/session":
+            identity=self.headers.get_all("X-Docsrc-Installation")
+            if identity is not None and identity!=[lib.installation.id]:
+                raise Conflict("destination installation changed")
+            token=self._cookie()
             if post:
                 self._same_origin()
                 self._body(1024)
@@ -417,14 +421,16 @@ class Handler(BaseHTTPRequestHandler):
                     principal=app.credentials.trusted_owner()
                 else:
                     principal=self._bearer()
-                token,session=app.sessions.start(principal)
-                # Replace any old session, but never persist a bearer token.
-                app.sessions.logout(self._cookie())
-                self._json(200,{"csrf":session.csrf,"expires_in":SESSION_SECONDS,"collections":sorted(principal.actor.collections),"installation_id":lib.installation.id,"authentication":app.authentication},
-                           {"Set-Cookie":f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"})
+                token,session=app.sessions.start(principal,replace_token=token)
             else:
-                principal,session=app.sessions.authenticate(self._cookie(),credentials=app.credentials)
-                self._json(200,{"csrf":session.csrf,"expires_in":max(0,int(session.expires-time.monotonic())),"collections":sorted(principal.actor.collections),"installation_id":lib.installation.id,"authentication":app.authentication})
+                principal,session=app.sessions.authenticate(token,credentials=app.credentials,renew=True)
+            # Only a still-authorized session can renew. Its opaque cookie and
+            # CSRF token stay unchanged; the bearer credential is never stored.
+            self._json(200,{"csrf":session.csrf,"expires_in":max(0,int(session.expires-time.monotonic())),
+                "collections":sorted(principal.actor.collections),"installation_id":lib.installation.id,
+                "authentication":app.authentication,
+                "session_mode":"trusted" if session.credential_id==TRUSTED_OWNER else "credential"},
+                {"Set-Cookie":f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"})
             return
         if path=="/api/v2/session/logout" and post:
             self._auth(owner=True)
